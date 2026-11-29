@@ -14,8 +14,10 @@ use crate::app::{colors, OverseerApp};
 use crate::conversation_view::{
     activity_of, choice_buttons, entry_text, insert_text, interrupt_note, is_working,
     reply_enabled, reply_key, reply_placeholder, slot_label, tab_target, text_blocks,
-    unseen_prompt, Block, Conv, ReplyKey, TAB_MESSAGES,
+    unseen_prompt, Block as Piece, Conv, ReplyKey, TAB_MESSAGES,
 };
+use crate::markdown::{self, Block, Rich, Style};
+use crate::sprint_view::TextTooltip;
 
 /// A button; `on` marks a picked option.
 fn pane_button(
@@ -54,27 +56,135 @@ fn pane_button(
         .child(text.into())
 }
 
-/// `text` as plain wrapped paragraphs and fenced code in `font`.
-fn text_element(text: &str, font: &str) -> Div {
+/// A block of fixed-width text: fenced code, or a table.
+fn code_element(text: String, font: &str) -> Div {
     div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .children(text_blocks(text).into_iter().map(|b| {
-            match b {
-                Block::Text(t) => div().child(t),
-                Block::Code(t) => div()
-                    .px_1()
-                    .rounded(px(3.))
-                    .bg(rgb(colors::FIELD))
-                    .font_family(SharedString::from(font.to_string()))
-                    .text_xs()
-                    .child(if t.is_empty() { " ".to_string() } else { t }),
-            }
-        }))
+        .px_1()
+        .rounded(px(3.))
+        .bg(rgb(colors::FIELD))
+        .font_family(SharedString::from(font.to_string()))
+        .text_xs()
+        .child(if text.is_empty() {
+            " ".to_string()
+        } else {
+            text
+        })
 }
 
-fn entry_element(e: &ConvEntry, font: &str) -> Option<AnyElement> {
+/// How a run of Markdown is drawn over the text around it.
+fn highlight(style: Style) -> gpui::HighlightStyle {
+    gpui::HighlightStyle {
+        font_weight: style.bold.then_some(FontWeight::BOLD),
+        font_style: style.italic.then_some(gpui::FontStyle::Italic),
+        strikethrough: style.strike.then(|| gpui::StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        background_color: style.code.then(|| rgb(colors::BUTTON_BORDER).into()),
+        color: if style.link {
+            Some(rgb(colors::ACCENT).into())
+        } else {
+            style.code.then(|| rgb(colors::PURPLE).into())
+        },
+        underline: style.link.then(|| gpui::UnderlineStyle {
+            thickness: px(1.),
+            color: None,
+            wavy: false,
+        }),
+        ..Default::default()
+    }
+}
+
+/// `rich` as wrapped text with its styles; a link opens on a click and
+/// shows its URL on hover.
+fn rich_element(id: SharedString, rich: Rich) -> AnyElement {
+    let spans: Vec<_> = rich
+        .spans
+        .iter()
+        .filter(|(_, s)| *s != Style::default())
+        .map(|(range, s)| (range.clone(), highlight(*s)))
+        .collect();
+    let styled = gpui::StyledText::new(rich.text).with_highlights(spans);
+    if rich.links.is_empty() {
+        return styled.into_any_element();
+    }
+    let ranges: Vec<_> = rich.links.iter().map(|(r, _)| r.clone()).collect();
+    let urls: std::rc::Rc<Vec<_>> = std::rc::Rc::new(rich.links);
+    let open = urls.clone();
+    gpui::InteractiveText::new(ElementId::Name(id), styled)
+        .on_click(ranges, move |ix, _, _| {
+            crate::app::open_external(open[ix].1.clone(), "a link")
+        })
+        .tooltip(move |at, _, cx| {
+            let (_, url) = urls.iter().find(|(r, _)| r.contains(&at))?;
+            Some(cx.new(|_| TextTooltip(url.clone().into())).into())
+        })
+        .into_any_element()
+}
+
+/// One Markdown block of an entry's text.
+fn markdown_element(id: SharedString, block: Block, font: &str) -> AnyElement {
+    match block {
+        Block::Para(r) => rich_element(id, r),
+        Block::Heading(level, r) => div()
+            .font_weight(FontWeight::BOLD)
+            .when(level == 1, |d| d.text_base())
+            .when(level > 2, |d| d.text_color(rgb(colors::MUTED)))
+            .child(rich_element(id, r))
+            .into_any_element(),
+        Block::Item {
+            depth,
+            marker,
+            body,
+        } => div()
+            .flex()
+            .gap_1()
+            .pl(px(12. * depth as f32))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(colors::MUTED))
+                    .child(marker),
+            )
+            .child(div().flex_1().min_w_0().child(rich_element(id, body)))
+            .into_any_element(),
+        Block::Quote(r) => div()
+            .border_l_2()
+            .border_color(rgb(colors::BORDER))
+            .pl_2()
+            .text_color(rgb(colors::MUTED))
+            .child(rich_element(id, r))
+            .into_any_element(),
+        Block::Rule => div()
+            .my_1()
+            .h(px(1.))
+            .bg(rgb(colors::BORDER))
+            .into_any_element(),
+        Block::Table(t) => code_element(t, font).into_any_element(),
+    }
+}
+
+/// `text` as Markdown, with fenced code in `font`. `id` tells its links
+/// apart from other entries'.
+fn text_element(id: &str, text: &str, font: &str) -> Div {
+    let mut n = 0;
+    let mut out = Vec::new();
+    for piece in text_blocks(text) {
+        match piece {
+            Piece::Text(t) => {
+                for block in markdown::blocks(&t) {
+                    n += 1;
+                    out.push(markdown_element(format!("{id}-{n}").into(), block, font));
+                }
+            }
+            Piece::Code(t) => out.push(code_element(t, font).into_any_element()),
+        }
+    }
+    div().flex().flex_col().gap_1().children(out)
+}
+
+fn entry_element(i: usize, e: &ConvEntry, font: &str) -> Option<AnyElement> {
+    let id = format!("conv-entry-{i}");
     Some(match &e.kind {
         ConvKind::User { text } if interrupt_note(text) => div()
             .text_xs()
@@ -85,9 +195,9 @@ fn entry_element(e: &ConvEntry, font: &str) -> Option<AnyElement> {
             .p_2()
             .rounded(px(6.))
             .bg(rgb(colors::ACCENT_BG))
-            .child(text_element(text, font))
+            .child(text_element(&id, text, font))
             .into_any_element(),
-        ConvKind::Assistant { text } => text_element(text, font).into_any_element(),
+        ConvKind::Assistant { text } => text_element(&id, text, font).into_any_element(),
         ConvKind::Tool { .. } => div()
             .text_xs()
             .text_color(rgb(colors::MUTED))
@@ -336,7 +446,7 @@ impl OverseerApp {
                         .max_h(px(220.))
                         .overflow_y_scroll()
                         .text_sm()
-                        .child(text_element(plan, font))
+                        .child(text_element("conv-plan", plan, font))
                 }))
                 .child(
                     div()
@@ -460,7 +570,8 @@ impl OverseerApp {
             .view
             .entries
             .iter()
-            .filter_map(|e| entry_element(e, font))
+            .enumerate()
+            .filter_map(|(i, e)| entry_element(i, e, font))
             .collect();
         let unseen = unseen_prompt(conv, activity_of(info));
         let empty = (entries.is_empty() && !unseen).then(|| {

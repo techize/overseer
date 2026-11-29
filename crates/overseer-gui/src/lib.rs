@@ -9,6 +9,7 @@ pub mod daemon_info;
 pub mod eod_view;
 pub mod kanban_size;
 pub mod locks_view;
+pub mod markdown;
 pub mod notify;
 pub mod palette;
 pub mod picker;

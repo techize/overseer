@@ -645,7 +645,7 @@ pub fn tick_at(p: &Progress) -> Option<f32> {
 // ---------------------------------------------------------------------------
 
 /// Plain text in a small dark box, for `.tooltip`.
-struct TextTooltip(SharedString);
+pub(crate) struct TextTooltip(pub(crate) SharedString);
 
 impl Render for TextTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
