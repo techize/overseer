@@ -233,7 +233,7 @@ ALTER TABLE pr_seen ADD COLUMN comments_read INTEGER;
 ALTER TABLE pr_seen ADD COLUMN build TEXT;
 ALTER TABLE pr_seen ADD COLUMN active_since INTEGER";
 
-/// When Jonathan last looked at each slot, for its re-entry card.
+/// When the user last looked at each slot, for its re-entry card.
 const V15_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS slot_seen (
     slot INTEGER PRIMARY KEY, at INTEGER NOT NULL)";
 
@@ -1052,7 +1052,7 @@ impl Ledger {
         }
     }
 
-    /// Records that Jonathan looked at `slot` at `at`, replacing the last time.
+    /// Records that the user looked at `slot` at `at`, replacing the last time.
     pub fn set_slot_seen(&self, slot: SlotId, at: i64) -> Result<()> {
         self.conn().execute(
             "INSERT INTO slot_seen (slot, at) VALUES (?1, ?2)
@@ -1062,7 +1062,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// When Jonathan last looked at `slot`, if he has.
+    /// When the user last looked at `slot`, if they have.
     pub fn slot_seen(&self, slot: SlotId) -> Result<Option<i64>> {
         let found =
             self.conn()
@@ -1268,10 +1268,25 @@ impl Ledger {
 
     /// The newest `limit` reports and state changes, newest first.
     pub fn reports(&self, limit: usize) -> Result<Vec<Report>> {
+        self.query_reports(
+            "SELECT id, at, slot, kind, text FROM reports ORDER BY id DESC LIMIT ?1",
+            rusqlite::params![limit as i64],
+        )
+    }
+
+    /// All the reports and state changes kept for `slot` (at most 200),
+    /// newest first.
+    pub fn slot_reports(&self, slot: SlotId) -> Result<Vec<Report>> {
+        self.query_reports(
+            "SELECT id, at, slot, kind, text FROM reports WHERE slot = ?1 ORDER BY id DESC",
+            rusqlite::params![slot],
+        )
+    }
+
+    fn query_reports(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Report>> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT id, at, slot, kind, text FROM reports ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
             let id: i64 = r.get(0)?;
             let kind: String = r.get(3)?;
             let Some(kind) = enum_from_name::<ReportKind>(&kind) else {
@@ -2560,6 +2575,19 @@ mod tests {
             Some(("demo-b".to_string(), second.to_path_buf()))
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn slot_reports_are_one_slots_newest_first() {
+        let l = Ledger::in_memory();
+        l.add_report(3, ReportKind::State, "started", 10).unwrap();
+        l.add_report(4, ReportKind::Report, "other slot", 11)
+            .unwrap();
+        l.add_report(3, ReportKind::Report, "doing a", 12).unwrap();
+        let rows = l.slot_reports(3).unwrap();
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["doing a", "started"]);
+        assert!(l.slot_reports(5).unwrap().is_empty());
     }
 
     #[test]

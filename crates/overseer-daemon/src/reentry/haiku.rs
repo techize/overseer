@@ -84,17 +84,61 @@ impl HaikuRunner {
     }
 }
 
-/// The first two non-empty lines of `out`, trimmed and cut to 200
-/// characters. `None` when nothing is left.
+/// The first two non-empty lines of `out`, trimmed, without long dashes
+/// and cut to 200 characters. `None` when nothing is left.
 pub fn clip_two_lines(out: &str) -> Option<String> {
     let lines: Vec<String> = out
         .lines()
-        .map(str::trim)
+        .map(|l| plain_dashes(l.trim()))
+        .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .take(2)
-        .map(|l| cut(l, LINE_CHARS))
+        .map(|l| cut(&l, LINE_CHARS))
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `line` with its em and en dashes (U+2014, U+2013) replaced: one between
+/// two word characters with no space around it, like a range `10\u{2013}12`,
+/// becomes `-`; any other, with the spaces around it, becomes `, `.
+fn plain_dashes(line: &str) -> String {
+    const LONG: [char; 2] = ['\u{2014}', '\u{2013}'];
+    if !line.contains(LONG) {
+        return line.to_string();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !LONG.contains(&chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let joined = i > 0
+            && chars[i - 1].is_alphanumeric()
+            && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
+        if joined {
+            out.push('-');
+            i += 1;
+            continue;
+        }
+        // A run of dashes and the spaces around it is one break.
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        while i < chars.len() && (LONG.contains(&chars[i]) || chars[i] == ' ') {
+            i += 1;
+        }
+        // Nothing before or after it: the break just goes.
+        if !out.is_empty() && i < chars.len() {
+            if !out.ends_with([',', '.', ';', ':', '!', '?']) {
+                out.push(',');
+            }
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// `text` cut to `max` characters.
@@ -386,6 +430,8 @@ mod tests {
                 envs: vec![],
                 write: false,
             }],
+            touched: vec![],
+            applied: vec![],
             self_report: Some(SelfReport {
                 text: "uat values done".into(),
                 at: 5,
@@ -487,6 +533,34 @@ mod tests {
         assert_eq!(clip_two_lines(""), None);
         let long = "x".repeat(300);
         assert_eq!(clip_two_lines(&long).unwrap().chars().count(), 200);
+    }
+
+    #[test]
+    fn clip_two_lines_drops_long_dashes() {
+        let em = '\u{2014}';
+        let en = '\u{2013}';
+        assert_eq!(
+            clip_two_lines(&format!(
+                "Synced demo-api {em} waits for you\nEdited a.rs{em}b.rs"
+            )),
+            Some("Synced demo-api, waits for you\nEdited a.rs-b.rs".into())
+        );
+        assert_eq!(
+            clip_two_lines(&format!("Pods 10{en}12 ready {en} check UAT")).as_deref(),
+            Some("Pods 10-12 ready, check UAT")
+        );
+        assert_eq!(
+            clip_two_lines(&format!("{em} Done.{em}")).as_deref(),
+            Some("Done.")
+        );
+        assert_eq!(
+            clip_two_lines(&format!("Done, {em} next")).as_deref(),
+            Some("Done, next")
+        );
+        assert_eq!(clip_two_lines(&format!(" {em} ")), None);
+        let out = clip_two_lines(&format!("a {em}{en} b")).unwrap();
+        assert!(!out.contains([em, en]), "{out}");
+        assert_eq!(out, "a, b");
     }
 
     #[test]

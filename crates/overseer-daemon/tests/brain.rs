@@ -113,6 +113,8 @@ impl Vault {
             current_session: self.base.join("home/.claude/CURRENT_SESSION.md"),
             bd_command: vec![self.base.join("bd-stub.sh").to_string_lossy().into_owned()],
             jira_command: vec![],
+            // Never a real `claude` from a test.
+            reentry_haiku: false,
             user_name: "Demo".into(),
             ..Config::default()
         }

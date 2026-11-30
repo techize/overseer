@@ -4,11 +4,12 @@ pub mod envs;
 pub mod facts;
 pub mod haiku;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use overseer_proto::{
-    Event, HookEvent, RanCommand, ReentryCard, Report, SelfReport, SlotId, Stamped,
+    EnvName, Event, HookEvent, RanCommand, ReentryCard, Report, SelfReport, SlotId, Stamped,
 };
 use tokio::sync::broadcast;
 
@@ -57,7 +58,9 @@ pub fn build_card(
             FactKind::Edited(_) => None,
         })
         .collect();
-    let ran = ran[ran.len().saturating_sub(RAN_SHOWN)..]
+    // Every command after `since` counts for what was touched and applied,
+    // not only the ones shown.
+    let judged: Vec<RanCommand> = ran
         .iter()
         .map(|line| RanCommand {
             line: (*line).to_string(),
@@ -65,11 +68,22 @@ pub fn build_card(
             write: is_write(line, patterns),
         })
         .collect();
+    let mut touched: Vec<EnvName> = judged.iter().flat_map(|r| r.envs.clone()).collect();
+    touched.sort();
+    touched.dedup();
+    let mut applied: Vec<String> = Vec::new();
+    for r in judged.iter().filter(|r| r.write) {
+        applied.retain(|l| *l != r.line);
+        applied.push(r.line.clone());
+    }
+    let shown = judged.len().saturating_sub(RAN_SHOWN);
     Some(ReentryCard {
         slot,
         since,
         edited: edited.into_iter().map(short_path).collect(),
-        ran,
+        ran: judged.into_iter().skip(shown).collect(),
+        touched,
+        applied,
         self_report: report.map(|r| SelfReport {
             text: r.text.clone(),
             at: r.at,
@@ -79,7 +93,7 @@ pub fn build_card(
     })
 }
 
-/// Holds what each slot did and when Jonathan last looked, and answers the
+/// Holds what each slot did and when the user last looked, and answers the
 /// card for a slot.
 pub struct ReentryService {
     ledger: Arc<Ledger>,
@@ -152,8 +166,9 @@ impl ReentryService {
         let back_to = report.map_or(since, |r| r.at.min(since));
         let facts = self.facts.lock().unwrap().since(slot, back_to);
         // A summary belongs to one run: one written before this session
-        // started is an earlier run's and never shows.
-        let haiku = self.haiku(slot).filter(|h| h.at >= start);
+        // started is an earlier run's and never shows. One written before
+        // the last look was read then, and is not news either.
+        let haiku = self.haiku(slot).filter(|h| h.at >= start && h.at > since);
         build_card(slot, since, &facts, report, haiku, &self.patterns)
     }
 
@@ -162,14 +177,54 @@ impl ReentryService {
         let _ = self.events.send(Event::ReentryChanged(card));
     }
 
-    /// Whether anyone is listening for events.
-    pub fn watched(&self) -> bool {
-        self.events.receiver_count() > 0
-    }
-
-    /// Jonathan looked at the slot: the next card counts from `now`.
+    /// The user looked at the slot: the next card counts from `now`.
     pub fn mark_seen(&self, slot: SlotId, now: i64) -> anyhow::Result<()> {
         self.ledger.set_slot_seen(slot, now)
+    }
+}
+
+/// Builds a slot's card from the server's state.
+pub type CardFn = Box<dyn Fn(SlotId) -> Option<ReentryCard> + Send + Sync>;
+
+/// How long an announce waits, gathering a slot's facts into one.
+pub const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
+
+/// Sends slots' cards to the clients off the hook path: a fact schedules
+/// one announce for its slot after `every`, and the facts that land
+/// meanwhile ride on it, so a slot is announced at most once per `every`.
+pub struct Announcer {
+    reentry: Arc<ReentryService>,
+    build: CardFn,
+    every: Duration,
+    pending: Mutex<HashSet<SlotId>>,
+}
+
+impl Announcer {
+    pub fn new(reentry: Arc<ReentryService>, build: CardFn, every: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            reentry,
+            build,
+            every,
+            pending: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Announces `slot`'s card after `every`, unless an announce for it is
+    /// already waiting. Needs a Tokio runtime.
+    pub fn schedule(self: &Arc<Self>, slot: SlotId) {
+        if !self.pending.lock().unwrap().insert(slot) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(this.every).await;
+            // Cleared first, so a fact that lands while the card is built
+            // schedules the next announce.
+            this.pending.lock().unwrap().remove(&slot);
+            if let Some(card) = (this.build)(slot) {
+                this.reentry.announce(card);
+            }
+        });
     }
 }
 
@@ -177,7 +232,7 @@ impl ReentryService {
 mod tests {
     use super::*;
     use crate::locks::targets::{default_patterns, load_patterns};
-    use overseer_proto::{EnvName, ReportKind};
+    use overseer_proto::ReportKind;
 
     fn edit(at: i64, path: &str) -> Fact {
         Fact {
@@ -317,6 +372,36 @@ mod tests {
     }
 
     #[test]
+    fn touched_and_applied_cover_every_command_since_the_look() {
+        // An old sync before the look, a sync and an env read that scroll
+        // out of the eight shown, then ten local commands.
+        let mut facts = vec![
+            ran(5, "argocd app sync demo-api-prod"),
+            ran(20, "argocd app sync demo-api-uat"),
+            ran(21, "kubectl get pods -n test"),
+            ran(22, "argocd app sync demo-api-uat"),
+        ];
+        facts.extend((0..10).map(|i| ran(30 + i, &format!("echo {i}"))));
+        let card = build_card(3, 10, &facts, None, None, &default_patterns()).unwrap();
+        assert_eq!(card.ran.len(), 8);
+        assert!(card.ran.iter().all(|r| r.envs.is_empty() && !r.write));
+        assert_eq!(card.touched, [EnvName::Test, EnvName::Uat]);
+        assert_eq!(card.applied, ["argocd app sync demo-api-uat"]);
+    }
+
+    #[test]
+    fn a_write_with_no_env_is_applied_and_touches_nothing() {
+        let facts = [
+            ran(20, "git push origin demo-1"),
+            ran(21, "kubectl get pods -n uat"),
+            ran(22, "echo kubectl prod"),
+        ];
+        let card = build_card(3, 10, &facts, None, None, &default_patterns()).unwrap();
+        assert_eq!(card.touched, [EnvName::Uat]);
+        assert_eq!(card.applied, ["git push origin demo-1"]);
+    }
+
+    #[test]
     fn a_custom_live_pattern_makes_a_command_a_write() {
         let dir = std::env::temp_dir().join(format!("overseer-reentry-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -373,5 +458,73 @@ mod tests {
         svc.record(&hook_edit("/w/demo/b.rs"), 120);
         assert_eq!(svc.card(3, Some(115), None).unwrap().haiku, None);
         assert_eq!(svc.last_fact_at(3), Some(120));
+    }
+
+    #[tokio::test]
+    async fn facts_in_a_burst_are_announced_once_after_the_wait() {
+        let every = Duration::from_millis(100);
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, mut rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger, tx, default_patterns().into());
+        let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (for_build, counter) = (svc.clone(), built.clone());
+        let announcer = Announcer::new(
+            svc.clone(),
+            Box::new(move |slot| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                for_build.card(slot, Some(50), None)
+            }),
+            every,
+        );
+        for (i, at) in (100..105).enumerate() {
+            svc.record(&hook_edit(&format!("/w/demo/{i}.rs")), at);
+            announcer.schedule(3);
+        }
+        // Nothing is built or sent on the hook path.
+        tokio::task::yield_now().await;
+        assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+        tokio::time::sleep(every * 3).await;
+        let Ok(Event::ReentryChanged(card)) = rx.try_recv() else {
+            panic!("no card announced");
+        };
+        assert_eq!(card.edited.len(), 5);
+        assert!(rx.try_recv().is_err(), "one announce for the burst");
+        assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A later fact gets an announce of its own.
+        svc.record(&hook_edit("/w/demo/z.rs"), 110);
+        announcer.schedule(3);
+        tokio::time::sleep(every * 3).await;
+        assert!(matches!(rx.try_recv(), Ok(Event::ReentryChanged(_))));
+    }
+
+    #[test]
+    fn a_summary_written_before_the_last_look_does_not_show() {
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, _rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger, tx, default_patterns().into());
+        svc.record(&hook_edit("/w/demo/a.rs"), 100);
+        svc.set_haiku(
+            3,
+            Stamped {
+                text: "Edited a.rs.".into(),
+                at: 110,
+            },
+        );
+        // Looked at it at 120, after the summary; then it went on working.
+        svc.mark_seen(3, 120).unwrap();
+        svc.record(&hook_edit("/w/demo/b.rs"), 130);
+        let card = svc.card(3, Some(50), None).unwrap();
+        assert_eq!(card.edited, ["w/demo/b.rs"]);
+        assert_eq!(card.haiku, None);
+        // A summary written after the look shows.
+        svc.set_haiku(
+            3,
+            Stamped {
+                text: "Edited b.rs.".into(),
+                at: 140,
+            },
+        );
+        assert_eq!(svc.card(3, Some(50), None).unwrap().haiku.unwrap().at, 140);
     }
 }

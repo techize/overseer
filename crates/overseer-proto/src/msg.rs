@@ -322,7 +322,7 @@ pub struct SelfReport {
     pub stale: u32,
 }
 
-/// What a slot did since Jonathan last looked at it.
+/// What a slot did since the user last looked at it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReentryCard {
     pub slot: SlotId,
@@ -332,6 +332,14 @@ pub struct ReentryCard {
     pub edited: Vec<String>,
     /// The latest commands, newest last.
     pub ran: Vec<RanCommand>,
+    /// Every environment an infrastructure command named since `since`,
+    /// sorted; not only those of the commands in `ran`.
+    #[serde(default)]
+    pub touched: Vec<EnvName>,
+    /// Every command since `since` the lock matcher sees write to a shared
+    /// target, deduped, newest last; not only those in `ran`.
+    #[serde(default)]
+    pub applied: Vec<String>,
     pub self_report: Option<SelfReport>,
     pub haiku: Option<Stamped>,
 }
@@ -886,7 +894,7 @@ pub enum Request {
     Reentry {
         slot: SlotId,
     },
-    /// Jonathan looked at the slot: the next card counts from now.
+    /// The user looked at the slot: the next card counts from now.
     MarkSeen {
         slot: SlotId,
     },
@@ -2464,6 +2472,8 @@ mod tests {
                 envs: vec![EnvName::Uat],
                 write: true,
             }],
+            touched: vec![EnvName::Uat],
+            applied: vec!["argocd app sync demo-api-uat".into()],
             self_report: Some(SelfReport {
                 text: "synced uat".into(),
                 at: 120,
@@ -2488,6 +2498,16 @@ mod tests {
         rt(Response::Reentry(None));
         rt(Event::ReentryChanged(demo_card()));
         assert!(EVENT_TYPES.contains(&"ReentryChanged"));
+    }
+
+    #[test]
+    fn a_card_without_touched_or_applied_still_reads() {
+        let mut v = serde_json::to_value(demo_card()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("touched");
+        obj.remove("applied");
+        let card: ReentryCard = serde_json::from_value(v).unwrap();
+        assert!(card.touched.is_empty() && card.applied.is_empty());
     }
 
     #[test]

@@ -64,6 +64,8 @@ fn offline_settings() -> overseer_daemon::Config {
         beads_dir: PathBuf::from("/nonexistent/overseer-test-beads"),
         brain_dir: PathBuf::from("/nonexistent/overseer-test-brain"),
         jira_command: vec![],
+        // Never a real `claude` from a test.
+        reentry_haiku: false,
         user_name: "Demo".into(),
         ..overseer_daemon::Config::default()
     }
@@ -7582,6 +7584,13 @@ async fn a_slots_edits_make_a_card_until_it_is_marked_seen() {
         ..hook(2, HookKind::PostToolUse)
     })
     .await;
+    c.hook(HookEvent {
+        tool: Some("Edit".into()),
+        detail: Some("/w/demo/charts/demo-api/values-prod.yaml".into()),
+        ..hook(2, HookKind::PostToolUse)
+    })
+    .await;
+    // The two edits come in one announce, after the hooks were answered.
     let announced = timeout(WAIT * 2, async {
         loop {
             if let Frame::Event(Event::ReentryChanged(card)) =
@@ -7593,7 +7602,13 @@ async fn a_slots_edits_make_a_card_until_it_is_marked_seen() {
     })
     .await
     .expect("no reentry event");
-    assert_eq!(announced.edited, ["charts/demo-api/values-uat.yaml"]);
+    assert_eq!(
+        announced.edited,
+        [
+            "charts/demo-api/values-uat.yaml",
+            "charts/demo-api/values-prod.yaml"
+        ]
+    );
     assert_eq!(
         card(c.request(Request::Reentry { slot: 2 }).await),
         Some(announced)
