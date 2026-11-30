@@ -1,4 +1,5 @@
-//! What each slot edited and ran, from its hook events.
+//! What each slot edited and ran, and what its side agents said last, from
+//! its hook events.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -13,6 +14,16 @@ pub enum FactKind {
     Edited(String),
     /// A shell command the slot's session ran (the hook's detail).
     Ran(String),
+    /// A side agent's last words when it stopped: its kind and the text.
+    Remark { agent: String, text: String },
+}
+
+impl FactKind {
+    /// An edit or a command: work done in the main conversation, the kind
+    /// that makes an older self-report stale.
+    pub fn is_work(&self) -> bool {
+        matches!(self, FactKind::Edited(_) | FactKind::Ran(_))
+    }
 }
 
 /// One thing a slot did, `at` in unix seconds.
@@ -33,8 +44,27 @@ impl Facts {
     }
 
     /// Keep a main-conversation `PostToolUse` that edited a file or ran a
-    /// command; ignore everything else. True when a fact was kept.
+    /// command, and a side agent's `SubagentStop` that said something;
+    /// ignore everything else. True when a fact was kept.
     pub fn record(&mut self, slot: SlotId, at: i64, ev: &HookEvent) -> bool {
+        if ev.event == HookKind::SubagentStop {
+            let Some(text) = ev.remark.clone() else {
+                return false;
+            };
+            let agent = ev
+                .agent_type
+                .clone()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| "agent".into());
+            self.push(
+                slot,
+                Fact {
+                    at,
+                    kind: FactKind::Remark { agent, text },
+                },
+            );
+            return true;
+        }
         if ev.event != HookKind::PostToolUse || ev.agent_id.is_some() {
             return false;
         }
@@ -46,12 +76,16 @@ impl Facts {
             "Bash" => FactKind::Ran(detail.clone()),
             _ => return false,
         };
+        self.push(slot, Fact { at, kind });
+        true
+    }
+
+    fn push(&mut self, slot: SlotId, fact: Fact) {
         let facts = self.by_slot.entry(slot).or_default();
-        facts.push_back(Fact { at, kind });
+        facts.push_back(fact);
         if facts.len() > CAP {
             facts.pop_front();
         }
-        true
     }
 
     /// Facts strictly after `at`, oldest first.
@@ -89,6 +123,8 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }
@@ -123,6 +159,39 @@ mod tests {
         f.record(3, 10, &e);
         assert!(f.since(3, 0).is_empty());
         assert_eq!(f.last_at(3), None);
+    }
+
+    #[test]
+    fn records_a_side_agents_last_words() {
+        let mut f = Facts::new();
+        let mut e = ev(HookKind::SubagentStop, "", "");
+        e.tool = None;
+        e.detail = None;
+        e.agent_id = Some("ag-1".into());
+        e.agent_type = Some("reviewer".into());
+        e.remark = Some("prod limit below p99 on Mondays".into());
+        assert!(f.record(3, 10, &e));
+        // No words, nothing kept; no kind, a plain "agent".
+        e.remark = None;
+        assert!(!f.record(3, 11, &e));
+        e.remark = Some("looked fine".into());
+        e.agent_type = None;
+        assert!(f.record(3, 12, &e));
+        let got: Vec<FactKind> = f.since(3, 0).into_iter().map(|f| f.kind).collect();
+        assert_eq!(
+            got,
+            vec![
+                FactKind::Remark {
+                    agent: "reviewer".into(),
+                    text: "prod limit below p99 on Mondays".into()
+                },
+                FactKind::Remark {
+                    agent: "agent".into(),
+                    text: "looked fine".into()
+                },
+            ]
+        );
+        assert!(!got[0].is_work());
     }
 
     #[test]

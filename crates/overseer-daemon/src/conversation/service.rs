@@ -603,6 +603,8 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: Some(path.to_string_lossy().into_owned()),
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }
@@ -753,6 +755,8 @@ mod tests {
         let other = HookEvent {
             session_id: Some("demo-next".into()),
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             ..hook(HookKind::SessionStart, &two)
         };
         f.svc.hook(&other);
@@ -1166,6 +1170,8 @@ mod tests {
         let next = HookEvent {
             session_id: Some("demo-next".into()),
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             ..hook(HookKind::SessionStart, &path)
         };
         f.svc.hook(&next);

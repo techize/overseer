@@ -83,6 +83,8 @@ mod tests {
             run: Some("run-1".into()),
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }

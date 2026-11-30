@@ -185,7 +185,7 @@ pub fn first_prompt(
 }
 
 /// The hook events Overseer listens to.
-const HOOK_EVENTS: [&str; 7] = [
+const HOOK_EVENTS: [&str; 8] = [
     "SessionStart",
     "UserPromptSubmit",
     "Notification",
@@ -193,6 +193,7 @@ const HOOK_EVENTS: [&str; 7] = [
     "PostToolUse",
     "PreToolUse",
     "PermissionRequest",
+    "SubagentStop",
 ];
 
 /// The tool matcher and timeout (seconds) of each hook. `PreToolUse` is the
@@ -618,13 +619,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_file_has_seven_hooks() {
+    fn settings_file_has_eight_hooks() {
         let dir = temp("settings");
         let bin = Path::new("/Applications/My App/overseer");
         let f = write_slot_files(&dir, 3, "api", bin, &RoleDirs::default(), None).unwrap();
         let v = json(&f.settings);
         let hooks = v["hooks"].as_object().unwrap();
-        assert_eq!(hooks.len(), 7);
+        assert_eq!(hooks.len(), 8);
         for ev in HOOK_EVENTS {
             let entry = &hooks[ev][0];
             let h = &entry["hooks"][0];

@@ -164,6 +164,12 @@ pub fn haiku_input(card: &ReentryCard, turns: &[ConvEntry]) -> String {
     for c in &card.ran {
         out.push_str(&format!("- {}\n", c.line));
     }
+    if !card.remarks.is_empty() {
+        out.push_str("\nSide agents said, newest last:\n");
+        for r in &card.remarks {
+            out.push_str(&format!("- {}: {}\n", r.agent, r.text));
+        }
+    }
     if let Some(r) = &card.self_report {
         out.push_str(&format!("\nThe session's own report:\n{}\n", r.text));
     }
@@ -432,6 +438,7 @@ mod tests {
             }],
             touched: vec![],
             applied: vec![],
+            remarks: vec![],
             self_report: Some(SelfReport {
                 text: "uat values done".into(),
                 at: 5,
@@ -655,6 +662,8 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }

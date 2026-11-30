@@ -22,6 +22,8 @@ const DELIVER_WITHIN: Duration = Duration::from_millis(50);
 /// command is allowed: a slow daemon never stops work.
 const CHECK_WITHIN: Duration = Duration::from_secs(1);
 const DETAIL_MAX: usize = 80;
+/// A side agent's last words are cut to this many chars.
+const REMARK_MAX: usize = 200;
 /// Slots are S0 to S6; the daemon's manager owns the same bound.
 const SLOT_COUNT: SlotId = 7;
 
@@ -34,6 +36,7 @@ fn kind(name: &str) -> Option<HookKind> {
         "PostToolUse" => HookKind::PostToolUse,
         "PreToolUse" => HookKind::PreToolUse,
         "PermissionRequest" => HookKind::PermissionRequest,
+        "SubagentStop" => HookKind::SubagentStop,
         _ => return None,
     })
 }
@@ -84,6 +87,21 @@ fn is_question(json: &serde_json::Value) -> bool {
     json.get("tool_name").and_then(|t| t.as_str()) == Some("AskUserQuestion")
 }
 
+/// A side agent's last message as one line: whitespace runs become one
+/// space, cut to `REMARK_MAX` chars (never mid-character) with "...".
+/// `None` when there is no text.
+fn remark(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= REMARK_MAX {
+        return Some(line);
+    }
+    let cut: String = line.chars().take(REMARK_MAX).collect();
+    Some(format!("{}...", cut.trim_end()))
+}
+
 /// Empty stdin is a valid event (only slot and kind are needed); non-empty
 /// stdin that is not a JSON object is not.
 pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent> {
@@ -108,6 +126,11 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         run: std::env::var("OVERSEER_RUN").ok(),
         agent_id: text("agent_id"),
         transcript_path: text("transcript_path"),
+        agent_type: text("agent_type"),
+        remark: (event == HookKind::SubagentStop)
+            .then(|| text("last_assistant_message"))
+            .flatten()
+            .and_then(|t| remark(&t)),
         prompt: prompt_of(event_name, &json),
     })
 }
@@ -279,7 +302,7 @@ pub fn run(event: &str) {
         tokio::time::timeout(DELIVER_WITHIN, async {
             match Client::connect(paths::socket_path()).await {
                 Ok(client) => {
-                    let _ = client.request(Request::Hook(ev.clone())).await;
+                    let _ = client.request(Request::Hook(Box::new(ev.clone()))).await;
                     false
                 }
                 Err(_) => true,
@@ -376,6 +399,38 @@ mod tests {
             parse_hook("PostToolUse", "S1", main).unwrap().agent_id,
             None
         );
+    }
+
+    #[test]
+    fn subagent_stop_carries_the_agent_and_its_last_words() {
+        let stdin = br#"{"agent_id":"ag-2","agent_type":"reviewer","last_assistant_message":"Prod limit\n\n  below p99   on Mondays."}"#;
+        let ev = parse_hook("SubagentStop", "S3", stdin).unwrap();
+        assert_eq!(ev.event, HookKind::SubagentStop);
+        assert_eq!(ev.agent_id.as_deref(), Some("ag-2"));
+        assert_eq!(ev.agent_type.as_deref(), Some("reviewer"));
+        assert_eq!(
+            ev.remark.as_deref(),
+            Some("Prod limit below p99 on Mondays.")
+        );
+        let quiet =
+            br#"{"agent_id":"ag-2","agent_type":"reviewer","last_assistant_message":"  \n "}"#;
+        assert_eq!(
+            parse_hook("SubagentStop", "S3", quiet).unwrap().remark,
+            None
+        );
+        // Only a side agent's stop is a remark, never the main Stop.
+        let main = br#"{"last_assistant_message":"Done."}"#;
+        assert_eq!(parse_hook("Stop", "S3", main).unwrap().remark, None);
+    }
+
+    #[test]
+    fn a_long_remark_is_cut_on_a_char() {
+        let long = "\u{e9}".repeat(REMARK_MAX + 10);
+        let stdin = format!(r#"{{"agent_type":"Explore","last_assistant_message":"{long}"}}"#);
+        let ev = parse_hook("SubagentStop", "S1", stdin.as_bytes()).unwrap();
+        let text = ev.remark.unwrap();
+        assert!(text.ends_with("..."));
+        assert_eq!(text.chars().count(), REMARK_MAX + 3);
     }
 
     #[test]

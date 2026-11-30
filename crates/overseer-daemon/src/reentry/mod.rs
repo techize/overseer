@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use overseer_proto::{
-    EnvName, Event, HookEvent, RanCommand, ReentryCard, Report, SelfReport, SlotId, Stamped,
+    EnvName, Event, HookEvent, RanCommand, ReentryCard, Report, SelfReport, SideRemark, SlotId,
+    Stamped,
 };
 use tokio::sync::broadcast;
 
@@ -20,6 +21,8 @@ use facts::{Fact, FactKind, Facts};
 
 /// Commands shown on a card.
 const RAN_SHOWN: usize = 8;
+/// Side agents' remarks shown on a card.
+const REMARKS_SHOWN: usize = 3;
 
 /// A path as its last three components.
 fn short_path(path: &str) -> String {
@@ -55,9 +58,20 @@ pub fn build_card(
     let ran: Vec<&str> = new_facts()
         .filter_map(|f| match &f.kind {
             FactKind::Ran(line) => Some(line.as_str()),
-            FactKind::Edited(_) => None,
+            _ => None,
         })
         .collect();
+    let remarks: Vec<SideRemark> = new_facts()
+        .filter_map(|f| match &f.kind {
+            FactKind::Remark { agent, text } => Some(SideRemark {
+                agent: agent.clone(),
+                text: text.clone(),
+                at: f.at,
+            }),
+            _ => None,
+        })
+        .collect();
+    let remarks_from = remarks.len().saturating_sub(REMARKS_SHOWN);
     // Every command after `since` counts for what was touched and applied,
     // not only the ones shown.
     let judged: Vec<RanCommand> = ran
@@ -84,10 +98,15 @@ pub fn build_card(
         ran: judged.into_iter().skip(shown).collect(),
         touched,
         applied,
+        remarks: remarks.into_iter().skip(remarks_from).collect(),
         self_report: report.map(|r| SelfReport {
             text: r.text.clone(),
             at: r.at,
-            stale: facts.iter().filter(|f| f.at > r.at).count() as u32,
+            // Only work makes a report stale; a side agent talking does not.
+            stale: facts
+                .iter()
+                .filter(|f| f.at > r.at && f.kind.is_work())
+                .count() as u32,
         }),
         haiku,
     })
@@ -261,6 +280,8 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }
@@ -287,6 +308,51 @@ mod tests {
         // A report alone is.
         let card = build_card(3, 10, &[], Some(&report(20, "new")), None, &p).unwrap();
         assert_eq!(card.self_report.unwrap().stale, 0);
+    }
+
+    fn said(at: i64, agent: &str, text: &str) -> Fact {
+        Fact {
+            at,
+            kind: FactKind::Remark {
+                agent: agent.into(),
+                text: text.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn card_shows_the_last_side_agent_remarks_since() {
+        let p = default_patterns();
+        // A remark alone is news.
+        let card =
+            build_card(3, 10, &[said(20, "reviewer", "looks fine")], None, None, &p).unwrap();
+        assert_eq!(
+            card.remarks,
+            [SideRemark {
+                agent: "reviewer".into(),
+                text: "looks fine".into(),
+                at: 20
+            }]
+        );
+        let facts = [
+            said(5, "Explore", "before you looked"),
+            said(20, "Explore", "one"),
+            said(30, "reviewer", "two"),
+            said(40, "Explore", "three"),
+            said(50, "reviewer", "prod limit below p99 on Mondays"),
+        ];
+        let card = build_card(3, 10, &facts, None, None, &p).unwrap();
+        let texts: Vec<&str> = card.remarks.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["two", "three", "prod limit below p99 on Mondays"]);
+        assert!(card.edited.is_empty() && card.ran.is_empty());
+    }
+
+    #[test]
+    fn a_remark_does_not_make_the_report_stale() {
+        let facts = [said(60, "reviewer", "ok"), ran(70, "cargo test -p demo")];
+        let r = report(50, "doing: tests / next: ask");
+        let card = build_card(3, 0, &facts, Some(&r), None, &default_patterns()).unwrap();
+        assert_eq!(card.self_report.unwrap().stale, 1);
     }
 
     #[test]
