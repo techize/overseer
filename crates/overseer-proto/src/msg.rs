@@ -132,6 +132,8 @@ pub enum HookKind {
     PreToolUse,
     /// Claude is asking permission to run a tool.
     PermissionRequest,
+    /// A side agent (subagent) finished; carries its last words.
+    SubagentStop,
     /// A hook this build does not know, so a newer hook cannot break an
     /// older daemon.
     #[serde(other)]
@@ -166,6 +168,13 @@ pub struct HookEvent {
     /// Path of the session's transcript file, as Claude reported it.
     #[serde(default)]
     pub transcript_path: Option<String>,
+    /// Claude Code's `agent_type` (the side agent's kind, e.g. `reviewer`),
+    /// for `SubagentStop`.
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    /// What a side agent said last, on `SubagentStop`: one line, cut short.
+    #[serde(default)]
+    pub remark: Option<String>,
     /// The question or permission prompt this event carries, if any.
     #[serde(default)]
     pub prompt: Option<PromptInfo>,
@@ -313,6 +322,15 @@ pub struct Stamped {
     pub at: i64,
 }
 
+/// What a side agent said last, quoted as it said it. `agent` is its kind
+/// (e.g. `reviewer`), `at` unix seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SideRemark {
+    pub agent: String,
+    pub text: String,
+    pub at: i64,
+}
+
 /// A slot's own last report, and how many things it did after it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfReport {
@@ -340,6 +358,9 @@ pub struct ReentryCard {
     /// target, deduped, newest last; not only those in `ran`.
     #[serde(default)]
     pub applied: Vec<String>,
+    /// The last side agents' remarks since `since`, newest last.
+    #[serde(default)]
+    pub remarks: Vec<SideRemark>,
     pub self_report: Option<SelfReport>,
     pub haiku: Option<Stamped>,
 }
@@ -885,7 +906,7 @@ pub enum Request {
     /// could not end (the daemon stops anyway and they keep running).
     StopAll,
     /// A Claude Code hook event, relayed by `overseer hook`.
-    Hook(HookEvent),
+    Hook(Box<HookEvent>),
     /// The slot's conversation in full, answered `Response::Conversation`.
     Conversation {
         slot: SlotId,
@@ -2408,7 +2429,7 @@ mod tests {
 
     #[test]
     fn hook_request_round_trips() {
-        let req = Request::Hook(HookEvent {
+        let req = Request::Hook(Box::new(HookEvent {
             slot: 1,
             event: HookKind::Stop,
             session_id: Some("abc".into()),
@@ -2420,8 +2441,10 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
-        });
+        }));
         let back: Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(back, req);
     }
@@ -2474,6 +2497,7 @@ mod tests {
             }],
             touched: vec![EnvName::Uat],
             applied: vec!["argocd app sync demo-api-uat".into()],
+            remarks: vec![],
             self_report: Some(SelfReport {
                 text: "synced uat".into(),
                 at: 120,
@@ -2579,7 +2603,7 @@ mod tests {
     #[test]
     fn unknown_hook_kind_reads_as_other() {
         let ev: HookEvent = serde_json::from_str(
-            r#"{"slot":1,"event":"SubagentStop","session_id":null,"tool":null,"detail":null,"notification":null}"#,
+            r#"{"slot":1,"event":"TeammateIdle","session_id":null,"tool":null,"detail":null,"notification":null}"#,
         )
         .unwrap();
         assert_eq!(ev.event, HookKind::Other);

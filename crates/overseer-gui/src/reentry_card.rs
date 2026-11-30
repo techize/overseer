@@ -33,6 +33,11 @@ pub enum CardLine {
     Touched(String),
     /// The commands since the look that write to a shared target.
     Applied(String),
+    /// A side agent's last words: its kind and what it said, quoted.
+    SideAgent {
+        agent: String,
+        text: String,
+    },
 }
 
 fn env_label(e: EnvName) -> &'static str {
@@ -76,6 +81,12 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
     if !card.applied.is_empty() {
         lines.push(CardLine::Applied(card.applied.join(", ")));
     }
+    for r in &card.remarks {
+        lines.push(CardLine::SideAgent {
+            agent: r.agent.clone(),
+            text: r.text.clone(),
+        });
+    }
     if !lines.is_empty() {
         let at = lines
             .iter()
@@ -86,6 +97,7 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
                         | CardLine::Ran(_)
                         | CardLine::Touched(_)
                         | CardLine::Applied(_)
+                        | CardLine::SideAgent { .. }
                 )
             })
             .unwrap_or(lines.len());
@@ -151,6 +163,9 @@ pub(crate) fn render_card(card: &ReentryCard, now: i64) -> Option<gpui::Div> {
             CardLine::Ran(t) => fact("ran", t),
             CardLine::Touched(t) => fact("touched", t),
             CardLine::Applied(t) => fact("applied", t),
+            CardLine::SideAgent { agent, text } => {
+                fact("side agent", format!("{agent}: \"{text}\""))
+            }
         })
         .collect();
     Some(
@@ -233,7 +248,7 @@ fn fact(name: &'static str, text: String) -> gpui::Div {
         .child(
             div()
                 .flex_none()
-                .w(px(48.))
+                .w(px(64.))
                 .text_color(rgb(colors::MUTED))
                 .child(name),
         )
@@ -321,7 +336,7 @@ pub(crate) type Cards = HashMap<SlotId, ReentryCard>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use overseer_proto::{RanCommand, SelfReport, Stamped};
+    use overseer_proto::{RanCommand, SelfReport, SideRemark, Stamped};
 
     fn demo() -> ReentryCard {
         ReentryCard {
@@ -345,6 +360,7 @@ mod tests {
             ],
             touched: vec![EnvName::Uat],
             applied: vec![],
+            remarks: vec![],
             self_report: Some(SelfReport {
                 text: "UAT values done, syncing to verify".into(),
                 at: 1_000_100,
@@ -432,12 +448,61 @@ mod tests {
             ran: vec![],
             touched: vec![],
             applied: vec!["git push origin demo-1".into()],
+            remarks: vec![],
             self_report: None,
             haiku: None,
         };
         let lines = card_lines(&c, 0);
         assert!(matches!(lines[0], CardLine::Since(_)));
         assert_eq!(lines[1], CardLine::Applied("git push origin demo-1".into()));
+    }
+
+    #[test]
+    fn side_agents_come_last_one_line_each() {
+        let mut c = demo();
+        c.remarks = vec![
+            SideRemark {
+                agent: "Explore".into(),
+                text: "found the values files".into(),
+                at: 1_000_150,
+            },
+            SideRemark {
+                agent: "reviewer".into(),
+                text: "prod limit below p99 on Mondays".into(),
+                at: 1_000_250,
+            },
+        ];
+        let lines = card_lines(&c, 0);
+        let tail = &lines[lines.len() - 3..];
+        assert_eq!(
+            tail,
+            [
+                CardLine::Touched("UAT".into()),
+                CardLine::SideAgent {
+                    agent: "Explore".into(),
+                    text: "found the values files".into()
+                },
+                CardLine::SideAgent {
+                    agent: "reviewer".into(),
+                    text: "prod limit below p99 on Mondays".into()
+                },
+            ]
+        );
+        // A remark alone still gets the header above it.
+        let alone = ReentryCard {
+            slot: 1,
+            since: 5,
+            edited: vec![],
+            ran: vec![],
+            touched: vec![],
+            applied: vec![],
+            remarks: c.remarks.clone(),
+            self_report: None,
+            haiku: None,
+        };
+        let lines = card_lines(&alone, 0);
+        assert!(matches!(lines[0], CardLine::Since(_)));
+        assert!(matches!(lines[1], CardLine::SideAgent { .. }));
     }
 
     #[test]
@@ -470,6 +535,7 @@ mod tests {
             ran: vec![],
             touched: vec![],
             applied: vec![],
+            remarks: vec![],
             self_report: None,
             haiku: None,
         };

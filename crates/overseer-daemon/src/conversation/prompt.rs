@@ -383,6 +383,8 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }

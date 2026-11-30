@@ -15,7 +15,10 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
     // These carry a prompt or a tool about to run, not a change of state.
     if matches!(
         ev.event,
-        HookKind::PreToolUse | HookKind::PermissionRequest | HookKind::Other
+        HookKind::PreToolUse
+            | HookKind::PermissionRequest
+            | HookKind::SubagentStop
+            | HookKind::Other
     ) {
         return prev.cloned();
     }
@@ -32,7 +35,10 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         }
         HookKind::Notification => (ActivityKind::NeedsYou, None, ev.notification.clone()),
         HookKind::Stop | HookKind::SessionStart => (ActivityKind::Idle, None, None),
-        HookKind::PreToolUse | HookKind::PermissionRequest | HookKind::Other => {
+        HookKind::PreToolUse
+        | HookKind::PermissionRequest
+        | HookKind::SubagentStop
+        | HookKind::Other => {
             unreachable!("returned above")
         }
     };
@@ -97,6 +103,8 @@ mod tests {
             run: None,
             agent_id: None,
             transcript_path: None,
+            agent_type: None,
+            remark: None,
             prompt: None,
         }
     }

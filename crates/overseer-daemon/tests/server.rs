@@ -947,6 +947,8 @@ fn hook(slot: u8, event: HookKind) -> HookEvent {
         run: None,
         agent_id: None,
         transcript_path: None,
+        agent_type: None,
+        remark: None,
         prompt: None,
     }
 }
@@ -963,7 +965,10 @@ impl Client {
     }
 
     async fn hook(&mut self, ev: HookEvent) {
-        assert_eq!(self.request(Request::Hook(ev)).await, Response::Ok);
+        assert_eq!(
+            self.request(Request::Hook(Box::new(ev))).await,
+            Response::Ok
+        );
     }
 }
 
@@ -7538,6 +7543,8 @@ async fn a_hooked_transcript_is_followed_and_answered() {
     let in_transcript = |slot, kind| HookEvent {
         session_id: Some("demo-session".into()),
         transcript_path: Some(path.to_string_lossy().into_owned()),
+        agent_type: None,
+        remark: None,
         ..hook(slot, kind)
     };
     c.hook(in_transcript(2, HookKind::SessionStart)).await;
@@ -7623,6 +7630,35 @@ async fn a_slots_edits_make_a_card_until_it_is_marked_seen() {
     ));
 }
 
+#[tokio::test]
+async fn a_side_agents_last_words_reach_the_card() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(2).await, Response::Ok);
+    c.hook(HookEvent {
+        agent_id: Some("ag-1".into()),
+        agent_type: Some("reviewer".into()),
+        remark: Some("prod limit below p99 on Mondays".into()),
+        ..hook(2, HookKind::SubagentStop)
+    })
+    .await;
+    let announced = timeout(WAIT * 2, async {
+        loop {
+            if let Frame::Event(Event::ReentryChanged(card)) =
+                c.recv().await.expect("connection closed")
+            {
+                return card;
+            }
+        }
+    })
+    .await
+    .expect("no reentry event");
+    assert_eq!(announced.remarks.len(), 1);
+    assert_eq!(announced.remarks[0].agent, "reviewer");
+    assert_eq!(announced.remarks[0].text, "prod limit below p99 on Mondays");
+    assert!(announced.edited.is_empty() && announced.ran.is_empty());
+}
+
 /// A prompt answered No (or Esc) fires no hook; the interrupt the transcript
 /// records is what takes the slot off Needs you (#123).
 #[tokio::test]
@@ -7640,6 +7676,8 @@ async fn an_interrupt_in_the_transcript_answers_needs_you() {
     let in_transcript = |kind| HookEvent {
         session_id: Some("demo-session".into()),
         transcript_path: Some(path.to_string_lossy().into_owned()),
+        agent_type: None,
+        remark: None,
         ..hook(2, kind)
     };
     c.hook(in_transcript(HookKind::SessionStart)).await;
