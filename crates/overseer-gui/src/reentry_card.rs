@@ -318,6 +318,32 @@ impl OverseerApp {
     }
 }
 
+impl OverseerApp {
+    /// Quitting leaves the open slot, so it counts as seen the same way
+    /// leaving it would. gpui gives this `SHUTDOWN_TIMEOUT` (100 ms) before
+    /// the app exits; the daemon is on a local socket, so that is plenty,
+    /// and a reply that comes later is lost with nothing to show it on.
+    pub(crate) fn seen_on_quit(&mut self) -> impl std::future::Future<Output = ()> + 'static {
+        let slot = slot_seen_on_quit(self.looked_since, self.selected, Instant::now());
+        let client = self.client.clone();
+        async move {
+            if let Some(slot) = slot {
+                let _ = client.request(Request::MarkSeen { slot }).await;
+            }
+        }
+    }
+}
+
+/// The slot to mark seen when the app quits: the selected one, if it was
+/// looked at long enough.
+pub fn slot_seen_on_quit(
+    looked_since: Option<Instant>,
+    selected: SlotId,
+    now: Instant,
+) -> Option<SlotId> {
+    looked_long_enough(looked_since, now).then_some(selected)
+}
+
 /// How long a slot has to stay selected, with the pane showing, before
 /// leaving it marks it seen. Arrowing or clicking across slots passes over
 /// them faster than that and leaves their cards alone.
@@ -518,6 +544,22 @@ mod tests {
         assert!(looked_long_enough(Some(t), t + Duration::from_secs(60)));
         // With the pane hidden it was never looked at.
         assert!(!looked_long_enough(None, t + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn quitting_marks_the_open_slot_seen_only_after_three_seconds() {
+        let t = Instant::now();
+        assert_eq!(slot_seen_on_quit(Some(t), 4, t + SEEN_AFTER), Some(4));
+        // Quit right after selecting it: it was passed over, not read.
+        assert_eq!(
+            slot_seen_on_quit(Some(t), 4, t + Duration::from_millis(500)),
+            None
+        );
+        // With the pane hidden nothing was looked at.
+        assert_eq!(
+            slot_seen_on_quit(None, 4, t + Duration::from_secs(60)),
+            None
+        );
     }
 
     #[test]

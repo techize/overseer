@@ -605,6 +605,8 @@ pub struct OverseerApp {
     _ticker: Option<Task<()>>,
     _events: Task<()>,
     _clicks: Task<()>,
+    /// Marks the open slot seen when the app quits; see `seen_on_quit`.
+    _quit: Subscription,
     /// A reconnect loop is running; see `connection_lost`.
     reconnecting: bool,
     /// A Refresh of the work sources is waiting for the daemon.
@@ -698,6 +700,7 @@ impl OverseerApp {
             _ticker: None,
             _events: events,
             _clicks: clicked,
+            _quit: cx.on_app_quit(|this, _| this.seen_on_quit()),
             reconnecting: false,
             refreshing_work: false,
         };
