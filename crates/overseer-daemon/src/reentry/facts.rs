@@ -44,18 +44,18 @@ impl Facts {
     }
 
     /// Keep a main-conversation `PostToolUse` that edited a file or ran a
-    /// command, and a side agent's `SubagentStop` that said something;
+    /// command, and a typed side agent's `SubagentStop` that said something;
     /// ignore everything else. True when a fact was kept.
     pub fn record(&mut self, slot: SlotId, at: i64, ev: &HookEvent) -> bool {
         if ev.event == HookKind::SubagentStop {
-            let Some(text) = ev.remark.clone() else {
+            // No kind means one of Claude Code's own helpers, not a side
+            // agent the session started.
+            let (Some(text), Some(agent)) = (
+                ev.remark.clone(),
+                ev.agent_type.clone().filter(|a| !a.is_empty()),
+            ) else {
                 return false;
             };
-            let agent = ev
-                .agent_type
-                .clone()
-                .filter(|a| !a.is_empty())
-                .unwrap_or_else(|| "agent".into());
             self.push(
                 slot,
                 Fact {
@@ -171,25 +171,22 @@ mod tests {
         e.agent_type = Some("reviewer".into());
         e.remark = Some("prod limit below p99 on Mondays".into());
         assert!(f.record(3, 10, &e));
-        // No words, nothing kept; no kind, a plain "agent".
+        // No words, nothing kept; no kind (one of Claude Code's own
+        // helpers), nothing kept either.
         e.remark = None;
         assert!(!f.record(3, 11, &e));
-        e.remark = Some("looked fine".into());
+        e.remark = Some("Keep".into());
         e.agent_type = None;
-        assert!(f.record(3, 12, &e));
+        assert!(!f.record(3, 12, &e));
+        e.agent_type = Some(String::new());
+        assert!(!f.record(3, 12, &e));
         let got: Vec<FactKind> = f.since(3, 0).into_iter().map(|f| f.kind).collect();
         assert_eq!(
             got,
-            vec![
-                FactKind::Remark {
-                    agent: "reviewer".into(),
-                    text: "prod limit below p99 on Mondays".into()
-                },
-                FactKind::Remark {
-                    agent: "agent".into(),
-                    text: "looked fine".into()
-                },
-            ]
+            vec![FactKind::Remark {
+                agent: "reviewer".into(),
+                text: "prod limit below p99 on Mondays".into()
+            },]
         );
         assert!(!got[0].is_work());
     }
