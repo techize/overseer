@@ -97,15 +97,28 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
 }
 
 /// The one line a waiting row shows under its text: the Haiku summary,
-/// else the session's report, first line only.
-pub fn row_hint(card: &ReentryCard) -> Option<String> {
-    let text = card
-        .haiku
-        .as_ref()
-        .map(|h| &h.text)
-        .or(card.self_report.as_ref().map(|s| &s.text))?;
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    Some(first.to_string())
+/// else the session's report, first line only, with its source and time.
+pub fn row_hint(card: &ReentryCard) -> Option<CardLine> {
+    let first = |t: &str| {
+        t.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(h) = &card.haiku {
+        if let Some(text) = first(&h.text) {
+            return Some(CardLine::Haiku {
+                text,
+                at: local_hhmm(h.at),
+            });
+        }
+    }
+    let s = card.self_report.as_ref()?;
+    Some(CardLine::Session {
+        text: first(&s.text)?,
+        at: local_hhmm(s.at),
+        stale: s.stale,
+    })
 }
 
 /// `stale: 2 edits since`, `stale: 1 edit since`.
@@ -131,51 +144,7 @@ pub(crate) fn render_card(card: &ReentryCard, now: i64) -> Option<gpui::Div> {
     let rows: Vec<gpui::Div> = lines
         .into_iter()
         .map(|l| match l {
-            CardLine::Haiku { text, at } => div()
-                .flex()
-                .gap_2()
-                .child(label("Haiku", colors::PURPLE))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_color(rgb(colors::TEXT))
-                        .child(text),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(colors::MUTED))
-                        .child(format!("({at})")),
-                ),
-            CardLine::Session { text, at, stale } => {
-                let when = if stale > 0 {
-                    format!("({at}, {})", stale_text(stale))
-                } else {
-                    format!("({at})")
-                };
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(label("Session", colors::ACCENT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_color(rgb(colors::TEXT_DIM))
-                            .child(format!("\"{text}\"")),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(if stale > 0 {
-                                colors::ORANGE
-                            } else {
-                                colors::MUTED
-                            }))
-                            .child(when),
-                    )
-            }
+            l @ (CardLine::Haiku { .. } | CardLine::Session { .. }) => summary_row(l, false),
             CardLine::Since(t) => div().text_color(rgb(colors::MUTED)).child(t),
             CardLine::Edited(t) => fact("edited", t),
             CardLine::Ran(t) => fact("ran", t),
@@ -196,6 +165,61 @@ pub(crate) fn render_card(card: &ReentryCard, now: i64) -> Option<gpui::Div> {
             .text_xs()
             .children(rows),
     )
+}
+
+/// A Haiku or Session line, labelled and timestamped; `one_line` cuts the
+/// text to the width like other single-line text.
+pub(crate) fn summary_row(l: CardLine, one_line: bool) -> gpui::Div {
+    match l {
+        CardLine::Haiku { text, at } => div()
+            .flex()
+            .gap_2()
+            .child(label("Haiku", colors::PURPLE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_color(rgb(colors::TEXT))
+                    .when(one_line, |d| d.truncate())
+                    .child(text),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(colors::MUTED))
+                    .child(format!("({at})")),
+            ),
+        CardLine::Session { text, at, stale } => {
+            let when = if stale > 0 {
+                format!("({at}, {})", stale_text(stale))
+            } else {
+                format!("({at})")
+            };
+            div()
+                .flex()
+                .gap_2()
+                .child(label("Session", colors::ACCENT))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_color(rgb(colors::TEXT_DIM))
+                        .when(one_line, |d| d.truncate())
+                        .child(format!("\"{text}\"")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(if stale > 0 {
+                            colors::ORANGE
+                        } else {
+                            colors::MUTED
+                        }))
+                        .child(when),
+                )
+        }
+        _ => div(),
+    }
 }
 
 /// A fact line, cut to the pane's width like the pane's other one-line text.
@@ -258,9 +282,22 @@ impl OverseerApp {
     /// The daemon does not broadcast after this, so the cached card is
     /// dropped and asked for again.
     pub(crate) fn mark_seen(&mut self, slot: SlotId, cx: &mut Context<Self>) {
-        self.send(Request::MarkSeen { slot }, cx);
         self.cards.remove(&slot);
-        self.request_card(slot, cx);
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let seen = client.request(Request::MarkSeen { slot }).await;
+            let _ = this.update(cx, |this, cx| {
+                match seen {
+                    Ok(Response::Error { message }) => this.status = Some(message),
+                    Err(e) => {
+                        this.status = Some(format!("{} ({e:#})", crate::terminal_view::LOST_DAEMON))
+                    }
+                    Ok(_) => {}
+                }
+                this.request_card(slot, cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -378,17 +415,28 @@ mod tests {
 
     #[test]
     fn row_hint_prefers_haiku() {
-        let mut c = demo();
-        assert_eq!(row_hint(&c).as_deref(), Some("Lowered UAT CPU requests."));
-        c.haiku = None;
+        let c = demo();
         assert_eq!(
-            row_hint(&c).as_deref(),
-            Some("UAT values done, syncing to verify")
+            row_hint(&c),
+            Some(CardLine::Haiku {
+                text: "Lowered UAT CPU requests.".into(),
+                at: local_hhmm(1_000_200)
+            })
         );
-        c.haiku = Some(Stamped {
-            text: "First line\nsecond line".into(),
-            at: 1,
-        });
-        assert_eq!(row_hint(&c).as_deref(), Some("First line"));
+    }
+
+    #[test]
+    fn row_hint_falls_back_to_the_session_with_stale() {
+        let mut c = demo();
+        c.haiku = None;
+        c.self_report.as_mut().unwrap().text = "First line\nsecond line".into();
+        assert_eq!(
+            row_hint(&c),
+            Some(CardLine::Session {
+                text: "First line".into(),
+                at: local_hhmm(1_000_100),
+                stale: 2
+            })
+        );
     }
 }

@@ -155,7 +155,7 @@ impl OverseerApp {
     pub(crate) fn render_attention(&self, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = rows(&self.attention, now);
         // One hint per row, in the same order: the slot's card summary.
-        let hints: Vec<Option<String>> = oldest_first(&self.attention)
+        let hints: Vec<Option<crate::reentry_card::CardLine>> = oldest_first(&self.attention)
             .into_iter()
             .map(|i| {
                 i.slot
@@ -244,9 +244,7 @@ impl OverseerApp {
                                     })),
                             ),
                     )
-                    .children(
-                        hint.map(|h| div().truncate().text_color(rgb(colors::MUTED)).child(h)),
-                    )
+                    .children(hint.map(|h| crate::reentry_card::summary_row(h, true)))
             })
             .collect();
         panel
