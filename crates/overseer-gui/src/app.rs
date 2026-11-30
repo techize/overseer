@@ -486,7 +486,7 @@ struct TermEntry {
 }
 
 pub struct OverseerApp {
-    client: Arc<Client>,
+    pub(crate) client: Arc<Client>,
     pub(crate) theme: Theme,
     pub(crate) slots: Vec<SlotInfo>,
     /// Work items, owners, source health and notices from the daemon.
@@ -499,6 +499,8 @@ pub struct OverseerApp {
     pub(crate) coord: CoordView,
     /// What is waiting on you, from the daemon; see `attention_view`.
     pub(crate) attention: AttentionView,
+    /// Each slot's re-entry card, by slot id; see `reentry_card`.
+    pub(crate) cards: crate::reentry_card::Cards,
     /// Today's sessions on a shared time axis, from the daemon; see
     /// `timeline_view`.
     pub(crate) timeline: DayView,
@@ -506,6 +508,9 @@ pub struct OverseerApp {
     pub(crate) convs: Vec<Conv>,
     /// The conversation pane beside the board is hidden; kept in `gui.toml`.
     pub(crate) pane_hidden: bool,
+    /// When the selected slot became selected with the pane showing;
+    /// `None` while the pane is hidden. See `reentry_card::looked_long_enough`.
+    pub(crate) looked_since: Option<std::time::Instant>,
     /// The pane's width, dragged by its left edge; kept in `gui.toml`.
     pub(crate) pane_width: f32,
     /// While the pane's edge is dragged: where the pointer went down and
@@ -637,9 +642,11 @@ impl OverseerApp {
             brain: empty_brain(),
             coord: empty_coord(),
             attention: AttentionView::default(),
+            cards: Default::default(),
             timeline: DayView::default(),
             convs: empty_convs(),
             pane_hidden: crate::kanban_size::pane_hidden_from(&crate::kanban_size::path()),
+            looked_since: None,
             pane_width: crate::kanban_size::pane_width_from(&crate::kanban_size::path()),
             pane_drag: None,
             reply_focus: cx.focus_handle(),
@@ -694,8 +701,10 @@ impl OverseerApp {
             reconnecting: false,
             refreshing_work: false,
         };
+        app.looked_since = (!app.pane_hidden).then(std::time::Instant::now);
         app.probe_daemon(cx);
         app.request_conversation(app.selected, cx);
+        app.request_card(app.selected, cx);
         app
     }
 
@@ -808,6 +817,7 @@ impl OverseerApp {
         // The list is the daemon's; with it gone, nothing is known to wait.
         // Reconnecting asks for it again.
         self.attention = AttentionView::default();
+        self.cards.clear();
         self.timeline = DayView::default();
         for conv in &mut self.convs {
             conv.clear();
@@ -883,6 +893,7 @@ impl OverseerApp {
         self._events = Self::listen(window, cx);
         Self::ask_for_lists(client, cx);
         self.request_conversation(self.selected, cx);
+        self.request_card(self.selected, cx);
         cx.notify();
     }
 
@@ -955,6 +966,11 @@ impl OverseerApp {
             } => {
                 crate::notify::set_dock_badge(view.count());
                 self.attention = view;
+                self.request_waiting_cards(cx);
+                cx.notify();
+            }
+            Frame::Event(Event::ReentryChanged(card)) => {
+                self.cards.insert(card.slot, card);
                 cx.notify();
             }
             // Today's timeline, asked for on connecting and resent whole when
@@ -1151,7 +1167,16 @@ impl OverseerApp {
     /// Selects `id`, and asks for its conversation when that is a change.
     pub(crate) fn select(&mut self, id: SlotId, cx: &mut Context<Self>) {
         if self.selected != id {
+            let left = self.selected;
             self.selected = id;
+            // Only a slot looked at for a while counts as seen; one passed
+            // over on the way keeps its card.
+            let now = std::time::Instant::now();
+            if crate::reentry_card::looked_long_enough(self.looked_since, now) {
+                self.mark_seen(left, cx);
+            }
+            self.looked_since = (!self.pane_hidden).then_some(now);
+            self.request_card(id, cx);
             self.request_conversation(id, cx);
         }
     }

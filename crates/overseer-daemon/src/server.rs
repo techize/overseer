@@ -30,6 +30,8 @@ use crate::launch::RoleDirs;
 use crate::ledger::Ledger;
 use crate::locks::{owned_items, LockService};
 use crate::manager::{valid_id, Attachment, SlotManager};
+use crate::reentry::haiku::{HaikuService, Look};
+use crate::reentry::{Announcer, ReentryService, ANNOUNCE_EVERY};
 use crate::relay::courier::Courier;
 use crate::settings::SettingsFiles;
 use crate::slot::CatchUp;
@@ -310,6 +312,7 @@ pub async fn run_until(
         events.clone(),
         cfg.settings.user().to_string(),
     );
+    let reentry = ReentryService::new(ledger.clone(), events.clone(), locks.patterns());
     let timeline = coord.watch(events.subscribe());
     let brain = BrainService::with_options(
         &cfg.settings,
@@ -359,6 +362,52 @@ pub async fn run_until(
     let manager: Manager = Arc::new(Mutex::new(mgr));
     // Before the spooled hooks, so a new transcript among them is followed.
     let conversation = ConversationService::spawn(ledger.clone(), manager.clone(), events.clone());
+    let haiku = {
+        let (look_manager, look_coord, look_reentry, look_conv) = (
+            manager.clone(),
+            coord.clone(),
+            reentry.clone(),
+            conversation.clone(),
+        );
+        let turns_conv = conversation.clone();
+        let service = HaikuService::new(
+            cfg.settings.reentry_haiku,
+            reentry.clone(),
+            env.clone(),
+            &state_dir,
+            Box::new(move |slot| {
+                let info = look_manager
+                    .lock()
+                    .unwrap()
+                    .list()
+                    .swap_remove(slot as usize);
+                let waiting = info
+                    .activity
+                    .as_ref()
+                    .is_some_and(|a| a.kind == overseer_proto::ActivityKind::NeedsYou)
+                    || look_conv.open_prompt(slot).is_some();
+                let view = look_coord.slot_view(slot);
+                let start = view.session_start(&info);
+                let card = look_reentry.card(slot, start, view.last_report(&info));
+                Look {
+                    card,
+                    waiting,
+                    start,
+                }
+            }),
+            Box::new(move |slot| turns_conv.current(slot).entries),
+        );
+        service.watch(events.subscribe());
+        service
+    };
+    let announcer = {
+        let (m, c, r) = (manager.clone(), coord.clone(), reentry.clone());
+        Announcer::new(
+            reentry.clone(),
+            Box::new(move |slot| slot_card(&m, &c, &r, slot)),
+            ANNOUNCE_EVERY,
+        )
+    };
     // Hooks that found no daemon were spooled. They come after the restore,
     // so what happened while down wins over the saved activity; an event of
     // a run that is no longer there is dropped by the same run check as a
@@ -369,7 +418,7 @@ pub async fn run_until(
                 tracing::info!("applying {} hook events spooled while down", events.len());
             }
             for ev in &events {
-                apply_hook(&manager, &locks, &conversation, ev);
+                apply_hook(&manager, &locks, &conversation, &reentry, &announcer, ev);
             }
         }
         Err(e) => tracing::warn!("hook spool not read: {e:#}"),
@@ -506,6 +555,9 @@ pub async fn run_until(
                             attention: attention.clone(),
                             timeline: day_timeline.clone(),
                             conversation: conversation.clone(),
+                            reentry: reentry.clone(),
+                            announcer: announcer.clone(),
+                            haiku: haiku.clone(),
                             eod: eod.clone(),
                         },
                         shutdown.clone(),
@@ -1116,6 +1168,9 @@ struct Services {
     attention: Arc<AttentionService>,
     timeline: Arc<TimelineService>,
     conversation: Arc<ConversationService>,
+    reentry: Arc<ReentryService>,
+    announcer: Arc<Announcer>,
+    haiku: Arc<HaikuService>,
     eod: Arc<EndOfDay>,
 }
 
@@ -1139,6 +1194,9 @@ async fn handle_conn(
         attention,
         timeline,
         conversation,
+        reentry,
+        announcer,
+        haiku,
         eod,
     } = services;
     let (mut rd, mut wr) = stream.into_split();
@@ -1249,6 +1307,9 @@ async fn handle_conn(
                         attention: &attention,
                         timeline: &timeline,
                         conversation: &conversation,
+                        reentry: &reentry,
+                        announcer: &announcer,
+                        haiku: &haiku,
                         eod: &eod,
                     };
                     handle_frame(f, &ctx, &outbox, &shutdown, &mut streams)
@@ -1297,6 +1358,9 @@ struct Ctx<'a> {
     attention: &'a Arc<AttentionService>,
     timeline: &'a Arc<TimelineService>,
     conversation: &'a Arc<ConversationService>,
+    reentry: &'a Arc<ReentryService>,
+    announcer: &'a Arc<Announcer>,
+    haiku: &'a Arc<HaikuService>,
     eod: &'a Arc<EndOfDay>,
 }
 
@@ -1679,6 +1743,21 @@ fn handle_request(
         Request::Timeline => Response::Timeline(ctx.timeline.current()),
         Request::Conversation { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),
         Request::Conversation { slot } => Response::Conversation(ctx.conversation.current(slot)),
+        Request::Reentry { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),
+        Request::Reentry { slot } => {
+            // Out of date or missing summaries are made in the background;
+            // the card is announced again when one lands.
+            ctx.haiku.maybe_run(slot);
+            Response::Reentry(slot_card(ctx.manager, ctx.coord, ctx.reentry, slot))
+        }
+        Request::MarkSeen { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),
+        Request::MarkSeen { slot } => match ctx.reentry.mark_seen(slot, unix_now()) {
+            Ok(()) => Response::Ok,
+            Err(e) => err(format!(
+                "marking {} seen failed: {e:#}",
+                overseer_proto::slot_name(slot)
+            )),
+        },
         // Answered in `handle_frame` from a task of their own (they wait on
         // the key lock and the screen); this arm only keeps the match whole.
         Request::Answer { .. } | Request::Reply { .. } | Request::Interrupt { .. } => {
@@ -1969,7 +2048,14 @@ fn handle_request(
         // Always Ok: a hook runs inside Claude and must never see a failure
         // because of the daemon's state.
         Request::Hook(ev) => {
-            apply_hook(manager, locks, ctx.conversation, &ev);
+            apply_hook(
+                manager,
+                locks,
+                ctx.conversation,
+                ctx.reentry,
+                ctx.announcer,
+                &ev,
+            );
             Response::Ok
         }
     }
@@ -1982,6 +2068,8 @@ fn apply_hook(
     manager: &Manager,
     locks: &LockService,
     conversation: &ConversationService,
+    reentry: &ReentryService,
+    announcer: &Arc<Announcer>,
     ev: &HookEvent,
 ) {
     let applies = {
@@ -1989,10 +2077,29 @@ fn apply_hook(
         m.hook(ev);
         m.hook_applies(ev)
     };
+    let now = unix_now();
     if applies {
         conversation.hook(ev);
+        // Only the fact is kept here; the card is built and sent after the
+        // hook's reply, at most once a second per slot.
+        if valid_id(ev.slot) && reentry.record(ev, now) {
+            announcer.schedule(ev.slot);
+        }
     }
-    locks.on_hook(ev, unix_now());
+    locks.on_hook(ev, now);
+}
+
+/// The slot's re-entry card, by the board's notion of its session start and
+/// its own last report.
+fn slot_card(
+    manager: &Manager,
+    coord: &CoordService,
+    reentry: &ReentryService,
+    slot: SlotId,
+) -> Option<overseer_proto::ReentryCard> {
+    let info = manager.lock().unwrap().list().swap_remove(slot as usize);
+    let view = coord.slot_view(slot);
+    reentry.card(slot, view.session_start(&info), view.last_report(&info))
 }
 
 /// Largest Output frame built by merging queued chunks.

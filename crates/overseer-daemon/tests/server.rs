@@ -64,6 +64,8 @@ fn offline_settings() -> overseer_daemon::Config {
         beads_dir: PathBuf::from("/nonexistent/overseer-test-beads"),
         brain_dir: PathBuf::from("/nonexistent/overseer-test-brain"),
         jira_command: vec![],
+        // Never a real `claude` from a test.
+        reentry_haiku: false,
         user_name: "Demo".into(),
         ..overseer_daemon::Config::default()
     }
@@ -1698,6 +1700,8 @@ impl Sources {
             ],
             jql: "project = DEMO".into(),
             ticket_pattern: r"DEMO-\d+".into(),
+            // Never a real `claude` from a test.
+            reentry_haiku: false,
             user_name: "Demo".into(),
             ..overseer_daemon::Config::default()
         }
@@ -7562,6 +7566,59 @@ async fn a_hooked_transcript_is_followed_and_answered() {
     }
     assert!(matches!(
         c.request(Request::Conversation { slot: 99 }).await,
+        Response::Error { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_slots_edits_make_a_card_until_it_is_marked_seen() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(2).await, Response::Ok);
+    let card = |r| match r {
+        Response::Reentry(card) => card,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(card(c.request(Request::Reentry { slot: 2 }).await), None);
+    c.hook(HookEvent {
+        tool: Some("Edit".into()),
+        detail: Some("/w/demo/charts/demo-api/values-uat.yaml".into()),
+        ..hook(2, HookKind::PostToolUse)
+    })
+    .await;
+    c.hook(HookEvent {
+        tool: Some("Edit".into()),
+        detail: Some("/w/demo/charts/demo-api/values-prod.yaml".into()),
+        ..hook(2, HookKind::PostToolUse)
+    })
+    .await;
+    // The two edits come in one announce, after the hooks were answered.
+    let announced = timeout(WAIT * 2, async {
+        loop {
+            if let Frame::Event(Event::ReentryChanged(card)) =
+                c.recv().await.expect("connection closed")
+            {
+                return card;
+            }
+        }
+    })
+    .await
+    .expect("no reentry event");
+    assert_eq!(
+        announced.edited,
+        [
+            "charts/demo-api/values-uat.yaml",
+            "charts/demo-api/values-prod.yaml"
+        ]
+    );
+    assert_eq!(
+        card(c.request(Request::Reentry { slot: 2 }).await),
+        Some(announced)
+    );
+    assert_eq!(c.request(Request::MarkSeen { slot: 2 }).await, Response::Ok);
+    assert_eq!(card(c.request(Request::Reentry { slot: 2 }).await), None);
+    assert!(matches!(
+        c.request(Request::Reentry { slot: 99 }).await,
         Response::Error { .. }
     ));
 }

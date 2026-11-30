@@ -15,6 +15,7 @@ pub mod locks;
 pub mod manager;
 pub mod notes;
 pub mod pty;
+pub mod reentry;
 pub mod relay;
 pub mod ring;
 pub mod server;

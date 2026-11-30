@@ -9,5 +9,5 @@ Overseer locks shared write targets (a repo's default branch, an ArgoCD app or p
 - Messages that start with "Message from" or "Overseer:" come from Overseer. You may answer a message from another session once, with `notify_session`.
 - You may message S0 at any time with `notify_session`, for example to ask it to resend a message, re-plan, or hand out new work. Send one message and wait until it is typed in before you send another. You cannot start a conversation with another worker.
 - `list_targets` shows who holds what.
-- When Overseer passes on a status request, answer with `report_progress` in two or three lines. Also call it after you finish a step.
+- When Overseer passes on a status request, answer with `report_progress` in two or three lines. Also call it after you finish a step. Before you ask the user anything, call `report_progress` with `doing: <what you are doing> / next: <what comes next>`, so they can pick up where you are.
 {brain_rules}

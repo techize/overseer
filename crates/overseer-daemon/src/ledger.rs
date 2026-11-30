@@ -233,7 +233,11 @@ ALTER TABLE pr_seen ADD COLUMN comments_read INTEGER;
 ALTER TABLE pr_seen ADD COLUMN build TEXT;
 ALTER TABLE pr_seen ADD COLUMN active_since INTEGER";
 
-const VERSION: i64 = 14;
+/// When the user last looked at each slot, for its re-entry card.
+const V15_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS slot_seen (
+    slot INTEGER PRIMARY KEY, at INTEGER NOT NULL)";
+
+const VERSION: i64 = 15;
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -247,7 +251,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 14] = [
+    let steps: [(i64, &str); 15] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -262,6 +266,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (12, V12_SCHEMA),
         (13, V13_SCHEMA),
         (14, V14_SCHEMA),
+        (15, V15_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1047,6 +1052,30 @@ impl Ledger {
         }
     }
 
+    /// Records that the user looked at `slot` at `at`, replacing the last time.
+    pub fn set_slot_seen(&self, slot: SlotId, at: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO slot_seen (slot, at) VALUES (?1, ?2)
+             ON CONFLICT(slot) DO UPDATE SET at = excluded.at",
+            rusqlite::params![slot, at],
+        )?;
+        Ok(())
+    }
+
+    /// When the user last looked at `slot`, if they have.
+    pub fn slot_seen(&self, slot: SlotId) -> Result<Option<i64>> {
+        let found =
+            self.conn()
+                .query_row("SELECT at FROM slot_seen WHERE slot = ?1", [slot], |r| {
+                    r.get::<_, i64>(0)
+                });
+        match found {
+            Ok(at) => Ok(Some(at)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Records that the user dismissed the attention row `key` as it was at
     /// `since` with `text`, replacing an earlier dismissal of the same key.
     pub fn dismiss_attention(&self, key: &str, since: i64, text: &str) -> Result<()> {
@@ -1239,10 +1268,25 @@ impl Ledger {
 
     /// The newest `limit` reports and state changes, newest first.
     pub fn reports(&self, limit: usize) -> Result<Vec<Report>> {
+        self.query_reports(
+            "SELECT id, at, slot, kind, text FROM reports ORDER BY id DESC LIMIT ?1",
+            rusqlite::params![limit as i64],
+        )
+    }
+
+    /// All the reports and state changes kept for `slot` (at most 200),
+    /// newest first.
+    pub fn slot_reports(&self, slot: SlotId) -> Result<Vec<Report>> {
+        self.query_reports(
+            "SELECT id, at, slot, kind, text FROM reports WHERE slot = ?1 ORDER BY id DESC",
+            rusqlite::params![slot],
+        )
+    }
+
+    fn query_reports(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Report>> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT id, at, slot, kind, text FROM reports ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
             let id: i64 = r.get(0)?;
             let kind: String = r.get(3)?;
             let Some(kind) = enum_from_name::<ReportKind>(&kind) else {
@@ -2534,6 +2578,41 @@ mod tests {
     }
 
     #[test]
+    fn slot_reports_are_one_slots_newest_first() {
+        let l = Ledger::in_memory();
+        l.add_report(3, ReportKind::State, "started", 10).unwrap();
+        l.add_report(4, ReportKind::Report, "other slot", 11)
+            .unwrap();
+        l.add_report(3, ReportKind::Report, "doing a", 12).unwrap();
+        let rows = l.slot_reports(3).unwrap();
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["doing a", "started"]);
+        assert!(l.slot_reports(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn slot_seen_round_trips_and_migrates() {
+        let path = temp_db("migrate-v15");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\n{V6_SCHEMA};\n{V7_SCHEMA};\n{V8_SCHEMA};\n{V9_SCHEMA};\n{V10_SCHEMA};\n{V11_SCHEMA};\n{V12_SCHEMA};\n{V13_SCHEMA};\n{V14_SCHEMA};\nPRAGMA user_version = 14;"
+            ))
+            .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), 15);
+        assert_eq!(l.slot_seen(3).unwrap(), None);
+        l.set_slot_seen(3, 100).unwrap();
+        assert_eq!(l.slot_seen(3).unwrap(), Some(100));
+        l.set_slot_seen(3, 250).unwrap();
+        assert_eq!(l.slot_seen(3).unwrap(), Some(250));
+        assert_eq!(l.slot_seen(4).unwrap(), None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn v13_ledger_upgrades_to_v14_and_starts_pr_activity_on_the_next_poll() {
         let path = temp_db("migrate-v14");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2550,7 +2629,7 @@ mod tests {
             .unwrap();
         }
         let l = Ledger::open(&path).unwrap();
-        assert_eq!(user_version(&l), 14);
+        assert_eq!(user_version(&l), VERSION);
         let rows = l.pr_seen().unwrap();
         assert_eq!((rows[0].comments, rows[0].active_since), (Some(2), None));
         rec(&l, &[demo_pr("demo-api", 1, Some(2))], &["demo-api"], 50);

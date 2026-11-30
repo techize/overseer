@@ -34,6 +34,8 @@ impl TempDaemon {
             beads_dir: "/nonexistent/overseer-test-beads".into(),
             brain_dir: "/nonexistent/overseer-test-brain".into(),
             jira_command: vec![],
+            // Never a real `claude` from a test.
+            reentry_haiku: false,
             user_name: "Demo".into(),
             ..overseer_daemon::Config::default()
         };

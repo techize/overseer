@@ -97,6 +97,21 @@ impl CoordService {
         }
     }
 
+    /// A view holding only `slot`'s own reports and state changes, enough
+    /// for `CoordView::session_start` and `last_report` of that slot; one
+    /// ledger query instead of the whole board's four.
+    pub fn slot_view(&self, slot: SlotId) -> CoordView {
+        CoordView {
+            summary: None,
+            plans: Vec::new(),
+            reports: self.ledger.slot_reports(slot).unwrap_or_else(|e| {
+                tracing::warn!("{}'s reports unreadable: {e:#}", slot_name(slot));
+                Vec::new()
+            }),
+            status_asked: Vec::new(),
+        }
+    }
+
     fn announce(&self) {
         let _ = self.events.send(Event::CoordChanged(self.view()));
     }
