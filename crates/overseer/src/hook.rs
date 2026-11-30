@@ -102,6 +102,55 @@ fn remark(text: &str) -> Option<String> {
     Some(format!("{}...", cut.trim_end()))
 }
 
+/// How much of the end of a side agent's transcript is read for its
+/// handback. The handback is its last turn, so a tail this size holds it
+/// without reading a long transcript whole on every stop.
+const HANDBACK_TAIL: u64 = 256 * 1024;
+
+/// What a side agent said last, for `SubagentStop`. Claude Code's own
+/// helpers stop with no `agent_type`; they are not side agents and say
+/// nothing here. A side agent answers with a `SubagentHandback` tool call
+/// and often writes no closing text, so the last handback in its transcript
+/// wins over `last_assistant_message`.
+fn side_agent_words(json: &serde_json::Value) -> Option<String> {
+    let typed = json.get("agent_type").and_then(|t| t.as_str());
+    if typed.is_none_or(str::is_empty) {
+        return None;
+    }
+    json.get("agent_transcript_path")
+        .and_then(|p| p.as_str())
+        .and_then(|p| last_handback(std::path::Path::new(p)))
+        .or_else(|| Some(json.get("last_assistant_message")?.as_str()?.to_string()))
+}
+
+/// The `message` of the last `SubagentHandback` call in a transcript.
+/// `None` when the file cannot be read or holds no handback.
+fn last_handback(path: &std::path::Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(HANDBACK_TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    // A line cut by the tail's start fails to parse and is skipped.
+    tail.split(|b| *b == b'\n').rev().find_map(|line| {
+        let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+        entry
+            .pointer("/message/content")?
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|c| {
+                c.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                    && c.get("name").and_then(|n| n.as_str()) == Some("SubagentHandback")
+            })?
+            .pointer("/input/message")?
+            .as_str()
+            .map(String::from)
+    })
+}
+
 /// Empty stdin is a valid event (only slot and kind are needed); non-empty
 /// stdin that is not a JSON object is not.
 pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent> {
@@ -128,7 +177,7 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         transcript_path: text("transcript_path"),
         agent_type: text("agent_type"),
         remark: (event == HookKind::SubagentStop)
-            .then(|| text("last_assistant_message"))
+            .then(|| side_agent_words(&json))
             .flatten()
             .and_then(|t| remark(&t)),
         prompt: prompt_of(event_name, &json),
@@ -421,6 +470,73 @@ mod tests {
         // Only a side agent's stop is a remark, never the main Stop.
         let main = br#"{"last_assistant_message":"Done."}"#;
         assert_eq!(parse_hook("Stop", "S3", main).unwrap().remark, None);
+    }
+
+    /// One transcript line: an assistant turn that calls `tool` with `input`.
+    fn tool_line(tool: &str, input: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu", "name": tool, "input": input}
+            ]}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn subagent_stop_reads_the_handback_from_the_agent_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-ag-3.jsonl");
+        let lines = [
+            tool_line("SubagentHandback", serde_json::json!({"message": "first try"})),
+            tool_line("Bash", serde_json::json!({"command": "ls"})),
+            "not json".to_string(),
+            tool_line(
+                "SubagentHandback",
+                serde_json::json!({"message": "Found it:\n  the cache\n is stale."}),
+            ),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu","content":"ok"}]}}"#.to_string(),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let stdin = serde_json::json!({
+            "agent_id": "ag-3",
+            "agent_type": "Explore",
+            "agent_transcript_path": path,
+            "last_assistant_message": "",
+        })
+        .to_string();
+        let ev = parse_hook("SubagentStop", "S2", stdin.as_bytes()).unwrap();
+        assert_eq!(ev.remark.as_deref(), Some("Found it: the cache is stale."));
+
+        // No handback in the transcript, or no transcript: the last text.
+        std::fs::write(&path, tool_line("Bash", serde_json::json!({})) + "\n").unwrap();
+        let stdin = serde_json::json!({
+            "agent_type": "Explore",
+            "agent_transcript_path": path,
+            "last_assistant_message": "Plain words.",
+        })
+        .to_string();
+        let ev = parse_hook("SubagentStop", "S2", stdin.as_bytes()).unwrap();
+        assert_eq!(ev.remark.as_deref(), Some("Plain words."));
+        let gone = r#"{"agent_type":"Explore","agent_transcript_path":"/nonexistent/a.jsonl","last_assistant_message":"Still here."}"#;
+        let ev = parse_hook("SubagentStop", "S2", gone.as_bytes()).unwrap();
+        assert_eq!(ev.remark.as_deref(), Some("Still here."));
+    }
+
+    #[test]
+    fn a_subagent_with_no_type_makes_no_remark() {
+        // Claude Code's own helpers (reply suggestions and the like) stop
+        // with no agent_type; their words are not a side agent's.
+        let stdin = br#"{"agent_id":"ag-4","last_assistant_message":"Keep"}"#;
+        assert_eq!(
+            parse_hook("SubagentStop", "S1", stdin).unwrap().remark,
+            None
+        );
+        let blank = br#"{"agent_id":"ag-4","agent_type":"","last_assistant_message":"Keep"}"#;
+        assert_eq!(
+            parse_hook("SubagentStop", "S1", blank).unwrap().remark,
+            None
+        );
     }
 
     #[test]
