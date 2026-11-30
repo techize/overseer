@@ -33,24 +33,25 @@ impl Facts {
     }
 
     /// Keep a main-conversation `PostToolUse` that edited a file or ran a
-    /// command; ignore everything else.
-    pub fn record(&mut self, slot: SlotId, at: i64, ev: &HookEvent) {
+    /// command; ignore everything else. True when a fact was kept.
+    pub fn record(&mut self, slot: SlotId, at: i64, ev: &HookEvent) -> bool {
         if ev.event != HookKind::PostToolUse || ev.agent_id.is_some() {
-            return;
+            return false;
         }
         let (Some(tool), Some(detail)) = (ev.tool.as_deref(), ev.detail.as_ref()) else {
-            return;
+            return false;
         };
         let kind = match tool {
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => FactKind::Edited(detail.clone()),
             "Bash" => FactKind::Ran(detail.clone()),
-            _ => return,
+            _ => return false,
         };
         let facts = self.by_slot.entry(slot).or_default();
         facts.push_back(Fact { at, kind });
         if facts.len() > CAP {
             facts.pop_front();
         }
+        true
     }
 
     /// Facts strictly after `at`, oldest first.

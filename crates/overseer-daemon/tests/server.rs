@@ -7566,6 +7566,46 @@ async fn a_hooked_transcript_is_followed_and_answered() {
     ));
 }
 
+#[tokio::test]
+async fn a_slots_edits_make_a_card_until_it_is_marked_seen() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(2).await, Response::Ok);
+    let card = |r| match r {
+        Response::Reentry(card) => card,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(card(c.request(Request::Reentry { slot: 2 }).await), None);
+    c.hook(HookEvent {
+        tool: Some("Edit".into()),
+        detail: Some("/w/demo/charts/demo-api/values-uat.yaml".into()),
+        ..hook(2, HookKind::PostToolUse)
+    })
+    .await;
+    let announced = timeout(WAIT * 2, async {
+        loop {
+            if let Frame::Event(Event::ReentryChanged(card)) =
+                c.recv().await.expect("connection closed")
+            {
+                return card;
+            }
+        }
+    })
+    .await
+    .expect("no reentry event");
+    assert_eq!(announced.edited, ["charts/demo-api/values-uat.yaml"]);
+    assert_eq!(
+        card(c.request(Request::Reentry { slot: 2 }).await),
+        Some(announced)
+    );
+    assert_eq!(c.request(Request::MarkSeen { slot: 2 }).await, Response::Ok);
+    assert_eq!(card(c.request(Request::Reentry { slot: 2 }).await), None);
+    assert!(matches!(
+        c.request(Request::Reentry { slot: 99 }).await,
+        Response::Error { .. }
+    ));
+}
+
 /// A prompt answered No (or Esc) fires no hook; the interrupt the transcript
 /// records is what takes the slot off Needs you (#123).
 #[tokio::test]

@@ -296,6 +296,46 @@ pub struct ConversationView {
     pub context: Option<u64>,
 }
 
+/// One shell command a slot ran, for the re-entry card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RanCommand {
+    pub line: String,
+    /// The environments the line names (empty for a plain local command).
+    pub envs: Vec<EnvName>,
+    /// The lock matcher sees the line write to a shared target.
+    pub write: bool,
+}
+
+/// Text and when it was written, unix seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stamped {
+    pub text: String,
+    pub at: i64,
+}
+
+/// A slot's own last report, and how many things it did after it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfReport {
+    pub text: String,
+    pub at: i64,
+    /// The facts (edits and commands) after `at`: how far the report lags.
+    pub stale: u32,
+}
+
+/// What a slot did since Jonathan last looked at it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReentryCard {
+    pub slot: SlotId,
+    /// The moment the card counts from, unix seconds.
+    pub since: i64,
+    /// Files edited, as their last three path components, in last-edit order.
+    pub edited: Vec<String>,
+    /// The latest commands, newest last.
+    pub ran: Vec<RanCommand>,
+    pub self_report: Option<SelfReport>,
+    pub haiku: Option<Stamped>,
+}
+
 /// Your answer to a prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -840,6 +880,14 @@ pub enum Request {
     Hook(HookEvent),
     /// The slot's conversation in full, answered `Response::Conversation`.
     Conversation {
+        slot: SlotId,
+    },
+    /// The slot's re-entry card, answered `Response::Reentry`.
+    Reentry {
+        slot: SlotId,
+    },
+    /// Jonathan looked at the slot: the next card counts from now.
+    MarkSeen {
         slot: SlotId,
     },
     /// Answers the slot's pending prompt `prompt`.
@@ -1455,6 +1503,8 @@ pub enum Response {
         paths: Vec<String>,
     },
     Conversation(ConversationView),
+    /// The answer to `Reentry`: `None` when the slot did nothing new.
+    Reentry(Option<ReentryCard>),
     Slots(Vec<SlotInfo>),
     Error {
         message: String,
@@ -1513,6 +1563,7 @@ pub enum Event {
     AttentionChanged(AttentionView),
     TimelineChanged(DayView),
     ConversationChanged(ConversationView),
+    ReentryChanged(ReentryCard),
     /// An event type this build does not know, built only by the decoder so
     /// a newer daemon cannot break an older client. Never sent.
     #[serde(skip)]
@@ -1532,6 +1583,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "AttentionChanged",
     "TimelineChanged",
     "ConversationChanged",
+    "ReentryChanged",
 ];
 
 /// Why something is on the attention queue.
@@ -2013,13 +2065,14 @@ mod tests {
             Event::AttentionChanged(AttentionView::default()),
             Event::TimelineChanged(DayView::default()),
             Event::ConversationChanged(demo_view()),
+            Event::ReentryChanged(demo_card()),
         ];
         for ev in events {
             let v: serde_json::Value = serde_json::to_value(&ev).unwrap();
             let name = v["type"].as_str().unwrap().to_string();
             assert!(EVENT_TYPES.contains(&name.as_str()), "{name} not listed");
         }
-        assert_eq!(EVENT_TYPES.len(), 8);
+        assert_eq!(EVENT_TYPES.len(), 9);
         assert!(serde_json::to_string(&Event::Unknown { kind: "x".into() }).is_err());
     }
 
@@ -2399,6 +2452,42 @@ mod tests {
             }),
             context: Some(41_312),
         }
+    }
+
+    fn demo_card() -> ReentryCard {
+        ReentryCard {
+            slot: 2,
+            since: 100,
+            edited: vec!["charts/demo-api/values-uat.yaml".into()],
+            ran: vec![RanCommand {
+                line: "argocd app sync demo-api-uat".into(),
+                envs: vec![EnvName::Uat],
+                write: true,
+            }],
+            self_report: Some(SelfReport {
+                text: "synced uat".into(),
+                at: 120,
+                stale: 1,
+            }),
+            haiku: Some(Stamped {
+                text: "Synced demo-api to uat.".into(),
+                at: 130,
+            }),
+        }
+    }
+
+    #[test]
+    fn reentry_types_round_trip() {
+        fn rt<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
+            let back: T = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+            assert_eq!(back, v);
+        }
+        rt(Request::Reentry { slot: 2 });
+        rt(Request::MarkSeen { slot: 2 });
+        rt(Response::Reentry(Some(demo_card())));
+        rt(Response::Reentry(None));
+        rt(Event::ReentryChanged(demo_card()));
+        assert!(EVENT_TYPES.contains(&"ReentryChanged"));
     }
 
     #[test]

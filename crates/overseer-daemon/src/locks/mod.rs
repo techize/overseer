@@ -155,6 +155,11 @@ impl LockService {
         })
     }
 
+    /// The live patterns the lock matcher uses.
+    pub fn patterns(&self) -> Arc<[Pattern]> {
+        self.patterns.clone()
+    }
+
     /// Sets how to learn which slots have no session, so relays Overseer
     /// queues for them are dropped at once. Set once at start-up; it must
     /// not call back into the lock service.
