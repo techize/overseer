@@ -175,6 +175,11 @@ pub struct HookEvent {
     /// What a side agent said last, on `SubagentStop`: one line, cut short.
     #[serde(default)]
     pub remark: Option<String>,
+    /// A typed side agent's own transcript, on `SubagentStop`. An
+    /// interactive session writes it just after the event, so the daemon
+    /// reads the handback from it later when `remark` is empty.
+    #[serde(default)]
+    pub agent_transcript: Option<String>,
     /// The question or permission prompt this event carries, if any.
     #[serde(default)]
     pub prompt: Option<PromptInfo>,
@@ -2443,6 +2448,7 @@ mod tests {
             transcript_path: None,
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             prompt: None,
         }));
         let back: Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();

@@ -9,6 +9,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use overseer_proto::handback;
 use overseer_proto::msg::{PromptInfo, Question};
 use overseer_proto::{
     paths, spool, BashCheck, Client, HookEvent, HookKind, Request, Response, SlotId, WriteCheck,
@@ -22,8 +23,6 @@ const DELIVER_WITHIN: Duration = Duration::from_millis(50);
 /// command is allowed: a slow daemon never stops work.
 const CHECK_WITHIN: Duration = Duration::from_secs(1);
 const DETAIL_MAX: usize = 80;
-/// A side agent's last words are cut to this many chars.
-const REMARK_MAX: usize = 200;
 /// Slots are S0 to S6; the daemon's manager owns the same bound.
 const SLOT_COUNT: SlotId = 7;
 
@@ -87,68 +86,27 @@ fn is_question(json: &serde_json::Value) -> bool {
     json.get("tool_name").and_then(|t| t.as_str()) == Some("AskUserQuestion")
 }
 
-/// A side agent's last message as one line: whitespace runs become one
-/// space, cut to `REMARK_MAX` chars (never mid-character) with "...".
-/// `None` when there is no text.
-fn remark(text: &str) -> Option<String> {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() {
-        return None;
-    }
-    if line.chars().count() <= REMARK_MAX {
-        return Some(line);
-    }
-    let cut: String = line.chars().take(REMARK_MAX).collect();
-    Some(format!("{}...", cut.trim_end()))
+/// A typed side agent, for `SubagentStop`. Claude Code's own helpers stop
+/// with no `agent_type`; they are not side agents and say nothing here.
+fn is_side_agent(json: &serde_json::Value) -> bool {
+    json.get("agent_type")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| !t.is_empty())
 }
 
-/// How much of the end of a side agent's transcript is read for its
-/// handback. The handback is its last turn, so a tail this size holds it
-/// without reading a long transcript whole on every stop.
-const HANDBACK_TAIL: u64 = 256 * 1024;
-
-/// What a side agent said last, for `SubagentStop`. Claude Code's own
-/// helpers stop with no `agent_type`; they are not side agents and say
-/// nothing here. A side agent answers with a `SubagentHandback` tool call
-/// and often writes no closing text, so the last handback in its transcript
-/// wins over `last_assistant_message`.
+/// What a side agent said last, for `SubagentStop`. A side agent answers
+/// with a `SubagentHandback` tool call and often writes no closing text, so
+/// the last handback in its transcript wins over `last_assistant_message`.
+/// An interactive session writes that transcript only after this event;
+/// the daemon then reads it from `agent_transcript`.
 fn side_agent_words(json: &serde_json::Value) -> Option<String> {
-    let typed = json.get("agent_type").and_then(|t| t.as_str());
-    if typed.is_none_or(str::is_empty) {
+    if !is_side_agent(json) {
         return None;
     }
     json.get("agent_transcript_path")
         .and_then(|p| p.as_str())
-        .and_then(|p| last_handback(std::path::Path::new(p)))
+        .and_then(|p| handback::last_handback(std::path::Path::new(p)))
         .or_else(|| Some(json.get("last_assistant_message")?.as_str()?.to_string()))
-}
-
-/// The `message` of the last `SubagentHandback` call in a transcript.
-/// `None` when the file cannot be read or holds no handback.
-fn last_handback(path: &std::path::Path) -> Option<String> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(HANDBACK_TAIL)))
-        .ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    // A line cut by the tail's start fails to parse and is skipped.
-    tail.split(|b| *b == b'\n').rev().find_map(|line| {
-        let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
-        entry
-            .pointer("/message/content")?
-            .as_array()?
-            .iter()
-            .rev()
-            .find(|c| {
-                c.get("type").and_then(|t| t.as_str()) == Some("tool_use")
-                    && c.get("name").and_then(|n| n.as_str()) == Some("SubagentHandback")
-            })?
-            .pointer("/input/message")?
-            .as_str()
-            .map(String::from)
-    })
 }
 
 /// Empty stdin is a valid event (only slot and kind are needed); non-empty
@@ -179,7 +137,10 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         remark: (event == HookKind::SubagentStop)
             .then(|| side_agent_words(&json))
             .flatten()
-            .and_then(|t| remark(&t)),
+            .and_then(|t| handback::remark(&t)),
+        agent_transcript: (event == HookKind::SubagentStop && is_side_agent(&json))
+            .then(|| text("agent_transcript_path"))
+            .flatten(),
         prompt: prompt_of(event_name, &json),
     })
 }
@@ -524,6 +485,27 @@ mod tests {
     }
 
     #[test]
+    fn an_interactive_stop_passes_the_transcript_on() {
+        // An interactive session writes the agent's transcript just after
+        // the event and sends no last text: no words yet, but the daemon
+        // gets the path to read them from later.
+        let stdin = r#"{"agent_id":"ag-5","agent_type":"Explore","agent_transcript_path":"/nonexistent/agent-ag-5.jsonl"}"#;
+        let ev = parse_hook("SubagentStop", "S2", stdin.as_bytes()).unwrap();
+        assert_eq!(ev.remark, None);
+        assert_eq!(
+            ev.agent_transcript.as_deref(),
+            Some("/nonexistent/agent-ag-5.jsonl")
+        );
+        // Not for a helper with no type, and only on SubagentStop.
+        let helper = r#"{"agent_id":"ag-6","agent_transcript_path":"/nonexistent/h.jsonl"}"#;
+        let ev = parse_hook("SubagentStop", "S2", helper.as_bytes()).unwrap();
+        assert_eq!(ev.agent_transcript, None);
+        let post = r#"{"tool_name":"Bash","agent_type":"Explore","agent_transcript_path":"/nonexistent/p.jsonl"}"#;
+        let ev = parse_hook("PostToolUse", "S2", post.as_bytes()).unwrap();
+        assert_eq!(ev.agent_transcript, None);
+    }
+
+    #[test]
     fn a_subagent_with_no_type_makes_no_remark() {
         // Claude Code's own helpers (reply suggestions and the like) stop
         // with no agent_type; their words are not a side agent's.
@@ -541,6 +523,7 @@ mod tests {
 
     #[test]
     fn a_long_remark_is_cut_on_a_char() {
+        use overseer_proto::handback::REMARK_MAX;
         let long = "\u{e9}".repeat(REMARK_MAX + 10);
         let stdin = format!(r#"{{"agent_type":"Explore","last_assistant_message":"{long}"}}"#);
         let ev = parse_hook("SubagentStop", "S1", stdin.as_bytes()).unwrap();
