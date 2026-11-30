@@ -47,6 +47,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0x751ce33e657e6c1f, // phase 5
     0xaba64201957d69d7, // before the user's name was a placeholder
     0x906c2b3901ce9b53, // before workers could message S0
+    0x97d8166a334cb45c, // before workers reported doing/next ahead of a question (2026-11-30)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -1270,6 +1271,26 @@ mod tests {
         assert!(!roles.join("worker.md.new").exists());
     }
 
+    const BEFORE_REENTRY_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-reentry/worker.md");
+
+    #[test]
+    fn worker_role_from_before_reentry_upgrades() {
+        assert_eq!(text_hash(BEFORE_REENTRY_WORKER), 0x97d8166a334cb45c);
+        assert!(PREVIOUS_WORKER.contains(&text_hash(BEFORE_REENTRY_WORKER)));
+        let dir = temp("beforereentry");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_REENTRY_WORKER).unwrap();
+        let path = ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap().trim_end(),
+            WORKER_ROLE.trim_end()
+        );
+        assert!(!roles.join("worker.md.new").exists());
+        assert!(WORKER_ROLE.contains("Before you ask the user anything, call `report_progress`"));
+    }
+
     #[test]
     fn worker_role_says_workers_may_message_s0() {
         assert!(WORKER_ROLE.contains("You may message S0 at any time"));
@@ -1461,7 +1482,7 @@ mod tests {
             !off.contains("{brain_rules}") && !off.contains("Sessions/"),
             "{off}"
         );
-        assert!(off.ends_with("step.\n"), "{off:?}");
+        assert!(off.ends_with("where you are.\n"), "{off:?}");
         assert!(!off.contains("\n\n\n"), "{off:?}");
     }
 
