@@ -52,12 +52,14 @@ Session  "UAT values done, syncing to verify"          (09:52, stale: 2 edits si
 Since you looked (09:40)
   edited   charts/demo-api/values-uat.yaml, values-prod.yaml
   ran      kubectl top (uat), argocd app diff demo-api-uat
-  touched  UAT only, nothing applied
+  touched  UAT
+  applied  argocd app sync demo-api-uat
   side agent  reviewer: "prod limit below p99 on Mondays"
 Asking  Sync demo-api-uat (scoped)?
 ```
 
-- **"Since you looked"** starts at the last time the user had that slot open in the conversation pane. A slot the user has never opened starts at the slot's start.
+- **"Since you looked"** starts at the last time the user had that slot open in the conversation pane for at least 3 seconds; slots passed over while moving the selection do not count. A slot the user has never opened starts at the slot's start.
+- **Touched and applied** cover every command since the last look, not only the ones listed. `touched` names the environments (TEST, UAT, PROD) that infrastructure commands named; `applied` lists the commands the lock matcher sees write to a shared target. Each line shows only when there is something to show; the card never claims that nothing was applied.
 - **Self-report:** the worker role asks each session to call `report_progress` with "doing / next" before it asks the user anything. The card marks the line stale when edits or commands came after it.
 - **Haiku runs:** when a slot starts waiting on the user, and when the user opens a slot that has new activity since its last summary. At most one run per slot at a time, a 30 second timeout. On failure or timeout the card shows the facts and the self-report, with no Haiku line.
 - **Haiku input:** the factual list plus the last few transcript turns, never the whole transcript. No tools, and outside Overseer's hooks and role.

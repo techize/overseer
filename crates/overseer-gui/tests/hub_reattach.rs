@@ -85,6 +85,8 @@ async fn setup(name: &str) -> Setup {
             beads_dir: "/nonexistent/overseer-test-beads".into(),
             brain_dir: "/nonexistent/overseer-test-brain".into(),
             jira_command: vec![],
+            // Never a real `claude` from a test.
+            reentry_haiku: false,
             ..overseer_daemon::Config::default()
         },
     }));

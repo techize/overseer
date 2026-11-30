@@ -508,6 +508,9 @@ pub struct OverseerApp {
     pub(crate) convs: Vec<Conv>,
     /// The conversation pane beside the board is hidden; kept in `gui.toml`.
     pub(crate) pane_hidden: bool,
+    /// When the selected slot became selected with the pane showing;
+    /// `None` while the pane is hidden. See `reentry_card::looked_long_enough`.
+    pub(crate) looked_since: Option<std::time::Instant>,
     /// The pane's width, dragged by its left edge; kept in `gui.toml`.
     pub(crate) pane_width: f32,
     /// While the pane's edge is dragged: where the pointer went down and
@@ -643,6 +646,7 @@ impl OverseerApp {
             timeline: DayView::default(),
             convs: empty_convs(),
             pane_hidden: crate::kanban_size::pane_hidden_from(&crate::kanban_size::path()),
+            looked_since: None,
             pane_width: crate::kanban_size::pane_width_from(&crate::kanban_size::path()),
             pane_drag: None,
             reply_focus: cx.focus_handle(),
@@ -697,6 +701,7 @@ impl OverseerApp {
             reconnecting: false,
             refreshing_work: false,
         };
+        app.looked_since = (!app.pane_hidden).then(std::time::Instant::now);
         app.probe_daemon(cx);
         app.request_conversation(app.selected, cx);
         app.request_card(app.selected, cx);
@@ -1164,9 +1169,13 @@ impl OverseerApp {
         if self.selected != id {
             let left = self.selected;
             self.selected = id;
-            if !self.pane_hidden {
+            // Only a slot looked at for a while counts as seen; one passed
+            // over on the way keeps its card.
+            let now = std::time::Instant::now();
+            if crate::reentry_card::looked_long_enough(self.looked_since, now) {
                 self.mark_seen(left, cx);
             }
+            self.looked_since = (!self.pane_hidden).then_some(now);
             self.request_card(id, cx);
             self.request_conversation(id, cx);
         }

@@ -3,6 +3,7 @@
 //! (`card_lines`); the pane and the waiting list draw it.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight};
 use overseer_proto::{local_hhmm, EnvName, ReentryCard, Request, Response, SlotId};
@@ -28,7 +29,10 @@ pub enum CardLine {
     Since(String),
     Edited(String),
     Ran(String),
+    /// The environments named since the look, e.g. `UAT, PROD`.
     Touched(String),
+    /// The commands since the look that write to a shared target.
+    Applied(String),
 }
 
 fn env_label(e: EnvName) -> &'static str {
@@ -63,20 +67,14 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
         let ran: Vec<&str> = card.ran.iter().map(|r| r.line.as_str()).collect();
         lines.push(CardLine::Ran(ran.join(", ")));
     }
-    let mut envs: Vec<EnvName> = card.ran.iter().flat_map(|r| r.envs.clone()).collect();
-    envs.sort();
-    envs.dedup();
-    if !envs.is_empty() {
-        let names: Vec<&str> = envs.into_iter().map(env_label).collect();
-        let applied = if card.ran.iter().any(|r| r.write) {
-            "applied"
-        } else {
-            "nothing applied"
-        };
-        lines.push(CardLine::Touched(format!(
-            "{}, {applied}",
-            names.join(", ")
-        )));
+    // Both come from every command since the look, not only those shown,
+    // and say only what was seen: no line means nothing was.
+    if !card.touched.is_empty() {
+        let names: Vec<&str> = card.touched.iter().copied().map(env_label).collect();
+        lines.push(CardLine::Touched(names.join(", ")));
+    }
+    if !card.applied.is_empty() {
+        lines.push(CardLine::Applied(card.applied.join(", ")));
     }
     if !lines.is_empty() {
         let at = lines
@@ -84,7 +82,10 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
             .position(|l| {
                 matches!(
                     l,
-                    CardLine::Edited(_) | CardLine::Ran(_) | CardLine::Touched(_)
+                    CardLine::Edited(_)
+                        | CardLine::Ran(_)
+                        | CardLine::Touched(_)
+                        | CardLine::Applied(_)
                 )
             })
             .unwrap_or(lines.len());
@@ -149,6 +150,7 @@ pub(crate) fn render_card(card: &ReentryCard, now: i64) -> Option<gpui::Div> {
             CardLine::Edited(t) => fact("edited", t),
             CardLine::Ran(t) => fact("ran", t),
             CardLine::Touched(t) => fact("touched", t),
+            CardLine::Applied(t) => fact("applied", t),
         })
         .collect();
     Some(
@@ -301,6 +303,18 @@ impl OverseerApp {
     }
 }
 
+/// How long a slot has to stay selected, with the pane showing, before
+/// leaving it marks it seen. Arrowing or clicking across slots passes over
+/// them faster than that and leaves their cards alone.
+pub const SEEN_AFTER: Duration = Duration::from_secs(3);
+
+/// Whether the selected slot was looked at long enough to count as seen.
+/// `looked_since` is when it became selected with the pane showing, `None`
+/// while the pane is hidden.
+pub fn looked_long_enough(looked_since: Option<Instant>, now: Instant) -> bool {
+    looked_since.is_some_and(|t| now.saturating_duration_since(t) >= SEEN_AFTER)
+}
+
 /// The per-slot cache the app keeps.
 pub(crate) type Cards = HashMap<SlotId, ReentryCard>;
 
@@ -329,6 +343,8 @@ mod tests {
                     write: false,
                 },
             ],
+            touched: vec![EnvName::Uat],
+            applied: vec![],
             self_report: Some(SelfReport {
                 text: "UAT values done, syncing to verify".into(),
                 at: 1_000_100,
@@ -360,7 +376,7 @@ mod tests {
                 CardLine::Since(format!("Since you looked ({})", local_hhmm(1_000_000))),
                 CardLine::Edited("charts/demo-api/values-uat.yaml, values-prod.yaml".into()),
                 CardLine::Ran("kubectl top (uat), argocd app diff demo-api-uat".into()),
-                CardLine::Touched("UAT, nothing applied".into()),
+                CardLine::Touched("UAT".into()),
             ]
         );
     }
@@ -375,22 +391,68 @@ mod tests {
     }
 
     #[test]
-    fn no_touched_line_without_envs() {
+    fn no_touched_or_applied_line_without_them() {
         let mut c = demo();
-        for r in &mut c.ran {
-            r.envs.clear();
-        }
+        c.touched.clear();
         let lines = card_lines(&c, 0);
-        assert!(!lines.iter().any(|l| matches!(l, CardLine::Touched(_))));
+        assert!(!lines
+            .iter()
+            .any(|l| matches!(l, CardLine::Touched(_) | CardLine::Applied(_))));
+        // No wording claims that nothing was applied.
+        let text = format!("{lines:?}");
+        assert!(!text.contains("nothing applied"), "{text}");
     }
 
     #[test]
-    fn a_write_says_applied_and_envs_are_sorted() {
+    fn touched_is_env_names_and_applied_lists_the_writes() {
         let mut c = demo();
-        c.ran[0].envs = vec![EnvName::Prod, EnvName::Test];
-        c.ran[1].write = true;
+        // From the card's own lists, not the commands shown.
+        c.touched = vec![EnvName::Test, EnvName::Uat, EnvName::Prod];
+        c.applied = vec![
+            "argocd app sync demo-api-uat".into(),
+            "git push origin demo-1".into(),
+        ];
         let lines = card_lines(&c, 0);
-        assert!(lines.contains(&CardLine::Touched("TEST, UAT, PROD, applied".into())));
+        let tail = &lines[lines.len() - 2..];
+        assert_eq!(
+            tail,
+            [
+                CardLine::Touched("TEST, UAT, PROD".into()),
+                CardLine::Applied("argocd app sync demo-api-uat, git push origin demo-1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn applied_alone_still_gets_the_since_header() {
+        let c = ReentryCard {
+            slot: 1,
+            since: 5,
+            edited: vec![],
+            ran: vec![],
+            touched: vec![],
+            applied: vec!["git push origin demo-1".into()],
+            self_report: None,
+            haiku: None,
+        };
+        let lines = card_lines(&c, 0);
+        assert!(matches!(lines[0], CardLine::Since(_)));
+        assert_eq!(lines[1], CardLine::Applied("git push origin demo-1".into()));
+    }
+
+    #[test]
+    fn a_slot_counts_as_seen_only_after_three_seconds_in_the_pane() {
+        let t = Instant::now();
+        // Passed over while arrowing: not seen.
+        assert!(!looked_long_enough(Some(t), t));
+        assert!(!looked_long_enough(
+            Some(t),
+            t + Duration::from_millis(2_999)
+        ));
+        assert!(looked_long_enough(Some(t), t + SEEN_AFTER));
+        assert!(looked_long_enough(Some(t), t + Duration::from_secs(60)));
+        // With the pane hidden it was never looked at.
+        assert!(!looked_long_enough(None, t + Duration::from_secs(60)));
     }
 
     #[test]
@@ -406,6 +468,8 @@ mod tests {
             since: 5,
             edited: vec![],
             ran: vec![],
+            touched: vec![],
+            applied: vec![],
             self_report: None,
             haiku: None,
         };

@@ -213,9 +213,14 @@ impl OverseerApp {
     /// the choice on the next start, so it goes to the status line.
     pub(crate) fn toggle_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane_hidden = !self.pane_hidden;
+        let now = std::time::Instant::now();
         if self.pane_hidden {
-            self.mark_seen(self.selected, cx);
+            if crate::reentry_card::looked_long_enough(self.looked_since, now) {
+                self.mark_seen(self.selected, cx);
+            }
+            self.looked_since = None;
         } else {
+            self.looked_since = Some(now);
             self.request_card(self.selected, cx);
         }
         if self.pane_hidden && self.reply_focus.is_focused(window) {
