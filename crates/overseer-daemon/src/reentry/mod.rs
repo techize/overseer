@@ -28,9 +28,9 @@ fn short_path(path: &str) -> String {
 /// The card for `slot` from the `facts` since `since` (unix seconds), its
 /// own newest `report` and the last Haiku summary. `patterns` are the
 /// daemon's live lock patterns, which decide whether a command writes.
-/// `None` when there are no facts and no report newer than `since`. A report
-/// at or before `since` is not shown: Jonathan has seen it already, or it
-/// belongs to an earlier run.
+/// `None` when no fact is after `since` and no report is. `facts` may reach
+/// back before `since`, to the report, so that its stale count covers what
+/// came after it; the card's edits and commands are only those after `since`.
 pub fn build_card(
     slot: SlotId,
     since: i64,
@@ -39,19 +39,18 @@ pub fn build_card(
     haiku: Option<Stamped>,
     patterns: &[Pattern],
 ) -> Option<ReentryCard> {
-    let report = report.filter(|r| r.at > since);
-    if facts.is_empty() && report.is_none() {
+    let new_facts = || facts.iter().filter(|f| f.at > since);
+    if new_facts().next().is_none() && !report.is_some_and(|r| r.at > since) {
         return None;
     }
     let mut edited: Vec<&str> = Vec::new();
-    for f in facts {
+    for f in new_facts() {
         if let FactKind::Edited(path) = &f.kind {
             edited.retain(|p| p != path);
             edited.push(path);
         }
     }
-    let ran: Vec<&str> = facts
-        .iter()
+    let ran: Vec<&str> = new_facts()
         .filter_map(|f| match &f.kind {
             FactKind::Ran(line) => Some(line.as_str()),
             FactKind::Edited(_) => None,
@@ -133,7 +132,10 @@ impl ReentryService {
         // `since` is exclusive, so an edit in the very second the session
         // started still counts.
         let since = seen.map_or(start.saturating_sub(1), |s| s.max(start.saturating_sub(1)));
-        let facts = self.facts.lock().unwrap().since(slot, since);
+        // Only a report of this session counts.
+        let report = report.filter(|r| r.at >= start);
+        let back_to = report.map_or(since, |r| r.at.min(since));
+        let facts = self.facts.lock().unwrap().since(slot, back_to);
         let haiku = self.haiku.lock().unwrap().get(&slot).cloned();
         build_card(slot, since, &facts, report, haiku, &self.patterns)
     }
@@ -171,6 +173,23 @@ mod tests {
         Fact {
             at,
             kind: FactKind::Ran(line.into()),
+        }
+    }
+
+    fn hook_edit(path: &str) -> HookEvent {
+        HookEvent {
+            slot: 3,
+            event: overseer_proto::HookKind::PostToolUse,
+            session_id: None,
+            tool: Some("Edit".into()),
+            detail: Some(path.into()),
+            notification: None,
+            tool_use_id: None,
+            notification_type: None,
+            run: None,
+            agent_id: None,
+            transcript_path: None,
+            prompt: None,
         }
     }
 
@@ -236,12 +255,34 @@ mod tests {
     }
 
     #[test]
-    fn report_from_previous_run_is_dropped() {
-        let facts = [ran(30, "cargo build")];
-        let old = report(5, "from the last run");
+    fn a_seen_report_stays_and_counts_the_facts_after_it() {
+        // Report at 5, looked at 10, one command at 30 and one at 8.
+        let facts = [ran(8, "cargo fmt"), ran(30, "cargo build")];
+        let old = report(5, "seen already");
         let card = build_card(3, 10, &facts, Some(&old), None, &default_patterns()).unwrap();
+        assert_eq!(card.self_report.unwrap().stale, 2);
+        assert_eq!(card.ran.len(), 1, "only facts after since are listed");
+        // With nothing new after the look, there is no card.
+        assert_eq!(
+            build_card(3, 10, &[ran(8, "x")], Some(&old), None, &default_patterns()),
+            None
+        );
+    }
+
+    #[test]
+    fn report_from_before_the_session_start_is_dropped() {
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, _rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger, tx, default_patterns().into());
+        svc.record(&hook_edit("/w/demo/a.rs"), 100);
+        let card = svc
+            .card(3, Some(50), Some(&report(20, "last run")))
+            .unwrap();
         assert_eq!(card.self_report, None);
-        assert_eq!(card.ran.len(), 1);
+        let card = svc
+            .card(3, Some(50), Some(&report(60, "this run")))
+            .unwrap();
+        assert_eq!(card.self_report.unwrap().stale, 1);
     }
 
     #[test]
@@ -280,24 +321,10 @@ mod tests {
 
     #[test]
     fn service_counts_from_the_last_look_or_the_session_start() {
-        use overseer_proto::{HookEvent, HookKind};
         let ledger = Arc::new(Ledger::in_memory());
         let (tx, _rx) = broadcast::channel(8);
         let svc = ReentryService::new(ledger, tx, default_patterns().into());
-        let ev = HookEvent {
-            slot: 3,
-            event: HookKind::PostToolUse,
-            session_id: None,
-            tool: Some("Edit".into()),
-            detail: Some("/w/demo/a.rs".into()),
-            notification: None,
-            tool_use_id: None,
-            notification_type: None,
-            run: None,
-            agent_id: None,
-            transcript_path: None,
-            prompt: None,
-        };
+        let ev = hook_edit("/w/demo/a.rs");
         assert!(svc.record(&ev, 100));
         assert!(svc.card(3, None, None).is_none(), "no session, no card");
         // Session started before the edit: it shows.
