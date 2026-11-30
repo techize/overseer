@@ -213,6 +213,13 @@ pub const CATALOGUE: &[Spec] = &[
     daemon("jira_email", JIRA, EMPTY_OK, |c| text(&c.jira_email)),
     daemon("jira_board", JIRA, EMPTY_OK, |c| text(&c.jira_board)),
     daemon("jira_cloud_id", JIRA, EMPTY_OK, |c| text(&c.jira_cloud_id)),
+    daemon_note(
+        "twg",
+        JIRA,
+        SettingKind::Bool,
+        "Tell sessions about the Teamwork Graph CLI when it is installed",
+        |c| SettingValue::Bool(c.twg),
+    ),
     daemon(
         "sprint_name",
         SPRINT,

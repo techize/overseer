@@ -19,8 +19,8 @@ use crate::holder::{
     ExitFile, HolderHello, HolderState, PidFile,
 };
 use crate::launch::{
-    claude_argv, claude_projects_dir, first_prompt, has_transcript, is_claude, write_slot_files,
-    RoleDirs, Start,
+    claude_argv, claude_projects_dir, first_prompt, has_transcript, is_claude, twg_on_path,
+    write_slot_files, RoleDirs, Start,
 };
 use crate::ledger::{Ledger, SessionRow};
 use crate::slot::{spawn_spec, Attached, Slot};
@@ -720,12 +720,16 @@ impl SlotManager {
         let mut argv = command.clone();
         let env = self.env.get();
         if let Some(launch) = self.launch.as_ref().filter(|_| is_claude(&command)) {
+            let dirs = RoleDirs {
+                twg: launch.dirs.twg && twg_on_path(&env),
+                ..launch.dirs.clone()
+            };
             let files = write_slot_files(
                 &launch.state_dir,
                 id,
                 &label,
                 &launch.hook_program,
-                &launch.dirs,
+                &dirs,
                 note.as_deref(),
             )
             .map_err(|e| format!("cannot write {} launch files: {e}", slot_name(id)))?;

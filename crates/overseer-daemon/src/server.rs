@@ -339,6 +339,7 @@ pub async fn run_until(
                 brain_writer: cfg.settings.brain_writer,
                 current_session: cfg.settings.current_session.clone(),
                 user: cfg.settings.user().to_string(),
+                twg: cfg.settings.twg,
             },
         );
     if let Some(program) = holder_program {
