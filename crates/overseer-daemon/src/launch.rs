@@ -361,17 +361,23 @@ impl Default for RoleDirs {
     }
 }
 
+/// The executable file `name` in one of the PATH folders of `vars`, the
+/// first one found.
+pub fn find_on_path(vars: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_, path) = vars.iter().rev().find(|(k, _)| k == "PATH")?;
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|file| {
+            std::fs::metadata(file)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 /// True when `twg` is an executable file in one of the PATH folders of the
 /// environment a session starts with. Overseer never runs it.
 pub fn twg_on_path(vars: &[(OsString, OsString)]) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Some((_, path)) = vars.iter().rev().find(|(k, _)| k == "PATH") else {
-        return false;
-    };
-    std::env::split_paths(path).any(|dir| {
-        std::fs::metadata(dir.join("twg"))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    find_on_path(vars, "twg").is_some()
 }
 
 /// True when the writer is on but the role text has no `{brain_rules}`: an
@@ -1547,6 +1553,10 @@ mod tests {
         assert!(!twg_on_path(&path(&[&empty, &bin])), "not executable");
         std::fs::set_permissions(&twg, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(twg_on_path(&path(&[&empty, &bin])));
+        assert_eq!(
+            find_on_path(&path(&[&empty, &bin]), "twg"),
+            Some(twg.clone())
+        );
         assert!(!twg_on_path(&path(&[&empty])));
         assert!(!twg_on_path(&[]), "no PATH");
         // A folder named twg is not the CLI.

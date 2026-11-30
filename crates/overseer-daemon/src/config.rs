@@ -25,6 +25,9 @@ pub struct Config {
     /// Tell sessions about the Teamwork Graph CLI (`twg`) when it is on
     /// their PATH. Overseer never runs it; false leaves the note out.
     pub twg: bool,
+    /// Add a two-line Haiku summary to the re-entry card of a slot that is
+    /// waiting on you. It runs `claude` once per summary, from the login PATH.
+    pub reentry_haiku: bool,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -155,6 +158,7 @@ impl Default for Config {
             jira_board: String::new(),
             jira_cloud_id: String::new(),
             twg: true,
+            reentry_haiku: true,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,
@@ -541,6 +545,8 @@ mod tests {
         assert!(c.push);
         assert!(c.twg);
         assert!(!Config::load_text(Some("twg = false\n"), &h.0, None).twg);
+        assert!(c.reentry_haiku);
+        assert!(!Config::load_text(Some("reentry_haiku = false\n"), &h.0, None).reentry_haiku);
         assert_eq!(
             c.sync_command,
             vec!["05-Meta/Sync-System/sync-run.sh", "--auto"]

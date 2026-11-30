@@ -220,6 +220,13 @@ pub const CATALOGUE: &[Spec] = &[
         "Tell sessions about the Teamwork Graph CLI when it is installed",
         |c| SettingValue::Bool(c.twg),
     ),
+    daemon_note(
+        "reentry_haiku",
+        JIRA,
+        SettingKind::Bool,
+        "Add a two-line Haiku summary to the re-entry card of a slot waiting on you",
+        |c| SettingValue::Bool(c.reentry_haiku),
+    ),
     daemon(
         "sprint_name",
         SPRINT,

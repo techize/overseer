@@ -30,6 +30,7 @@ use crate::launch::RoleDirs;
 use crate::ledger::Ledger;
 use crate::locks::{owned_items, LockService};
 use crate::manager::{valid_id, Attachment, SlotManager};
+use crate::reentry::haiku::{HaikuService, Look};
 use crate::reentry::ReentryService;
 use crate::relay::courier::Courier;
 use crate::settings::SettingsFiles;
@@ -361,6 +362,44 @@ pub async fn run_until(
     let manager: Manager = Arc::new(Mutex::new(mgr));
     // Before the spooled hooks, so a new transcript among them is followed.
     let conversation = ConversationService::spawn(ledger.clone(), manager.clone(), events.clone());
+    let haiku = {
+        let (look_manager, look_coord, look_reentry, look_conv) = (
+            manager.clone(),
+            coord.clone(),
+            reentry.clone(),
+            conversation.clone(),
+        );
+        let turns_conv = conversation.clone();
+        let service = HaikuService::new(
+            cfg.settings.reentry_haiku,
+            reentry.clone(),
+            env.clone(),
+            &state_dir,
+            Box::new(move |slot| {
+                let info = look_manager
+                    .lock()
+                    .unwrap()
+                    .list()
+                    .swap_remove(slot as usize);
+                let waiting = info
+                    .activity
+                    .as_ref()
+                    .is_some_and(|a| a.kind == overseer_proto::ActivityKind::NeedsYou)
+                    || look_conv.open_prompt(slot).is_some();
+                let view = look_coord.view();
+                let start = view.session_start(&info);
+                let card = look_reentry.card(slot, start, view.last_report(&info));
+                Look {
+                    card,
+                    waiting,
+                    start,
+                }
+            }),
+            Box::new(move |slot| turns_conv.current(slot).entries),
+        );
+        service.watch(events.subscribe());
+        service
+    };
     // Hooks that found no daemon were spooled. They come after the restore,
     // so what happened while down wins over the saved activity; an event of
     // a run that is no longer there is dropped by the same run check as a
@@ -509,6 +548,7 @@ pub async fn run_until(
                             timeline: day_timeline.clone(),
                             conversation: conversation.clone(),
                             reentry: reentry.clone(),
+                            haiku: haiku.clone(),
                             eod: eod.clone(),
                         },
                         shutdown.clone(),
@@ -1120,6 +1160,7 @@ struct Services {
     timeline: Arc<TimelineService>,
     conversation: Arc<ConversationService>,
     reentry: Arc<ReentryService>,
+    haiku: Arc<HaikuService>,
     eod: Arc<EndOfDay>,
 }
 
@@ -1144,6 +1185,7 @@ async fn handle_conn(
         timeline,
         conversation,
         reentry,
+        haiku,
         eod,
     } = services;
     let (mut rd, mut wr) = stream.into_split();
@@ -1255,6 +1297,7 @@ async fn handle_conn(
                         timeline: &timeline,
                         conversation: &conversation,
                         reentry: &reentry,
+                        haiku: &haiku,
                         eod: &eod,
                     };
                     handle_frame(f, &ctx, &outbox, &shutdown, &mut streams)
@@ -1304,6 +1347,7 @@ struct Ctx<'a> {
     timeline: &'a Arc<TimelineService>,
     conversation: &'a Arc<ConversationService>,
     reentry: &'a Arc<ReentryService>,
+    haiku: &'a Arc<HaikuService>,
     eod: &'a Arc<EndOfDay>,
 }
 
@@ -1688,6 +1732,9 @@ fn handle_request(
         Request::Conversation { slot } => Response::Conversation(ctx.conversation.current(slot)),
         Request::Reentry { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),
         Request::Reentry { slot } => {
+            // Out of date or missing summaries are made in the background;
+            // the card is announced again when one lands.
+            ctx.haiku.maybe_run(slot);
             Response::Reentry(slot_card(ctx.manager, ctx.coord, ctx.reentry, slot))
         }
         Request::MarkSeen { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),

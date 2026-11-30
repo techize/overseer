@@ -2,6 +2,7 @@
 
 pub mod envs;
 pub mod facts;
+pub mod haiku;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -85,8 +86,7 @@ pub struct ReentryService {
     events: broadcast::Sender<Event>,
     patterns: Arc<[Pattern]>,
     facts: Mutex<Facts>,
-    /// The last Haiku summary per slot. Nothing fills it yet; the summary
-    /// runner sets it through `set_haiku`.
+    /// The last Haiku summary per slot, set by the summary runner.
     haiku: Mutex<HashMap<SlotId, Stamped>>,
 }
 
@@ -114,6 +114,16 @@ impl ReentryService {
         self.haiku.lock().unwrap().insert(slot, summary);
     }
 
+    /// The slot's stored Haiku summary, whatever run it belongs to.
+    pub fn haiku(&self, slot: SlotId) -> Option<Stamped> {
+        self.haiku.lock().unwrap().get(&slot).cloned()
+    }
+
+    /// When the slot's newest fact happened.
+    pub fn last_fact_at(&self, slot: SlotId) -> Option<i64> {
+        self.facts.lock().unwrap().last_at(slot)
+    }
+
     /// The slot's card. `session_start` and `report` are the slot's, by the
     /// board's rule (`CoordView::session_start` and `last_report`); no start
     /// means no session, so no card. The card counts from the later of the
@@ -136,7 +146,9 @@ impl ReentryService {
         let report = report.filter(|r| r.at >= start);
         let back_to = report.map_or(since, |r| r.at.min(since));
         let facts = self.facts.lock().unwrap().since(slot, back_to);
-        let haiku = self.haiku.lock().unwrap().get(&slot).cloned();
+        // A summary belongs to one run: one written before this session
+        // started is an earlier run's and never shows.
+        let haiku = self.haiku(slot).filter(|h| h.at >= start);
         build_card(slot, since, &facts, report, haiku, &self.patterns)
     }
 
@@ -338,5 +350,23 @@ mod tests {
         assert_eq!(svc.card(3, Some(50), None).unwrap().since, 120);
         // An edit in the second the session started shows.
         assert!(svc.card(3, Some(130), None).is_some());
+    }
+
+    #[test]
+    fn a_summary_shows_only_in_the_run_it_was_written_in() {
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, _rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger, tx, default_patterns().into());
+        svc.record(&hook_edit("/w/demo/a.rs"), 100);
+        let summary = Stamped {
+            text: "Edited a.rs.".into(),
+            at: 110,
+        };
+        svc.set_haiku(3, summary.clone());
+        assert_eq!(svc.card(3, Some(50), None).unwrap().haiku, Some(summary));
+        // The slot restarted at 105 and did something: the old text is gone.
+        svc.record(&hook_edit("/w/demo/b.rs"), 120);
+        assert_eq!(svc.card(3, Some(115), None).unwrap().haiku, None);
+        assert_eq!(svc.last_fact_at(3), Some(120));
     }
 }
