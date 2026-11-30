@@ -1,12 +1,11 @@
 //! Which environments a shell command names, and whether it writes.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use overseer_proto::EnvName;
 
 use crate::locks::context::Context;
-use crate::locks::targets::{default_patterns, match_command, Pattern};
+use crate::locks::targets::{match_command, Pattern};
 
 /// Answers every placeholder, so a pattern that matches the command counts
 /// as a write whatever the machine's repo, branch or cluster is.
@@ -69,17 +68,17 @@ pub fn envs_in(line: &str) -> Vec<EnvName> {
     found
 }
 
-/// True when the lock matcher (the compiled-in target patterns) sees the
-/// line write to a shared target.
-pub fn is_write(line: &str) -> bool {
-    static PATTERNS: OnceLock<Vec<Pattern>> = OnceLock::new();
-    let patterns = PATTERNS.get_or_init(default_patterns);
+/// True when the lock matcher, given the daemon's live `patterns` (the
+/// compiled-in ones plus the user's `targets.toml`), sees the line write to
+/// a shared target.
+pub fn is_write(line: &str, patterns: &[Pattern]) -> bool {
     !match_command(patterns, line, Path::new("/"), &AnyContext).is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locks::targets::default_patterns;
 
     #[test]
     fn envs_only_from_infra_commands() {
@@ -105,7 +104,8 @@ mod tests {
 
     #[test]
     fn writes_follow_the_lock_matcher() {
-        assert!(is_write("argocd app sync demo-api-uat"));
-        assert!(!is_write("argocd app diff demo-api-uat"));
+        let patterns = default_patterns();
+        assert!(is_write("argocd app sync demo-api-uat", &patterns));
+        assert!(!is_write("argocd app diff demo-api-uat", &patterns));
     }
 }
