@@ -89,6 +89,15 @@ pub struct SlotInfo {
     pub held: bool,
 }
 
+/// A deployment environment a command can touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvName {
+    Test,
+    Uat,
+    Prod,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivityKind {
     Working,
