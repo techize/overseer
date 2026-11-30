@@ -472,7 +472,8 @@ fn named_key(key: &str) -> Option<Key> {
 
 /// Bytes a key press sends to the PTY; empty when it sends nothing (Cmd
 /// shortcuts, bare modifiers, unknown keys). Option acts as Meta: it sends
-/// ESC plus the unmodified key, not the macOS composed character.
+/// ESC plus the unmodified key, not the macOS composed character, except
+/// where the layout needs Option for an ASCII character (see [`layout_ascii`]).
 pub fn keystroke_bytes(ks: &Keystroke, modes: &TermModes) -> Vec<u8> {
     let m = &ks.modifiers;
     if m.platform {
@@ -496,6 +497,11 @@ pub fn keystroke_bytes(ks: &Keystroke, modes: &TermModes) -> Vec<u8> {
     let (Some(base), None) = (chars.next(), chars.next()) else {
         return Vec::new();
     };
+    if m.alt && !m.control {
+        if let Some(text) = layout_ascii(ks.key_char.as_deref(), base) {
+            return text.as_bytes().to_vec();
+        }
+    }
     if m.control || m.alt {
         let ch = if m.shift && base.is_ascii_lowercase() {
             base.to_ascii_uppercase()
@@ -521,6 +527,19 @@ pub fn keystroke_bytes(ks: &Keystroke, modes: &TermModes) -> Vec<u8> {
             encode_key(&KeyInput::new(Key::Char(ch)), modes)
         }
     }
+}
+
+/// The character Option typed when the keyboard layout needs Option for a
+/// plain ASCII character, such as # on a UK layout or @ on a German one.
+/// Those are typed, not sent as Meta. Other Option characters (letters, the
+/// US layout's symbols) are None, so Option stays Meta for them.
+fn layout_ascii(key_char: Option<&str>, base: char) -> Option<&str> {
+    let text = key_char?;
+    let mut chars = text.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    (ch.is_ascii_graphic() && !ch.eq_ignore_ascii_case(&base)).then_some(text)
 }
 
 /// The focus report for a focus change, when the app asked for them (DEC 1004).
@@ -3085,6 +3104,24 @@ mod tests {
             })),
             b"\x1bB"
         );
+    }
+
+    #[test]
+    fn option_types_layout_ascii() {
+        // UK layout: Option+3 is #. German layout: Option+L is @.
+        assert_eq!(bytes(ks("3", Some("#"), |m| m.alt = true)), b"#");
+        assert_eq!(bytes(ks("l", Some("@"), |m| m.alt = true)), b"@");
+        // Non-ASCII results stay Meta, as does Option with Control.
+        assert_eq!(bytes(ks("2", Some("\u{20ac}"), |m| m.alt = true)), b"\x1b2");
+        assert_eq!(
+            bytes(ks("3", Some("#"), |m| {
+                m.alt = true;
+                m.control = true
+            })),
+            b"\x1b\x1b"
+        );
+        // A key_char equal to the key itself is still Meta.
+        assert_eq!(bytes(ks("b", Some("b"), |m| m.alt = true)), b"\x1bb");
     }
 
     #[test]
