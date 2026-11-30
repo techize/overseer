@@ -154,6 +154,15 @@ impl OverseerApp {
 
     pub(crate) fn render_attention(&self, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = rows(&self.attention, now);
+        // One hint per row, in the same order: the slot's card summary.
+        let hints: Vec<Option<String>> = oldest_first(&self.attention)
+            .into_iter()
+            .map(|i| {
+                i.slot
+                    .and_then(|s| self.cards.get(&s))
+                    .and_then(crate::reentry_card::row_hint)
+            })
+            .collect();
         let panel = div()
             .flex()
             .flex_col()
@@ -176,16 +185,16 @@ impl OverseerApp {
             .child(format!("WAITING ON YOU \u{b7} {}", rows.len()));
         let lines: Vec<_> = rows
             .into_iter()
+            .zip(hints)
             .enumerate()
-            .map(|(n, r)| {
+            .map(|(n, (r, hint))| {
                 let key = r.key;
                 let dismiss_key = key.clone();
                 div()
                     .id(("attention-row", n))
                     .group("attention-row")
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
                     .text_xs()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(colors::CARD_HOVER)))
@@ -194,40 +203,49 @@ impl OverseerApp {
                     }))
                     .child(
                         div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors::ACCENT))
-                            .child(r.who),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(colors::ACCENT))
+                                    .child(r.who),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(rgb(colors::TEXT_DIM))
+                                    .child(r.text),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(colors::MUTED))
+                                    .child(r.age),
+                            )
+                            .child(
+                                div()
+                                    .id(("attention-dismiss", n))
+                                    .flex_none()
+                                    .px_1()
+                                    .text_color(rgb(colors::MUTED))
+                                    .invisible()
+                                    .group_hover("attention-row", |s| s.visible())
+                                    .hover(|s| s.text_color(rgb(colors::TEXT)))
+                                    .child("\u{d7}")
+                                    // Not also the row's own click behind it.
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.attention_dismiss(&dismiss_key, cx)
+                                    })),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(rgb(colors::TEXT_DIM))
-                            .child(r.text),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(colors::MUTED))
-                            .child(r.age),
-                    )
-                    .child(
-                        div()
-                            .id(("attention-dismiss", n))
-                            .flex_none()
-                            .px_1()
-                            .text_color(rgb(colors::MUTED))
-                            .invisible()
-                            .group_hover("attention-row", |s| s.visible())
-                            .hover(|s| s.text_color(rgb(colors::TEXT)))
-                            .child("\u{d7}")
-                            // Not also the row's own click behind it.
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.attention_dismiss(&dismiss_key, cx)
-                            })),
+                    .children(
+                        hint.map(|h| div().truncate().text_color(rgb(colors::MUTED)).child(h)),
                     )
             })
             .collect();

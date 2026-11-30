@@ -10,7 +10,7 @@ use gpui::{
     SharedString, Stateful, Window,
 };
 
-use crate::app::{colors, OverseerApp};
+use crate::app::{colors, now_secs, OverseerApp};
 use crate::conversation_view::{
     activity_of, choice_buttons, entry_text, insert_text, interrupt_note, is_working,
     reply_enabled, reply_key, reply_placeholder, slot_label, tab_target, text_blocks,
@@ -213,6 +213,11 @@ impl OverseerApp {
     /// the choice on the next start, so it goes to the status line.
     pub(crate) fn toggle_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane_hidden = !self.pane_hidden;
+        if self.pane_hidden {
+            self.mark_seen(self.selected, cx);
+        } else {
+            self.request_card(self.selected, cx);
+        }
         if self.pane_hidden && self.reply_focus.is_focused(window) {
             window.focus(&self.board_focus);
         }
@@ -566,6 +571,10 @@ impl OverseerApp {
                 pane_button("conv-hide", "Hide", true, false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
             );
+        let card = self
+            .cards
+            .get(&slot)
+            .and_then(|c| crate::reentry_card::render_card(c, now_secs()));
         let entries: Vec<_> = conv
             .view
             .entries
@@ -709,6 +718,7 @@ impl OverseerApp {
             .border_color(rgb(colors::BORDER))
             .bg(rgb(colors::BG))
             .child(header)
+            .children(card)
             .child(body)
             .children(prompt)
             .child(reply)

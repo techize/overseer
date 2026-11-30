@@ -486,7 +486,7 @@ struct TermEntry {
 }
 
 pub struct OverseerApp {
-    client: Arc<Client>,
+    pub(crate) client: Arc<Client>,
     pub(crate) theme: Theme,
     pub(crate) slots: Vec<SlotInfo>,
     /// Work items, owners, source health and notices from the daemon.
@@ -499,6 +499,8 @@ pub struct OverseerApp {
     pub(crate) coord: CoordView,
     /// What is waiting on you, from the daemon; see `attention_view`.
     pub(crate) attention: AttentionView,
+    /// Each slot's re-entry card, by slot id; see `reentry_card`.
+    pub(crate) cards: crate::reentry_card::Cards,
     /// Today's sessions on a shared time axis, from the daemon; see
     /// `timeline_view`.
     pub(crate) timeline: DayView,
@@ -637,6 +639,7 @@ impl OverseerApp {
             brain: empty_brain(),
             coord: empty_coord(),
             attention: AttentionView::default(),
+            cards: Default::default(),
             timeline: DayView::default(),
             convs: empty_convs(),
             pane_hidden: crate::kanban_size::pane_hidden_from(&crate::kanban_size::path()),
@@ -696,6 +699,7 @@ impl OverseerApp {
         };
         app.probe_daemon(cx);
         app.request_conversation(app.selected, cx);
+        app.request_card(app.selected, cx);
         app
     }
 
@@ -808,6 +812,7 @@ impl OverseerApp {
         // The list is the daemon's; with it gone, nothing is known to wait.
         // Reconnecting asks for it again.
         self.attention = AttentionView::default();
+        self.cards.clear();
         self.timeline = DayView::default();
         for conv in &mut self.convs {
             conv.clear();
@@ -883,6 +888,7 @@ impl OverseerApp {
         self._events = Self::listen(window, cx);
         Self::ask_for_lists(client, cx);
         self.request_conversation(self.selected, cx);
+        self.request_card(self.selected, cx);
         cx.notify();
     }
 
@@ -955,6 +961,11 @@ impl OverseerApp {
             } => {
                 crate::notify::set_dock_badge(view.count());
                 self.attention = view;
+                self.request_waiting_cards(cx);
+                cx.notify();
+            }
+            Frame::Event(Event::ReentryChanged(card)) => {
+                self.cards.insert(card.slot, card);
                 cx.notify();
             }
             // Today's timeline, asked for on connecting and resent whole when
@@ -1151,7 +1162,12 @@ impl OverseerApp {
     /// Selects `id`, and asks for its conversation when that is a change.
     pub(crate) fn select(&mut self, id: SlotId, cx: &mut Context<Self>) {
         if self.selected != id {
+            let left = self.selected;
             self.selected = id;
+            if !self.pane_hidden {
+                self.mark_seen(left, cx);
+            }
+            self.request_card(id, cx);
             self.request_conversation(id, cx);
         }
     }

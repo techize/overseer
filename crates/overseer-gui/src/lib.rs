@@ -15,6 +15,7 @@ pub mod palette;
 pub mod picker;
 pub mod plan_view;
 pub mod reconnect;
+pub mod reentry_card;
 pub mod session;
 pub mod settings_view;
 pub mod sprint_view;
