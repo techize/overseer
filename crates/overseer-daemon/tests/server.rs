@@ -1700,6 +1700,8 @@ impl Sources {
             ],
             jql: "project = DEMO".into(),
             ticket_pattern: r"DEMO-\d+".into(),
+            // Never a real `claude` from a test.
+            reentry_haiku: false,
             user_name: "Demo".into(),
             ..overseer_daemon::Config::default()
         }
