@@ -3,7 +3,7 @@
 //! The summary is a convenience on the re-entry card. Whatever goes wrong
 //! (no `claude`, a failure, a timeout) leaves the card as it was.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ const TURNS: usize = 6;
 const TURN_CHARS: usize = 800;
 const LINE_CHARS: usize = 200;
 
-const ARGS: [&str; 11] = [
+const ARGS: [&str; 12] = [
     "-p",
     "--model",
     "claude-haiku-5-5",
@@ -42,6 +42,7 @@ const ARGS: [&str; 11] = [
     "--setting-sources",
     "",
     "--no-session-persistence",
+    "--safe-mode",
     "--output-format",
     "text",
 ];
@@ -191,6 +192,9 @@ pub struct HaikuService {
     inflight: Inflight,
     /// The (slot, session start) pairs whose failure was already logged.
     logged: Mutex<HashSet<(SlotId, i64)>>,
+    /// Per slot, the session start and start time of its last failed run:
+    /// no new run until a fact is newer than that attempt.
+    failed: Mutex<HashMap<SlotId, (i64, i64)>>,
 }
 
 impl HaikuService {
@@ -212,6 +216,7 @@ impl HaikuService {
             limit: LIMIT,
             inflight: Inflight::default(),
             logged: Mutex::new(HashSet::new()),
+            failed: Mutex::new(HashMap::new()),
         })
     }
 
@@ -233,6 +238,13 @@ impl HaikuService {
         if !out_of_date {
             return;
         }
+        let newest = self.reentry.last_fact_at(slot);
+        let failed = self.failed.lock().unwrap().get(&slot).copied();
+        if let Some((_, tried)) = failed.filter(|(s, _)| *s == start) {
+            if !newest.is_some_and(|f| f > tried) {
+                return;
+            }
+        }
         let Some(place) = self.inflight.start(slot) else {
             return;
         };
@@ -253,6 +265,7 @@ impl HaikuService {
         let vars = for_session(&env.get());
         let Some(program) = find_on_path(&vars, "claude") else {
             self.log_once(slot, start, "claude is not on the login PATH");
+            self.give_up(slot, start, at);
             return;
         };
         let runner = HaikuRunner {
@@ -262,6 +275,7 @@ impl HaikuService {
         };
         let Some(text) = runner.summarise(&input, &vars).await else {
             self.log_once(slot, start, "claude gave no summary");
+            self.give_up(slot, start, at);
             return;
         };
         // The session may have restarted while Haiku worked: its text is
@@ -272,6 +286,20 @@ impl HaikuService {
         self.reentry.set_haiku(slot, Stamped { text, at });
         if let Some(card) = (self.look)(slot).card {
             self.reentry.announce(card);
+        }
+    }
+
+    /// A run failed: the card shows no summary rather than one older than
+    /// the facts, and the slot is not tried again before a newer fact.
+    fn give_up(&self, slot: SlotId, start: i64, at: i64) {
+        if (self.look)(slot).start != Some(start) {
+            return;
+        }
+        self.failed.lock().unwrap().insert(slot, (start, at));
+        if self.reentry.clear_haiku(slot) {
+            if let Some(card) = (self.look)(slot).card {
+                self.reentry.announce(card);
+            }
         }
     }
 
@@ -446,6 +474,7 @@ mod tests {
         assert_eq!(lines[tools + 1], "[]", "an empty tool list");
         assert!(lines.contains(&"[claude-haiku-5-5]"));
         assert!(lines.contains(&"[--no-session-persistence]"));
+        assert!(lines.contains(&"[--safe-mode]"));
     }
 
     #[test]
@@ -633,5 +662,51 @@ mod tests {
         *start.lock().unwrap() = now - 10; // the session restarted
         settled(&svc).await;
         assert_eq!(reentry.haiku(3), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_rerun_clears_the_old_summary_and_waits_for_a_newer_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        // Succeeds the first time, fails every time after.
+        fake(
+            dir.path(),
+            &format!(
+                "/bin/cat >/dev/null\necho x >> {c}\nif [ \"$(/usr/bin/wc -l < {c})\" -gt 1 ]; then exit 1; fi\necho 'First.'",
+                c = count.display()
+            ),
+        );
+        let now = unix_now();
+        let (svc, reentry, mut rx) =
+            service(dir.path(), true, Arc::new(Mutex::new(now - 100)), true);
+        reentry.record(&hook_edit("/w/demo/a.rs"), now - 50);
+        svc.maybe_run(3);
+        settled(&svc).await;
+        let first = reentry.haiku(3).expect("first summary");
+        let _ = rx.try_recv();
+        // A newer fact: the rerun fails, so no stale line stays.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        reentry.record(&hook_edit("/w/demo/b.rs"), unix_now());
+        assert!(unix_now() > first.at);
+        svc.maybe_run(3);
+        settled(&svc).await;
+        assert_eq!(reentry.haiku(3), None);
+        let Ok(Event::ReentryChanged(card)) = rx.try_recv() else {
+            panic!("no card announced");
+        };
+        assert_eq!(card.haiku, None);
+        // Asking again without a newer fact does not start claude again.
+        for _ in 0..3 {
+            svc.maybe_run(3);
+        }
+        settled(&svc).await;
+        let runs = std::fs::read_to_string(&count).unwrap().lines().count();
+        assert_eq!(runs, 2);
+        // A fact newer than the failed attempt allows another try.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        reentry.record(&hook_edit("/w/demo/c.rs"), unix_now());
+        svc.maybe_run(3);
+        settled(&svc).await;
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 3);
     }
 }

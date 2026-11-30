@@ -119,6 +119,11 @@ impl ReentryService {
         self.haiku.lock().unwrap().get(&slot).cloned()
     }
 
+    /// Drops the slot's stored summary. True when there was one.
+    pub fn clear_haiku(&self, slot: SlotId) -> bool {
+        self.haiku.lock().unwrap().remove(&slot).is_some()
+    }
+
     /// When the slot's newest fact happened.
     pub fn last_fact_at(&self, slot: SlotId) -> Option<i64> {
         self.facts.lock().unwrap().last_at(slot)
