@@ -22,6 +22,9 @@ pub struct Config {
     /// Empty means unset.
     pub jira_board: String,
     pub jira_cloud_id: String,
+    /// Tell sessions about the Teamwork Graph CLI (`twg`) when it is on
+    /// their PATH. Overseer never runs it; false leaves the note out.
+    pub twg: bool,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -151,6 +154,7 @@ impl Default for Config {
             jira_email: String::new(),
             jira_board: String::new(),
             jira_cloud_id: String::new(),
+            twg: true,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,
@@ -535,6 +539,8 @@ mod tests {
         assert_eq!(c.current_session, h.0.join(".claude/CURRENT_SESSION.md"));
         assert_eq!(c.backup_mins, 5);
         assert!(c.push);
+        assert!(c.twg);
+        assert!(!Config::load_text(Some("twg = false\n"), &h.0, None).twg);
         assert_eq!(
             c.sync_command,
             vec!["05-Meta/Sync-System/sync-run.sh", "--auto"]

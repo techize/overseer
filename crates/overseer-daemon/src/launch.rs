@@ -20,6 +20,10 @@ const KICKOFF: &str = include_str!("roles/kickoff.md");
 pub const ASSIGNMENT: &str = include_str!("roles/assignment.md");
 /// The brief for a ticket dropped onto a free slot from the board.
 pub const START: &str = include_str!("roles/start.md");
+/// Added to every role when the Teamwork Graph CLI is on the session's PATH
+/// and the `twg` setting is on. Not a file in `<state>/roles/`: it is added
+/// after the role is filled in, so edited roles get it too.
+const TWG_NOTE: &str = include_str!("roles/twg.md");
 
 /// Stable hashes (FNV-1a 64 over the text with trailing whitespace removed)
 /// of role files Overseer shipped before and since replaced. A file on disk
@@ -337,6 +341,10 @@ pub struct RoleDirs {
     pub current_session: PathBuf,
     /// What `{user}` expands to. Never empty: use `Config::user`.
     pub user: String,
+    /// Add the Teamwork Graph note. The daemon sets this from the `twg`
+    /// setting; the slot manager keeps it only when `twg` is on the
+    /// session's PATH ([`twg_on_path`]).
+    pub twg: bool,
 }
 
 impl Default for RoleDirs {
@@ -348,8 +356,22 @@ impl Default for RoleDirs {
             brain_writer: false,
             current_session: PathBuf::from("~/.claude/CURRENT_SESSION.md"),
             user: "you".into(),
+            twg: false,
         }
     }
+}
+
+/// True when `twg` is an executable file in one of the PATH folders of the
+/// environment a session starts with. Overseer never runs it.
+pub fn twg_on_path(vars: &[(OsString, OsString)]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((_, path)) = vars.iter().rev().find(|(k, _)| k == "PATH") else {
+        return false;
+    };
+    std::env::split_paths(path).any(|dir| {
+        std::fs::metadata(dir.join("twg"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// True when the writer is on but the role text has no `{brain_rules}`: an
@@ -363,7 +385,8 @@ fn lacks_brain_rules(template: &str, writer_on: bool) -> bool {
 /// `roles/coordinator.md` for S0 and `roles/worker.md` otherwise (created from the compiled-in default if missing;
 /// an unedited older default is upgraded, an edited file is kept) with `{slot}`, `{label}`, `{overseer}`,
 /// `{brain}`, `{beads}`, `{user}`, `{session_note}` (`note`, vault-relative) and `{current_session}` filled in,
-/// and `{brain_rules}` expanded when the 2ndBrain writer is on.
+/// and `{brain_rules}` expanded when the 2ndBrain writer is on. With
+/// `dirs.twg` the Teamwork Graph note goes on the end.
 pub fn write_slot_files(
     state_dir: &Path,
     slot: SlotId,
@@ -435,6 +458,11 @@ pub fn write_slot_files(
         .replace("{beads}", &dirs.beads.to_string_lossy())
         .replace("{user}", user)
         .replace("{label}", label);
+    let role_text = if dirs.twg {
+        format!("{}\n\n{}\n", role_text.trim_end(), TWG_NOTE.trim_end())
+    } else {
+        role_text
+    };
 
     let dir = state_dir.join("slots").join(slot_name(slot));
     std::fs::create_dir_all(&dir)?;
@@ -1310,7 +1338,7 @@ mod tests {
 
     #[test]
     fn roles_have_no_em_dashes() {
-        for text in [COORDINATOR_ROLE, WORKER_ROLE, KICKOFF] {
+        for text in [COORDINATOR_ROLE, WORKER_ROLE, KICKOFF, TWG_NOTE] {
             assert!(!text.contains('\u{2014}'));
         }
     }
@@ -1470,5 +1498,59 @@ mod tests {
             "{off}"
         );
         assert!(off.ends_with("into this session.\n"), "{off:?}");
+    }
+
+    #[test]
+    fn twg_note_is_added_only_when_asked() {
+        let dir = temp("twg");
+        for slot in [0, 1] {
+            let on = RoleDirs {
+                twg: true,
+                ..brain_dirs(true)
+            };
+            let f = write_slot_files(&dir, slot, "lbl", Path::new("/o"), &on, Some(NOTE)).unwrap();
+            let role = std::fs::read_to_string(f.role).unwrap();
+            assert!(role.contains("Teamwork Graph CLI, `twg`"), "{role}");
+            assert!(role.contains("Rovo credits"), "{role}");
+            assert!(role.ends_with("on the board.\n"), "{role:?}");
+            assert!(!role.contains("\n\n\n"), "{role:?}");
+
+            let f = write_slot_files(
+                &dir,
+                slot,
+                "lbl",
+                Path::new("/o"),
+                &brain_dirs(true),
+                Some(NOTE),
+            )
+            .unwrap();
+            let role = std::fs::read_to_string(f.role).unwrap();
+            assert!(!role.contains("twg"), "{role}");
+        }
+        // The note is not a role file the user is asked to edit.
+        assert!(!dir.join("roles/twg.md").exists());
+    }
+
+    #[test]
+    fn twg_is_found_only_as_an_executable_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("twg-path");
+        let (empty, bin) = (dir.join("empty"), dir.join("bin"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let twg = bin.join("twg");
+        std::fs::write(&twg, "#!/bin/sh\n").unwrap();
+        let path =
+            |dirs: &[&Path]| vec![(OsString::from("PATH"), std::env::join_paths(dirs).unwrap())];
+
+        std::fs::set_permissions(&twg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!twg_on_path(&path(&[&empty, &bin])), "not executable");
+        std::fs::set_permissions(&twg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(twg_on_path(&path(&[&empty, &bin])));
+        assert!(!twg_on_path(&path(&[&empty])));
+        assert!(!twg_on_path(&[]), "no PATH");
+        // A folder named twg is not the CLI.
+        std::fs::create_dir_all(empty.join("twg")).unwrap();
+        assert!(!twg_on_path(&path(&[&empty])));
     }
 }
