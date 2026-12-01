@@ -342,7 +342,14 @@ async fn a_frame_without_a_seq_still_closes_the_connection() {
     let d = start_daemon().await;
     let mut c = Client::connect(&d.socket).await;
     c.send_raw(0, br#"{"req":{"type":"NoSuchRequest"}}"#).await;
-    assert_eq!(c.recv().await, None);
+    // A broadcast event may come first; nothing else may.
+    loop {
+        match c.recv().await {
+            None => break,
+            Some(Frame::Event(_)) => {}
+            Some(other) => panic!("expected the close, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

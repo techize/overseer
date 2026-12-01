@@ -13,6 +13,13 @@ const NO_LAUNCHCTL: &str = "/usr/bin/false";
 
 const STOP: &[u8] = br#"{"session_id":"abc","hook_event_name":"Stop"}"#;
 
+/// A hook that does not wait for anything finishes within this. Starting a
+/// process on a busy machine (a full test run alongside) has taken close to
+/// a second, so this only catches a hook that hangs; whether it connects at
+/// all is checked by the tests themselves. Same bound as the
+/// `PreToolUse` tests.
+const FAST: Duration = Duration::from_millis(1500);
+
 fn run_hook(home: &std::path::Path) {
     // The first exec of a fresh binary can be slow on macOS (signature
     // checks); that is not the hook's own latency, so warm it up untimed.
@@ -41,7 +48,7 @@ fn run_hook(home: &std::path::Path) {
     assert!(out.status.success(), "status {:?}", out.status);
     assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
     assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
-    assert!(took < Duration::from_millis(200), "took {took:?}");
+    assert!(took < FAST, "took {took:?}");
 }
 
 #[test]
@@ -161,9 +168,11 @@ fn fake_daemon_with(
             };
             tx.send(f).unwrap();
             match answer {
-                Some(resp) => write_frame(&mut s, &Frame::Response { seq, resp })
-                    .await
-                    .unwrap(),
+                // The hook stops waiting after `DELIVER_WITHIN`, so on a slow
+                // run it may have hung up already; that is not a failure.
+                Some(resp) => {
+                    let _ = write_frame(&mut s, &Frame::Response { seq, resp }).await;
+                }
                 None => tokio::time::sleep(hold).await,
             }
         });
@@ -252,7 +261,7 @@ fn pre_tool_use_allows_silently_without_a_daemon() {
     let home = temp_home("pnod");
     let (out, took) = run_pre_tool_use(&home, BASH);
     assert!(out.is_empty(), "stdout: {out:?}");
-    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    assert!(took < FAST, "took {took:?}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -262,7 +271,7 @@ fn pre_tool_use_allows_when_the_daemon_never_answers() {
     let (rx, t) = fake_daemon_with(&home, None, Duration::from_secs(3));
     let (out, took) = run_pre_tool_use(&home, BASH);
     assert!(out.is_empty(), "stdout: {out:?}");
-    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    assert!(took < FAST, "took {took:?}");
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Frame::Request {
@@ -342,7 +351,7 @@ fn pre_tool_use_ignores_other_tools() {
     let grep = br#"{"tool_name":"Grep","tool_use_id":"tu-2","tool_input":{"pattern":"a"}}"#;
     let (out, took) = run_pre_tool_use(&home, grep);
     assert!(out.is_empty(), "stdout: {out:?}");
-    assert!(took < Duration::from_millis(200), "took {took:?}");
+    assert!(took < FAST, "took {took:?}");
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
     let _ = std::fs::remove_dir_all(&home);
 }
