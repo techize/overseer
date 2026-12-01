@@ -501,6 +501,8 @@ pub struct OverseerApp {
     pub(crate) attention: AttentionView,
     /// Each slot's re-entry card, by slot id; see `reentry_card`.
     pub(crate) cards: crate::reentry_card::Cards,
+    /// The slots whose card is shown in full; see `reentry_card::wraps`.
+    pub(crate) cards_full: crate::reentry_card::FullCards,
     /// Today's sessions on a shared time axis, from the daemon; see
     /// `timeline_view`.
     pub(crate) timeline: DayView,
@@ -645,6 +647,7 @@ impl OverseerApp {
             coord: empty_coord(),
             attention: AttentionView::default(),
             cards: Default::default(),
+            cards_full: Default::default(),
             timeline: DayView::default(),
             convs: empty_convs(),
             pane_hidden: crate::kanban_size::pane_hidden_from(&crate::kanban_size::path()),
