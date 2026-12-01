@@ -19,11 +19,13 @@ pub enum CardLine {
         at: String,
     },
     /// The session's own report, its `HH:MM`, and how many edits and
-    /// commands came after it.
+    /// commands came after it (`stale`, of which `stale_commands` were
+    /// commands).
     Session {
         text: String,
         at: String,
         stale: u32,
+        stale_commands: u32,
     },
     /// `Since you looked (HH:MM)`.
     Since(String),
@@ -63,6 +65,7 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
             text: s.text.clone(),
             at: local_hhmm(s.at),
             stale: s.stale,
+            stale_commands: s.stale_commands,
         });
     }
     if !card.edited.is_empty() {
@@ -131,12 +134,23 @@ pub fn row_hint(card: &ReentryCard) -> Option<CardLine> {
         text: first(&s.text)?,
         at: local_hhmm(s.at),
         stale: s.stale,
+        stale_commands: s.stale_commands,
     })
 }
 
-/// `stale: 2 edits since`, `stale: 1 edit since`.
-fn stale_text(n: u32) -> String {
-    format!("stale: {n} {} since", if n == 1 { "edit" } else { "edits" })
+/// `stale: 2 edits since`, `stale: 1 command since`,
+/// `stale: 2 edits, 1 command since`: `stale` facts after the report, of
+/// which `commands` were commands and the rest edits.
+fn stale_text(stale: u32, commands: u32) -> String {
+    let count = |n: u32, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let commands = commands.min(stale);
+    let edits = stale - commands;
+    let parts: Vec<String> = [(edits, "edit"), (commands, "command")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, one)| count(n, one))
+        .collect();
+    format!("stale: {} since", parts.join(", "))
 }
 
 fn label(text: &'static str, colour: u32) -> gpui::Div {
@@ -206,9 +220,14 @@ pub(crate) fn summary_row(l: CardLine, one_line: bool) -> gpui::Div {
                     .text_color(rgb(colors::MUTED))
                     .child(format!("({at})")),
             ),
-        CardLine::Session { text, at, stale } => {
+        CardLine::Session {
+            text,
+            at,
+            stale,
+            stale_commands,
+        } => {
             let when = if stale > 0 {
-                format!("({at}, {})", stale_text(stale))
+                format!("({at}, {})", stale_text(stale, stale_commands))
             } else {
                 format!("({at})")
             };
@@ -391,6 +410,7 @@ mod tests {
                 text: "UAT values done, syncing to verify".into(),
                 at: 1_000_100,
                 stale: 2,
+                stale_commands: 0,
             }),
             haiku: Some(Stamped {
                 text: "Lowered UAT CPU requests.".into(),
@@ -413,7 +433,8 @@ mod tests {
                 CardLine::Session {
                     text: "UAT values done, syncing to verify".into(),
                     at: local_hhmm(1_000_100),
-                    stale: 2
+                    stale: 2,
+                    stale_commands: 0
                 },
                 CardLine::Since(format!("Since you looked ({})", local_hhmm(1_000_000))),
                 CardLine::Edited("charts/demo-api/values-uat.yaml, values-prod.yaml".into()),
@@ -564,8 +585,17 @@ mod tests {
 
     #[test]
     fn one_edit_since_is_singular() {
-        assert_eq!(stale_text(1), "stale: 1 edit since");
-        assert_eq!(stale_text(2), "stale: 2 edits since");
+        assert_eq!(stale_text(1, 0), "stale: 1 edit since");
+        assert_eq!(stale_text(2, 0), "stale: 2 edits since");
+    }
+
+    #[test]
+    fn stale_names_commands_apart_from_edits() {
+        assert_eq!(stale_text(1, 1), "stale: 1 command since");
+        assert_eq!(stale_text(3, 2), "stale: 1 edit, 2 commands since");
+        assert_eq!(stale_text(3, 1), "stale: 2 edits, 1 command since");
+        // A miscount never underflows: all commands.
+        assert_eq!(stale_text(1, 5), "stale: 1 command since");
     }
 
     #[test]
@@ -607,7 +637,8 @@ mod tests {
             Some(CardLine::Session {
                 text: "First line".into(),
                 at: local_hhmm(1_000_100),
-                stale: 2
+                stale: 2,
+                stale_commands: 0
             })
         );
     }

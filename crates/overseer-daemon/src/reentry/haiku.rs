@@ -443,6 +443,7 @@ mod tests {
                 text: "uat values done".into(),
                 at: 5,
                 stale: 0,
+                stale_commands: 0,
             }),
             haiku: None,
         }

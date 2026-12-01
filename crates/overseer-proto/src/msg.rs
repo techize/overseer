@@ -343,6 +343,10 @@ pub struct SelfReport {
     pub at: i64,
     /// The facts (edits and commands) after `at`: how far the report lags.
     pub stale: u32,
+    /// How many of `stale` were commands; the rest were edits. Absent from
+    /// an older daemon, which reads as all edits.
+    #[serde(default)]
+    pub stale_commands: u32,
 }
 
 /// What a slot did since the user last looked at it.
@@ -2508,12 +2512,20 @@ mod tests {
                 text: "synced uat".into(),
                 at: 120,
                 stale: 1,
+                stale_commands: 1,
             }),
             haiku: Some(Stamped {
                 text: "Synced demo-api to uat.".into(),
                 at: 130,
             }),
         }
+    }
+
+    #[test]
+    fn a_self_report_without_a_command_count_reads_as_edits() {
+        let r: SelfReport =
+            serde_json::from_str(r#"{"text":"synced uat","at":120,"stale":2}"#).unwrap();
+        assert_eq!((r.stale, r.stale_commands), (2, 0));
     }
 
     #[test]
