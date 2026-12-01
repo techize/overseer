@@ -1646,6 +1646,7 @@ mod tests {
             now_doing: None,
             reason: None,
             idle_wait: false,
+            question: false,
         });
         i
     }
@@ -2407,6 +2408,7 @@ mod tests {
             now_doing: now_doing.map(String::from),
             reason: reason.map(String::from),
             idle_wait: false,
+            question: false,
         });
         i
     }
@@ -2521,6 +2523,7 @@ mod tests {
             now_doing: None,
             reason: None,
             idle_wait: false,
+            question: false,
         };
         assert_eq!(activity_state(&a, 185), "Your turn 3m 05s");
         let slots = vec![

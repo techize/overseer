@@ -79,6 +79,7 @@ pub fn activity(now: i64) -> Activity {
         now_doing: None,
         reason: Some(REASON.into()),
         idle_wait: false,
+        question: false,
     }
 }
 

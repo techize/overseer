@@ -118,6 +118,9 @@ pub struct Activity {
     /// for you.
     #[serde(default)]
     pub idle_wait: bool,
+    /// The session is asking an `AskUserQuestion`; `reason` is its text.
+    #[serde(default)]
+    pub question: bool,
 }
 
 /// Which Claude Code hook fired.
