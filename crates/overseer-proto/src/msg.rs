@@ -273,6 +273,11 @@ pub enum ConvKind {
         name: String,
         summary: String,
     },
+    /// What the engineer picked for a question the session asked. With
+    /// several questions, each answer is named by its header.
+    Answer {
+        text: String,
+    },
     /// An entry kind this build does not know. Clients leave it out.
     #[serde(other)]
     Other,

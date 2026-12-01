@@ -132,7 +132,11 @@ pub fn entry_of(line: &Value) -> Vec<ConvEntry> {
         .unwrap_or(0);
     let content = line.pointer("/message/content");
     let kinds = match line.get("type").and_then(Value::as_str) {
-        Some("user") => user_kinds(content),
+        Some("user") => {
+            let mut kinds = user_kinds(content);
+            kinds.extend(answer_kind(line));
+            kinds
+        }
         Some("assistant") => assistant_kinds(content),
         _ => Vec::new(),
     };
@@ -244,6 +248,39 @@ fn user_texts(content: Option<&Value>) -> Vec<&str> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// The answers a question tool result carries, in the order asked. One
+/// answer stands alone; several are each named by their header.
+fn answer_kind(line: &Value) -> Option<ConvKind> {
+    let result = line.get("toolUseResult")?;
+    let answers = result.get("answers")?.as_object()?;
+    let picked: Vec<(&str, String)> = result
+        .get("questions")?
+        .as_array()?
+        .iter()
+        .filter_map(|q| {
+            let asked = q.get("question")?.as_str()?;
+            let answer = answers.get(asked)?.as_str()?;
+            let answer = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+            let name = q
+                .get("header")
+                .and_then(Value::as_str)
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or(asked);
+            Some((name, answer))
+        })
+        .collect();
+    let text = match picked.as_slice() {
+        [] => return None,
+        [(_, answer)] => answer.clone(),
+        many => many
+            .iter()
+            .map(|(name, answer)| format!("{name}: {answer}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    };
+    Some(ConvKind::Answer { text: capped(text) })
 }
 
 fn user_kinds(content: Option<&Value>) -> Vec<ConvKind> {
@@ -497,6 +534,35 @@ mod tests {
                 }]),
             }]
         );
+    }
+
+    #[test]
+    fn a_question_answer_becomes_an_entry() {
+        let one = r#"{"type":"user","timestamp":"2026-12-01T12:00:00Z","toolUseResult":{"questions":[{"header":"Notes","question":"Keep or delete notes2.md?"}],"answers":{"Keep or delete notes2.md?":"Keep"}},"message":{"content":[{"type":"tool_result","tool_use_id":"q1","content":"Your questions have been answered"}]}}"#;
+        assert_eq!(
+            kinds(&entry_of(&serde_json::from_str::<Value>(one).unwrap())),
+            [ConvKind::Answer {
+                text: "Keep".into()
+            }]
+        );
+        // Several: in the order asked, each named by its header.
+        let two = r#"{"type":"user","toolUseResult":{"questions":[{"header":"Plan","question":"Which plan?"},{"header":"Checks","question":"Which checks?"}],"answers":{"Which checks?":"clippy, tests","Which plan?":"Rewrite"}},"message":{"content":[{"type":"tool_result","tool_use_id":"q2","content":"answered"}]}}"#;
+        assert_eq!(
+            kinds(&entry_of(&serde_json::from_str::<Value>(two).unwrap())),
+            [ConvKind::Answer {
+                text: "Plan: Rewrite; Checks: clippy, tests".into()
+            }]
+        );
+        // A subagent's answer is its own.
+        let side = one.replacen(
+            r#""type":"user","#,
+            r#""type":"user","isSidechain":true,"#,
+            1,
+        );
+        assert!(entry_of(&serde_json::from_str::<Value>(&side).unwrap()).is_empty());
+        // A plain tool result still gives nothing.
+        let plain = r#"{"type":"user","toolUseResult":{"stdout":"ok"},"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#;
+        assert!(entry_of(&serde_json::from_str::<Value>(plain).unwrap()).is_empty());
     }
 
     #[test]
