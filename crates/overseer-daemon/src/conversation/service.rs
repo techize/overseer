@@ -605,6 +605,7 @@ mod tests {
             transcript_path: Some(path.to_string_lossy().into_owned()),
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             prompt: None,
         }
     }
@@ -757,6 +758,7 @@ mod tests {
             transcript_path: None,
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             ..hook(HookKind::SessionStart, &two)
         };
         f.svc.hook(&other);
@@ -1172,6 +1174,7 @@ mod tests {
             transcript_path: None,
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             ..hook(HookKind::SessionStart, &path)
         };
         f.svc.hook(&next);

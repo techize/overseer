@@ -8,6 +8,10 @@ use overseer_proto::{HookEvent, HookKind, SlotId};
 /// Facts kept per slot; the oldest are dropped past this.
 const CAP: usize = 500;
 
+/// How long a side agent's transcript is waited for, in seconds, before
+/// its stop is dropped with no words.
+pub const PENDING_FOR: i64 = 60;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactKind {
     /// A file the slot's session edited (the hook's one-line detail).
@@ -16,6 +20,11 @@ pub enum FactKind {
     Ran(String),
     /// A side agent's last words when it stopped: its kind and the text.
     Remark { agent: String, text: String },
+    /// A side agent that stopped before its transcript held its last words
+    /// (an interactive session writes it just after the event): its kind
+    /// and the transcript to read them from. Never on a card; it becomes a
+    /// `Remark` once the words are there.
+    Pending { agent: String, path: String },
 }
 
 impl FactKind {
@@ -45,24 +54,22 @@ impl Facts {
 
     /// Keep a main-conversation `PostToolUse` that edited a file or ran a
     /// command, and a typed side agent's `SubagentStop` that said something;
-    /// ignore everything else. True when a fact was kept.
+    /// ignore everything else. A side agent with no words yet but a
+    /// transcript to read them from is kept as `Pending`. True when a fact
+    /// was kept.
     pub fn record(&mut self, slot: SlotId, at: i64, ev: &HookEvent) -> bool {
         if ev.event == HookKind::SubagentStop {
             // No kind means one of Claude Code's own helpers, not a side
             // agent the session started.
-            let (Some(text), Some(agent)) = (
-                ev.remark.clone(),
-                ev.agent_type.clone().filter(|a| !a.is_empty()),
-            ) else {
+            let Some(agent) = ev.agent_type.clone().filter(|a| !a.is_empty()) else {
                 return false;
             };
-            self.push(
-                slot,
-                Fact {
-                    at,
-                    kind: FactKind::Remark { agent, text },
-                },
-            );
+            let kind = match (ev.remark.clone(), ev.agent_transcript.clone()) {
+                (Some(text), _) => FactKind::Remark { agent, text },
+                (None, Some(path)) => FactKind::Pending { agent, path },
+                (None, None) => return false,
+            };
+            self.push(slot, Fact { at, kind });
             return true;
         }
         if ev.event != HookKind::PostToolUse || ev.agent_id.is_some() {
@@ -88,12 +95,62 @@ impl Facts {
         }
     }
 
-    /// Facts strictly after `at`, oldest first.
+    /// Facts strictly after `at`, oldest first, leaving out side agents
+    /// whose words are still pending.
     pub fn since(&self, slot: SlotId, at: i64) -> Vec<Fact> {
         self.by_slot
             .get(&slot)
-            .map(|f| f.iter().filter(|f| f.at > at).cloned().collect())
+            .map(|f| {
+                f.iter()
+                    .filter(|f| f.at > at && !matches!(f.kind, FactKind::Pending { .. }))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// The slot's side agents still waiting for their words: when each
+    /// stopped and its transcript.
+    pub fn pending(&self, slot: SlotId) -> Vec<(i64, String)> {
+        self.by_slot
+            .get(&slot)
+            .map(|f| {
+                f.iter()
+                    .filter_map(|f| match &f.kind {
+                        FactKind::Pending { path, .. } => Some((f.at, path.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Settles the pending side agent that stopped `at` with transcript
+    /// `path`: with words it becomes a `Remark`; with none it waits, unless
+    /// it stopped more than `PENDING_FOR` before `now`, when it is dropped.
+    pub fn settle(&mut self, slot: SlotId, at: i64, path: &str, text: Option<String>, now: i64) {
+        let Some(facts) = self.by_slot.get_mut(&slot) else {
+            return;
+        };
+        let Some(i) = facts.iter().position(|f| {
+            f.at == at && matches!(&f.kind, FactKind::Pending { path: p, .. } if p == path)
+        }) else {
+            return;
+        };
+        match text {
+            Some(text) => {
+                if let FactKind::Pending { agent, .. } = &facts[i].kind {
+                    facts[i].kind = FactKind::Remark {
+                        agent: agent.clone(),
+                        text,
+                    };
+                }
+            }
+            None if at < now - PENDING_FOR => {
+                facts.remove(i);
+            }
+            None => {}
+        }
     }
 
     /// When the slot's latest fact happened.
@@ -125,6 +182,7 @@ mod tests {
             transcript_path: None,
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             prompt: None,
         }
     }
@@ -180,6 +238,9 @@ mod tests {
         assert!(!f.record(3, 12, &e));
         e.agent_type = Some(String::new());
         assert!(!f.record(3, 12, &e));
+        // A transcript is no words either, for a helper with no kind.
+        e.agent_transcript = Some("/nonexistent/h.jsonl".into());
+        assert!(!f.record(3, 12, &e));
         let got: Vec<FactKind> = f.since(3, 0).into_iter().map(|f| f.kind).collect();
         assert_eq!(
             got,
@@ -189,6 +250,53 @@ mod tests {
             },]
         );
         assert!(!got[0].is_work());
+    }
+
+    #[test]
+    fn a_side_agent_with_words_to_come_waits_for_them() {
+        let mut f = Facts::new();
+        let mut e = ev(HookKind::SubagentStop, "", "");
+        e.tool = None;
+        e.detail = None;
+        e.agent_type = Some("Explore".into());
+        e.agent_transcript = Some("/nonexistent/a.jsonl".into());
+        assert!(f.record(3, 10, &e));
+        e.agent_transcript = Some("/nonexistent/b.jsonl".into());
+        assert!(f.record(3, 11, &e));
+        // Pending stops never show, but are listed to settle.
+        assert!(f.since(3, 0).is_empty());
+        assert_eq!(
+            f.pending(3),
+            vec![
+                (10, "/nonexistent/a.jsonl".to_string()),
+                (11, "/nonexistent/b.jsonl".to_string())
+            ]
+        );
+        // Words turn one into a remark; another path or time settles nothing.
+        f.settle(3, 10, "/nonexistent/b.jsonl", Some("wrong".into()), 20);
+        f.settle(
+            3,
+            10,
+            "/nonexistent/a.jsonl",
+            Some("the cache is stale".into()),
+            20,
+        );
+        assert_eq!(
+            f.since(3, 0),
+            vec![Fact {
+                at: 10,
+                kind: FactKind::Remark {
+                    agent: "Explore".into(),
+                    text: "the cache is stale".into()
+                }
+            }]
+        );
+        // No words yet: it waits, then is dropped past the wait.
+        f.settle(3, 11, "/nonexistent/b.jsonl", None, 11 + PENDING_FOR);
+        assert_eq!(f.pending(3).len(), 1);
+        f.settle(3, 11, "/nonexistent/b.jsonl", None, 12 + PENDING_FOR);
+        assert!(f.pending(3).is_empty());
+        assert_eq!(f.since(3, 0).len(), 1);
     }
 
     #[test]

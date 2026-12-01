@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use overseer_proto::handback;
 use overseer_proto::{
     EnvName, Event, HookEvent, RanCommand, ReentryCard, Report, SelfReport, SideRemark, SlotId,
     Stamped,
@@ -143,6 +144,33 @@ impl ReentryService {
         self.facts.lock().unwrap().record(ev.slot, now, ev)
     }
 
+    /// Reads the last words of the slot's side agents that stopped before
+    /// their transcripts held them, and drops those waited on too long.
+    /// The files are read outside the lock.
+    pub fn resolve(&self, slot: SlotId, now: i64) {
+        let pending = self.facts.lock().unwrap().pending(slot);
+        if pending.is_empty() {
+            return;
+        }
+        let read: Vec<(i64, String, Option<String>)> = pending
+            .into_iter()
+            .map(|(at, path)| {
+                let text = handback::last_handback(std::path::Path::new(&path))
+                    .and_then(|t| handback::remark(&t));
+                (at, path, text)
+            })
+            .collect();
+        let mut facts = self.facts.lock().unwrap();
+        for (at, path, text) in read {
+            facts.settle(slot, at, &path, text, now);
+        }
+    }
+
+    /// Whether a side agent of the slot is still waiting for its words.
+    pub fn has_pending(&self, slot: SlotId) -> bool {
+        !self.facts.lock().unwrap().pending(slot).is_empty()
+    }
+
     pub fn set_haiku(&self, slot: SlotId, summary: Stamped) {
         self.haiku.lock().unwrap().insert(slot, summary);
     }
@@ -173,6 +201,7 @@ impl ReentryService {
         report: Option<&Report>,
     ) -> Option<ReentryCard> {
         let start = session_start?;
+        self.resolve(slot, crate::work::store::unix_now());
         let seen = self.ledger.slot_seen(slot).unwrap_or_else(|e| {
             tracing::warn!("last look at slot {slot} unreadable: {e:#}");
             None
@@ -243,6 +272,11 @@ impl Announcer {
             if let Some(card) = (this.build)(slot) {
                 this.reentry.announce(card);
             }
+            // A side agent's words are written just after it stops: look
+            // again until they are there or it is given up on.
+            if this.reentry.has_pending(slot) {
+                this.schedule(slot);
+            }
         });
     }
 }
@@ -282,6 +316,7 @@ mod tests {
             transcript_path: None,
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             prompt: None,
         }
     }
@@ -592,5 +627,46 @@ mod tests {
             },
         );
         assert_eq!(svc.card(3, Some(50), None).unwrap().haiku.unwrap().at, 140);
+    }
+
+    #[test]
+    fn a_side_agents_words_written_after_it_stopped_show_when_the_card_is_built() {
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, _rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger, tx, default_patterns().into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-demo.jsonl");
+        let now = crate::work::store::unix_now();
+        let mut stop = hook_edit("");
+        stop.event = overseer_proto::HookKind::SubagentStop;
+        stop.tool = None;
+        stop.detail = None;
+        stop.agent_type = Some("Explore".into());
+        stop.agent_transcript = Some(path.to_string_lossy().into_owned());
+        assert!(svc.record(&stop, now));
+        // Not written yet: no card, and still waiting.
+        assert!(svc.card(3, Some(now - 10), None).is_none());
+        assert!(svc.has_pending(3));
+        // Written: the words show, and nothing waits any more.
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu", "name": "SubagentHandback",
+                 "input": {"message": "the cache\nis stale"}}
+            ]}
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let card = svc.card(3, Some(now - 10), None).unwrap();
+        assert_eq!(card.remarks.len(), 1);
+        assert_eq!(card.remarks[0].agent, "Explore");
+        assert_eq!(card.remarks[0].text, "the cache is stale");
+        assert!(!svc.has_pending(3));
+        // One that never gets its words is given up on.
+        let mut late = stop.clone();
+        late.agent_transcript = Some("/nonexistent/agent-gone.jsonl".into());
+        svc.record(&late, now - facts::PENDING_FOR - 5);
+        assert!(svc.has_pending(3));
+        svc.resolve(3, now);
+        assert!(!svc.has_pending(3));
     }
 }

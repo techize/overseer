@@ -385,6 +385,7 @@ mod tests {
             transcript_path: None,
             agent_type: None,
             remark: None,
+            agent_transcript: None,
             prompt: None,
         }
     }
