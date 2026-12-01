@@ -294,9 +294,12 @@ pub enum CardPress {
 
 /// With the conversation pane shown, a single click selects the card (the
 /// pane follows it) and a double click opens it; with the pane hidden every
-/// click opens, as before the pane.
-pub fn card_press(pane_shown: bool, clicks: usize) -> CardPress {
-    if pane_shown && clicks != 2 {
+/// click opens, as before the pane. A double click opens only when its first
+/// click landed on this card too, so `selected` is whether the card was
+/// already the selected one: a quick click on one card and then another
+/// counts as two clicks, and only selects the second (#146).
+pub fn card_press(pane_shown: bool, clicks: usize, selected: bool) -> CardPress {
+    if pane_shown && !(clicks == 2 && selected) {
         CardPress::Select
     } else {
         CardPress::Open
@@ -1202,6 +1205,7 @@ impl OverseerApp {
                 move |this, ev: &gpui::ClickEvent, window, cx| match card_press(
                     !this.pane_hidden,
                     ev.click_count(),
+                    this.selected == id,
                 ) {
                     CardPress::Select => {
                         this.select(id, cx);
@@ -2617,12 +2621,20 @@ mod tests {
 
     #[test]
     fn click_selects_when_the_pane_shows_and_opens_when_hidden() {
-        assert_eq!(card_press(true, 1), CardPress::Select);
-        assert_eq!(card_press(true, 2), CardPress::Open);
-        assert_eq!(card_press(true, 3), CardPress::Select);
+        assert_eq!(card_press(true, 1, false), CardPress::Select);
+        assert_eq!(card_press(true, 1, true), CardPress::Select);
+        assert_eq!(card_press(true, 2, true), CardPress::Open);
+        assert_eq!(card_press(true, 3, true), CardPress::Select);
         // Hidden, every click opens, as before the pane.
-        assert_eq!(card_press(false, 1), CardPress::Open);
-        assert_eq!(card_press(false, 2), CardPress::Open);
+        assert_eq!(card_press(false, 1, false), CardPress::Open);
+        assert_eq!(card_press(false, 2, false), CardPress::Open);
+    }
+
+    #[test]
+    fn a_quick_click_on_another_card_only_selects_it() {
+        // The second of two quick clicks on different cards counts as a
+        // double click, but its first click selected the other card.
+        assert_eq!(card_press(true, 2, false), CardPress::Select);
     }
 
     #[test]
