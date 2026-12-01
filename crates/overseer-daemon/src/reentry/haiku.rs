@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use overseer_proto::msg::{ConvEntry, ConvKind};
+use overseer_proto::msg::{ConvEntry, ConvKind, Prompt, PromptInfo, PromptShown, Question};
 use overseer_proto::{Event, ReentryCard, SlotId, Stamped};
 use tokio::sync::broadcast;
 
@@ -146,9 +146,18 @@ fn cut(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// What the model is given: the instructions, the card's facts and the last
-/// six turns of the conversation.
-pub fn haiku_input(card: &ReentryCard, turns: &[ConvEntry]) -> String {
+/// The questions of `prompt` when it is an `AskUserQuestion` call.
+fn questions(prompt: Option<&Prompt>) -> Option<&[Question]> {
+    match &prompt?.info {
+        PromptShown::Known(PromptInfo::Question { questions }) => Some(questions),
+        _ => None,
+    }
+}
+
+/// What the model is given: the instructions, the card's facts, the
+/// question the session is waiting on, if any, and the last six turns of
+/// the conversation.
+pub fn haiku_input(card: &ReentryCard, turns: &[ConvEntry], prompt: Option<&Prompt>) -> String {
     let mut out = String::from(PROMPT.trim_end());
     out.push_str("\n\nFiles edited:\n");
     if card.edited.is_empty() {
@@ -172,6 +181,16 @@ pub fn haiku_input(card: &ReentryCard, turns: &[ConvEntry]) -> String {
     }
     if let Some(r) = &card.self_report {
         out.push_str(&format!("\nThe session's own report:\n{}\n", r.text));
+    }
+    if let Some(qs) = questions(prompt).filter(|qs| !qs.is_empty()) {
+        out.push_str("\nThe session is waiting on your answer to:\n");
+        for q in qs {
+            out.push_str(&format!("- {}", cut(q.question.trim(), TURN_CHARS)));
+            if !q.options.is_empty() {
+                out.push_str(&format!(" ({})", q.options.join(" / ")));
+            }
+            out.push('\n');
+        }
     }
     let said: Vec<(&str, &str)> = turns
         .iter()
@@ -225,6 +244,8 @@ pub struct Look {
     pub waiting: bool,
     /// When its session started; `None` without one.
     pub start: Option<i64>,
+    /// The prompt it is waiting on, if any.
+    pub prompt: Option<Prompt>,
 }
 
 type Looker = Box<dyn Fn(SlotId) -> Look + Send + Sync>;
@@ -245,6 +266,9 @@ pub struct HaikuService {
     /// Per slot, the session start and start time of its last failed run:
     /// no new run until a fact is newer than that attempt.
     failed: Mutex<HashMap<SlotId, (i64, i64)>>,
+    /// Per slot, the id of the question its last run was given: a new
+    /// question makes the summary out of date though no fact is newer.
+    asked: Mutex<HashMap<SlotId, String>>,
 }
 
 impl HaikuService {
@@ -267,6 +291,7 @@ impl HaikuService {
             inflight: Inflight::default(),
             logged: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
         })
     }
 
@@ -281,28 +306,41 @@ impl HaikuService {
         let (Some(card), Some(start), true) = (look.card, look.start, look.waiting) else {
             return;
         };
-        let out_of_date = match self.reentry.haiku(slot).filter(|h| h.at >= start) {
-            None => true,
-            Some(h) => self.reentry.last_fact_at(slot).is_some_and(|f| f > h.at),
-        };
+        // An open question the last run was not given.
+        let question = look
+            .prompt
+            .as_ref()
+            .filter(|p| questions(Some(p)).is_some())
+            .map(|p| p.id.clone());
+        let new_question = question
+            .as_ref()
+            .is_some_and(|id| self.asked.lock().unwrap().get(&slot) != Some(id));
+        let out_of_date = new_question
+            || match self.reentry.haiku(slot).filter(|h| h.at >= start) {
+                None => true,
+                Some(h) => self.reentry.last_fact_at(slot).is_some_and(|f| f > h.at),
+            };
         if !out_of_date {
             return;
         }
         let newest = self.reentry.last_fact_at(slot);
         let failed = self.failed.lock().unwrap().get(&slot).copied();
         if let Some((_, tried)) = failed.filter(|(s, _)| *s == start) {
-            if !newest.is_some_and(|f| f > tried) {
+            if !new_question && !newest.is_some_and(|f| f > tried) {
                 return;
             }
         }
         let Some(place) = self.inflight.start(slot) else {
             return;
         };
+        if let Some(id) = question {
+            self.asked.lock().unwrap().insert(slot, id);
+        }
         let this = self.clone();
         // Stamped with the start, so a fact that lands while Haiku works
         // makes the summary out of date.
         let at = unix_now();
-        let input = haiku_input(&card, &(self.turns)(slot));
+        let input = haiku_input(&card, &(self.turns)(slot), look.prompt.as_ref());
         tokio::spawn(async move {
             this.run(slot, start, at, input).await;
             drop(place);
@@ -402,6 +440,7 @@ mod tests {
     use super::*;
     use crate::ledger::Ledger;
     use crate::locks::targets::default_patterns;
+    use overseer_proto::msg::{PromptInfo, PromptShown, Question};
     use overseer_proto::{HookEvent, HookKind, RanCommand, SelfReport};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
@@ -447,6 +486,45 @@ mod tests {
             }),
             haiku: None,
         }
+    }
+
+    fn asking(id: &str) -> Prompt {
+        Prompt {
+            id: id.into(),
+            subagent: false,
+            info: PromptShown::Known(PromptInfo::Question {
+                questions: vec![Question {
+                    header: "Old file".into(),
+                    question: "Keep or delete values-old.yaml?".into(),
+                    options: vec!["Keep".into(), "Delete".into()],
+                    multi: false,
+                }],
+            }),
+        }
+    }
+
+    #[test]
+    fn haiku_input_has_the_open_question() {
+        let input = haiku_input(&card(), &[], Some(&asking("q1")));
+        assert!(
+            input.contains(
+                "waiting on your answer to:\n- Keep or delete values-old.yaml? (Keep / Delete)"
+            ),
+            "{input}"
+        );
+        let none = haiku_input(&card(), &[], None);
+        assert!(!none.contains("waiting on your answer"));
+        // A permission prompt is not a question.
+        let perm = Prompt {
+            id: "p1".into(),
+            subagent: false,
+            info: PromptShown::Known(PromptInfo::Permission {
+                tool: "Bash".into(),
+                summary: "ls".into(),
+                plan: None,
+            }),
+        };
+        assert!(!haiku_input(&card(), &[], Some(&perm)).contains("waiting on your answer"));
     }
 
     fn turn(at: i64, kind: ConvKind) -> ConvEntry {
@@ -596,7 +674,7 @@ mod tests {
                 },
             )])
             .collect();
-        let input = haiku_input(&card(), &turns);
+        let input = haiku_input(&card(), &turns, None);
         assert!(input.contains("summarising an engineer's coding session"));
         assert!(input.contains("charts/demo-api/values-uat.yaml"));
         assert!(input.contains("cargo test -p demo"));
@@ -627,6 +705,20 @@ mod tests {
         Arc<ReentryService>,
         broadcast::Receiver<Event>,
     ) {
+        service_asking(dir, enabled, start, waiting, Arc::default())
+    }
+
+    fn service_asking(
+        dir: &Path,
+        enabled: bool,
+        start: Arc<Mutex<i64>>,
+        waiting: bool,
+        prompt: Arc<Mutex<Option<Prompt>>>,
+    ) -> (
+        Arc<HaikuService>,
+        Arc<ReentryService>,
+        broadcast::Receiver<Event>,
+    ) {
         let (tx, rx) = broadcast::channel(8);
         let reentry =
             ReentryService::new(Arc::new(Ledger::in_memory()), tx, default_patterns().into());
@@ -637,6 +729,7 @@ mod tests {
                 card: for_look.card(slot, Some(start), None),
                 waiting,
                 start: Some(start),
+                prompt: prompt.lock().unwrap().clone(),
             }
         });
         let svc = HaikuService::new(
@@ -707,6 +800,60 @@ mod tests {
             "out of date: runs"
         );
         settled(&svc).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_question_makes_the_summary_out_of_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        fake(
+            dir.path(),
+            &format!("/bin/cat > {}\necho 'Waits on you.'", seen.display()),
+        );
+        let now = unix_now();
+        let prompt: Arc<Mutex<Option<Prompt>>> = Arc::default();
+        let (svc, reentry, _rx) = service_asking(
+            dir.path(),
+            true,
+            Arc::new(Mutex::new(now - 100)),
+            true,
+            prompt.clone(),
+        );
+        reentry.record(&hook_edit("/w/demo/a.rs"), now - 50);
+        svc.maybe_run(3);
+        settled(&svc).await;
+        assert!(reentry.haiku(3).is_some());
+        // The question opens after the summary: it runs again and sees it.
+        *prompt.lock().unwrap() = Some(asking("q1"));
+        svc.maybe_run(3);
+        assert!(
+            !svc.inflight.0.lock().unwrap().is_empty(),
+            "a new question runs"
+        );
+        settled(&svc).await;
+        let input = std::fs::read_to_string(&seen).unwrap();
+        assert!(input.contains("Keep or delete values-old.yaml?"), "{input}");
+        // The same question again: up to date.
+        svc.maybe_run(3);
+        assert!(
+            svc.inflight.0.lock().unwrap().is_empty(),
+            "same question: no run"
+        );
+        // A permission prompt is not a question and does not rerun it.
+        *prompt.lock().unwrap() = Some(Prompt {
+            id: "p1".into(),
+            subagent: false,
+            info: PromptShown::Known(PromptInfo::Permission {
+                tool: "Bash".into(),
+                summary: "ls".into(),
+                plan: None,
+            }),
+        });
+        svc.maybe_run(3);
+        assert!(
+            svc.inflight.0.lock().unwrap().is_empty(),
+            "permission: no run"
+        );
     }
 
     #[tokio::test]
