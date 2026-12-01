@@ -100,14 +100,17 @@ pub fn build_card(
         touched,
         applied,
         remarks: remarks.into_iter().skip(remarks_from).collect(),
-        self_report: report.map(|r| SelfReport {
-            text: r.text.clone(),
-            at: r.at,
+        self_report: report.map(|r| {
             // Only work makes a report stale; a side agent talking does not.
-            stale: facts
-                .iter()
-                .filter(|f| f.at > r.at && f.kind.is_work())
-                .count() as u32,
+            let after = || facts.iter().filter(|f| f.at > r.at && f.kind.is_work());
+            SelfReport {
+                text: r.text.clone(),
+                at: r.at,
+                stale: after().count() as u32,
+                stale_commands: after()
+                    .filter(|f| matches!(f.kind, FactKind::Ran(_)))
+                    .count() as u32,
+            }
         }),
         haiku,
     })
@@ -407,7 +410,12 @@ mod tests {
                 "charts/demo-api/values-uat.yaml"
             ]
         );
-        assert_eq!(card.self_report.unwrap().stale, 1);
+        let s = card.self_report.unwrap();
+        assert_eq!(
+            (s.stale, s.stale_commands),
+            (1, 1),
+            "the one after is a command"
+        );
     }
 
     #[test]
@@ -433,7 +441,8 @@ mod tests {
         let facts = [ran(8, "cargo fmt"), ran(30, "cargo build")];
         let old = report(5, "seen already");
         let card = build_card(3, 10, &facts, Some(&old), None, &default_patterns()).unwrap();
-        assert_eq!(card.self_report.unwrap().stale, 2);
+        let s = card.self_report.unwrap();
+        assert_eq!((s.stale, s.stale_commands), (2, 2));
         assert_eq!(card.ran.len(), 1, "only facts after since are listed");
         // With nothing new after the look, there is no card.
         assert_eq!(
