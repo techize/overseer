@@ -2020,6 +2020,7 @@ mod tests {
                 now_doing: None,
                 reason: None,
                 idle_wait: false,
+                question: false,
             }),
             ..info(state)
         };
@@ -2085,6 +2086,7 @@ mod tests {
             now_doing: Some("Bash".into()),
             reason: Some("Permission to run Bash".into()),
             idle_wait: false,
+            question: false,
         });
         let m = panel_model(&i, 165, None, false, clock);
         assert_eq!(m.rows[3], ("State", "Running".to_string()));
@@ -2098,6 +2100,7 @@ mod tests {
             now_doing: Some("Edit".into()),
             reason: None,
             idle_wait: false,
+            question: false,
         });
         let m = panel_model(&i, 165, None, false, clock);
         assert_eq!(m.rows[5], ("Activity", "Working 5s".to_string()));
@@ -2109,6 +2112,7 @@ mod tests {
             now_doing: None,
             reason: None,
             idle_wait: false,
+            question: false,
         });
         let m = panel_model(&i, 165, None, false, clock);
         assert_eq!(m.rows[5], ("Activity", "Your turn 5s".to_string()));
@@ -2350,6 +2354,7 @@ mod tests {
                 now_doing: None,
                 reason: None,
                 idle_wait: false,
+                question: false,
             });
             assert_eq!(can_kickoff(&i), ok);
         }
@@ -2367,6 +2372,7 @@ mod tests {
             now_doing: None,
             reason: None,
             idle_wait: false,
+            question: false,
         });
         assert!(kickoff_enabled(&i, false));
         assert!(!kickoff_enabled(&i, true));

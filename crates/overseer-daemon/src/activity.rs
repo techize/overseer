@@ -1,5 +1,6 @@
 //! What a slot's session is doing, derived from its hook events.
 
+use overseer_proto::msg::PromptInfo;
 use overseer_proto::{Activity, ActivityKind, HookEvent, HookKind};
 
 /// The activity after `ev` arrives at `now` (unix seconds), given the
@@ -11,7 +12,38 @@ use overseer_proto::{Activity, ActivityKind, HookEvent, HookKind};
 /// A `Notification` that only says Claude is waiting for input is `Idle`,
 /// not `NeedsYou`: Claude sends one about a minute after every turn, and
 /// after an Esc interrupt, which fires no `Stop`.
+///
+/// An `AskUserQuestion` (seen at `PreToolUse`) is `NeedsYou` with the
+/// question as its reason. It stays until the session moves on: Claude's
+/// own notice for it ("needs your permission") does not replace it.
 pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activity> {
+    if let (HookKind::PreToolUse, Some(PromptInfo::Question { questions })) = (ev.event, &ev.prompt)
+    {
+        if let Some(first) = questions.first() {
+            let mut reason = first
+                .question
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if questions.len() > 1 {
+                reason.push_str(&format!(" (+{} more)", questions.len() - 1));
+            }
+            return Some(Activity {
+                kind: ActivityKind::NeedsYou,
+                since: match prev {
+                    Some(p) if p.kind == ActivityKind::NeedsYou => p.since,
+                    _ => now,
+                },
+                now_doing: None,
+                reason: Some(reason),
+                idle_wait: false,
+                question: true,
+            });
+        }
+    }
+    if ev.event == HookKind::Notification && prev.is_some_and(|p| p.question) {
+        return prev.cloned();
+    }
     // These carry a prompt or a tool about to run, not a change of state.
     if matches!(
         ev.event,
@@ -52,6 +84,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         now_doing,
         reason,
         idle_wait,
+        question: false,
     })
 }
 
@@ -68,6 +101,7 @@ pub fn after_turn(prev: Option<&Activity>, now: i64) -> Option<Activity> {
             now_doing: None,
             reason: None,
             idle_wait: false,
+            question: false,
         }),
         _ => prev.cloned(),
     }
@@ -89,6 +123,7 @@ fn is_idle_wait(ev: &HookEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use overseer_proto::msg::{PromptInfo, Question};
 
     fn ev(kind: HookKind) -> HookEvent {
         HookEvent {
@@ -117,6 +152,7 @@ mod tests {
             now_doing: None,
             reason: None,
             idle_wait: false,
+            question: false,
         }
     }
 
@@ -131,6 +167,62 @@ mod tests {
             assert_eq!(apply(Some(&prev), &ev(kind), 9), Some(prev.clone()));
             assert_eq!(apply(None, &ev(kind), 9), None);
         }
+    }
+
+    fn asking(questions: &[&str]) -> HookEvent {
+        let mut e = ev(HookKind::PreToolUse);
+        e.tool = Some("AskUserQuestion".into());
+        e.prompt = Some(PromptInfo::Question {
+            questions: questions
+                .iter()
+                .map(|q| Question {
+                    header: "Notes".into(),
+                    question: (*q).into(),
+                    options: vec!["Keep".into(), "Delete".into()],
+                    multi: false,
+                })
+                .collect(),
+        });
+        e
+    }
+
+    #[test]
+    fn a_question_shows_its_text_until_answered() {
+        let prev = act(ActivityKind::Working, 5);
+        let a = apply(Some(&prev), &asking(&["Keep or delete\nnotes2.md?"]), 9).unwrap();
+        assert_eq!(a.kind, ActivityKind::NeedsYou);
+        assert_eq!(a.reason.as_deref(), Some("Keep or delete notes2.md?"));
+        assert!(a.question);
+        assert_eq!(a.since, 9);
+        // Claude's own notice for the question does not hide it.
+        let mut notice = ev(HookKind::Notification);
+        notice.notification = Some("Claude needs your permission".into());
+        notice.notification_type = Some("permission_prompt".into());
+        let b = apply(Some(&a), &notice, 12).unwrap();
+        assert_eq!(b, a);
+        // Answered: the tool runs and the question is gone.
+        let mut done = ev(HookKind::PostToolUse);
+        done.tool = Some("AskUserQuestion".into());
+        let c = apply(Some(&b), &done, 20).unwrap();
+        assert_eq!(
+            (c.kind, c.question, c.reason.clone()),
+            (ActivityKind::Working, false, None)
+        );
+        // A real permission prompt after that says what it said before.
+        let d = apply(Some(&c), &notice, 25).unwrap();
+        assert_eq!(d.reason.as_deref(), Some("Claude needs your permission"));
+        assert!(!d.question);
+    }
+
+    #[test]
+    fn several_questions_name_the_first_and_count_the_rest() {
+        let a = apply(
+            None,
+            &asking(&["Keep notes2.md?", "Push now?", "Tag it?"]),
+            9,
+        )
+        .unwrap();
+        assert_eq!(a.reason.as_deref(), Some("Keep notes2.md? (+2 more)"));
     }
 
     #[test]

@@ -1942,6 +1942,7 @@ mod tests {
                 now_doing: None,
                 reason: None,
                 idle_wait: false,
+                question: false,
             }),
             session_note: None,
             held: false,
