@@ -516,6 +516,7 @@ pub fn entry_text(e: &ConvEntry) -> Option<String> {
         ConvKind::User { text } | ConvKind::Assistant { text } => Some(text.clone()),
         ConvKind::Tool { name, summary } if summary.is_empty() => Some(name.clone()),
         ConvKind::Tool { name, summary } => Some(format!("{name}: {summary}")),
+        ConvKind::Answer { text } => Some(format!("You answered: {text}")),
         ConvKind::Other => None,
     }
 }
@@ -820,6 +821,17 @@ mod tests {
             kind: ConvKind::Other,
         };
         assert_eq!(entry_text(&other), None);
+    }
+
+    #[test]
+    fn an_answer_reads_as_what_you_picked() {
+        let answer = ConvEntry {
+            at: 0,
+            kind: ConvKind::Answer {
+                text: "Keep".into(),
+            },
+        };
+        assert_eq!(entry_text(&answer).as_deref(), Some("You answered: Keep"));
     }
 
     fn permission_prompt(id: &str) -> Prompt {

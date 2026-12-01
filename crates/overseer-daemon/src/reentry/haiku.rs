@@ -196,6 +196,7 @@ pub fn haiku_input(card: &ReentryCard, turns: &[ConvEntry], prompt: Option<&Prom
         .iter()
         .filter_map(|t| match &t.kind {
             ConvKind::User { text } => Some(("Engineer", text.as_str())),
+            ConvKind::Answer { text } => Some(("Engineer answered", text.as_str())),
             ConvKind::Assistant { text } => Some(("Session", text.as_str())),
             _ => None,
         })

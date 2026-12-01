@@ -204,6 +204,11 @@ fn entry_element(i: usize, e: &ConvEntry, font: &str) -> Option<AnyElement> {
             .truncate()
             .child(entry_text(e)?)
             .into_any_element(),
+        ConvKind::Answer { .. } => div()
+            .text_xs()
+            .text_color(rgb(colors::MUTED))
+            .child(entry_text(e)?)
+            .into_any_element(),
         ConvKind::Other => return None,
     })
 }
