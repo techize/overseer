@@ -576,10 +576,25 @@ impl OverseerApp {
                 pane_button("conv-hide", "Hide", true, false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
             );
-        let card = self
-            .cards
-            .get(&slot)
-            .and_then(|c| crate::reentry_card::render_card(c, now_secs()));
+        let full = self.cards_full.contains(&slot);
+        let card = self.cards.get(&slot).and_then(|c| {
+            let expandable = crate::reentry_card::has_full_lines(&crate::reentry_card::card_lines(
+                c,
+                now_secs(),
+            ));
+            crate::reentry_card::render_card(c, now_secs(), full).map(|d| {
+                // A click shows every line in full, or cuts them again.
+                d.id("reentry-card").when(expandable, |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.cards_full.remove(&slot) {
+                                this.cards_full.insert(slot);
+                            }
+                            cx.notify();
+                        }))
+                })
+            })
+        });
         let entries: Vec<_> = conv
             .view
             .entries

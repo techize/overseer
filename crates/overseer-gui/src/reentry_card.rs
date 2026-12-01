@@ -2,7 +2,7 @@
 //! daemon's facts and the two labelled summaries. The model is plain data
 //! (`card_lines`); the pane and the waiting list draw it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight};
@@ -162,23 +162,52 @@ fn label(text: &'static str, colour: u32) -> gpui::Div {
         .child(text)
 }
 
-/// The card for `pane`, nothing when it has no lines.
-pub(crate) fn render_card(card: &ReentryCard, now: i64) -> Option<gpui::Div> {
+/// Whether `line` shows in full, wrapping, rather than cut at the edge. A
+/// side agent's remark always does: it is short (`REMARK_MAX` chars) and
+/// often the line that matters. The other facts do when the card is shown
+/// in `full`, so the card stays compact until asked.
+pub(crate) fn wraps(line: &CardLine, full: bool) -> bool {
+    match line {
+        CardLine::Edited(_) | CardLine::Ran(_) | CardLine::Touched(_) | CardLine::Applied(_) => {
+            full
+        }
+        _ => true,
+    }
+}
+
+/// True when some line is cut unless the card is shown in full, so a click
+/// on the card has something to show.
+pub(crate) fn has_full_lines(lines: &[CardLine]) -> bool {
+    lines.iter().any(|l| !wraps(l, false))
+}
+
+/// The card for `pane`, nothing when it has no lines. `full` shows every
+/// line in full; see [`wraps`].
+pub(crate) fn render_card(card: &ReentryCard, now: i64, full: bool) -> Option<gpui::Div> {
     let lines = card_lines(card, now);
     if lines.is_empty() {
         return None;
     }
+    let toggle = has_full_lines(&lines).then_some(if full { "show less" } else { "show all" });
     let rows: Vec<gpui::Div> = lines
         .into_iter()
-        .map(|l| match l {
-            l @ (CardLine::Haiku { .. } | CardLine::Session { .. }) => summary_row(l, false),
-            CardLine::Since(t) => div().text_color(rgb(colors::MUTED)).child(t),
-            CardLine::Edited(t) => fact("edited", t),
-            CardLine::Ran(t) => fact("ran", t),
-            CardLine::Touched(t) => fact("touched", t),
-            CardLine::Applied(t) => fact("applied", t),
-            CardLine::SideAgent { agent, text } => {
-                fact("side agent", format!("{agent}: \"{text}\""))
+        .map(|l| {
+            let wrap = wraps(&l, full);
+            match l {
+                l @ (CardLine::Haiku { .. } | CardLine::Session { .. }) => summary_row(l, false),
+                CardLine::Since(t) => div()
+                    .flex()
+                    .gap_2()
+                    .text_color(rgb(colors::MUTED))
+                    .child(div().flex_1().child(t))
+                    .children(toggle.map(|t| div().flex_none().child(t))),
+                CardLine::Edited(t) => fact("edited", t, wrap),
+                CardLine::Ran(t) => fact("ran", t, wrap),
+                CardLine::Touched(t) => fact("touched", t, wrap),
+                CardLine::Applied(t) => fact("applied", t, wrap),
+                CardLine::SideAgent { agent, text } => {
+                    fact("side agent", format!("{agent}: \"{text}\""), wrap)
+                }
             }
         })
         .collect();
@@ -258,8 +287,9 @@ pub(crate) fn summary_row(l: CardLine, one_line: bool) -> gpui::Div {
     }
 }
 
-/// A fact line, cut to the pane's width like the pane's other one-line text.
-fn fact(name: &'static str, text: String) -> gpui::Div {
+/// A fact line: wrapped when `wrap`, else cut to the pane's width like the
+/// pane's other one-line text.
+fn fact(name: &'static str, text: String, wrap: bool) -> gpui::Div {
     div()
         .flex()
         .gap_2()
@@ -275,7 +305,7 @@ fn fact(name: &'static str, text: String) -> gpui::Div {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .truncate()
+                .when(!wrap, |d| d.truncate())
                 .text_color(rgb(colors::TEXT_DIM))
                 .child(text),
         )
@@ -319,6 +349,7 @@ impl OverseerApp {
     /// dropped and asked for again.
     pub(crate) fn mark_seen(&mut self, slot: SlotId, cx: &mut Context<Self>) {
         self.cards.remove(&slot);
+        self.cards_full.remove(&slot);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let seen = client.request(Request::MarkSeen { slot }).await;
@@ -377,6 +408,9 @@ pub fn looked_long_enough(looked_since: Option<Instant>, now: Instant) -> bool {
 
 /// The per-slot cache the app keeps.
 pub(crate) type Cards = HashMap<SlotId, ReentryCard>;
+
+/// The slots whose card is shown in full, until it is next marked seen.
+pub(crate) type FullCards = HashSet<SlotId>;
 
 #[cfg(test)]
 mod tests {
@@ -581,6 +615,27 @@ mod tests {
             slot_seen_on_quit(None, 4, t + Duration::from_secs(60)),
             None
         );
+    }
+
+    #[test]
+    fn remarks_always_wrap_and_facts_wrap_when_full() {
+        let remark = CardLine::SideAgent {
+            agent: "reviewer".into(),
+            text: "the cache is stale".into(),
+        };
+        let edited = CardLine::Edited("charts/demo-api/values-uat.yaml".into());
+        assert!(wraps(&remark, false));
+        assert!(!wraps(&edited, false));
+        assert!(wraps(&edited, true));
+        assert!(!wraps(&CardLine::Ran("ls".into()), false));
+        // Only a card with cut facts can be shown in full.
+        let c = demo();
+        assert!(has_full_lines(&card_lines(&c, 0)));
+        let mut quiet = demo();
+        quiet.edited.clear();
+        quiet.ran.clear();
+        quiet.touched.clear();
+        assert!(!has_full_lines(&card_lines(&quiet, 0)));
     }
 
     #[test]
