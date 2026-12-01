@@ -381,11 +381,12 @@ pub async fn run_until(
                     .unwrap()
                     .list()
                     .swap_remove(slot as usize);
+                let prompt = look_conv.open_prompt(slot);
                 let waiting = info
                     .activity
                     .as_ref()
                     .is_some_and(|a| a.kind == overseer_proto::ActivityKind::NeedsYou)
-                    || look_conv.open_prompt(slot).is_some();
+                    || prompt.is_some();
                 let view = look_coord.slot_view(slot);
                 let start = view.session_start(&info);
                 let card = look_reentry.card(slot, start, view.last_report(&info));
@@ -393,6 +394,7 @@ pub async fn run_until(
                     card,
                     waiting,
                     start,
+                    prompt,
                 }
             }),
             Box::new(move |slot| turns_conv.current(slot).entries),
