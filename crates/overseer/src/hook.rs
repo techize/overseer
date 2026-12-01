@@ -23,6 +23,9 @@ const DELIVER_WITHIN: Duration = Duration::from_millis(50);
 /// command is allowed: a slow daemon never stops work.
 const CHECK_WITHIN: Duration = Duration::from_secs(1);
 const DETAIL_MAX: usize = 80;
+/// A file path is sent whole up to this many chars (macOS `PATH_MAX`), so
+/// the daemon can shorten it to the parts that end with the file name.
+const PATH_DETAIL_MAX: usize = 1024;
 /// Slots are S0 to S6; the daemon's manager owns the same bound.
 const SLOT_COUNT: SlotId = 7;
 
@@ -47,14 +50,21 @@ pub(crate) fn slot(env: &str) -> Option<SlotId> {
 }
 
 /// First line of the tool input's command, file path or pattern, cut to
-/// `DETAIL_MAX` chars (never mid-character).
+/// `DETAIL_MAX` chars (never mid-character). A file path is kept whole up
+/// to `PATH_DETAIL_MAX` chars, and past that keeps its end, so the file
+/// name is never cut off.
 fn detail(input: &serde_json::Value) -> Option<String> {
     // The keys and order of the daemon's transcript summaries, so a hook's
-    // detail and a transcript call can be matched.
-    let text = ["command", "file_path", "pattern", "description", "url"]
+    // detail and a transcript call can be matched (the daemon compares the
+    // shorter one's length, so a longer path still matches).
+    let (key, text) = ["command", "file_path", "pattern", "description", "url"]
         .iter()
-        .find_map(|k| input.get(*k)?.as_str())?;
+        .find_map(|k| Some((*k, input.get(*k)?.as_str()?)))?;
     let line = text.lines().next().unwrap_or("");
+    if key == "file_path" {
+        let skip = line.chars().count().saturating_sub(PATH_DETAIL_MAX);
+        return Some(line.chars().skip(skip).collect());
+    }
     Some(line.chars().take(DETAIL_MAX).collect())
 }
 
@@ -363,6 +373,23 @@ mod tests {
         assert_eq!(ev.detail.as_deref(), Some("foo"));
         let n = br#"{"tool_name":"Task","tool_input":{}}"#;
         assert_eq!(parse_hook("PostToolUse", "S0", n).unwrap().detail, None);
+    }
+
+    #[test]
+    fn a_long_file_path_keeps_its_file_name() {
+        let path = format!(
+            "/private/tmp/demo-runner/{}/pane-test/notes2.md",
+            "w".repeat(90)
+        );
+        let f = format!(r#"{{"tool_name":"Edit","tool_input":{{"file_path":"{path}"}}}}"#);
+        let ev = parse_hook("PostToolUse", "S0", f.as_bytes()).unwrap();
+        assert_eq!(ev.detail.as_deref(), Some(path.as_str()));
+        let huge = format!("/{}/notes2.md", "\u{e9}".repeat(PATH_DETAIL_MAX));
+        let f = serde_json::json!({"tool_name":"Write","tool_input":{"file_path":huge}});
+        let ev = parse_hook("PostToolUse", "S0", f.to_string().as_bytes()).unwrap();
+        let d = ev.detail.unwrap();
+        assert!(d.ends_with("/notes2.md"));
+        assert_eq!(d.chars().count(), PATH_DETAIL_MAX);
     }
 
     #[test]
