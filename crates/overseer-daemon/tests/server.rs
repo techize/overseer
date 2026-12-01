@@ -3042,10 +3042,19 @@ async fn slow_resolution_allows_and_records_nothing() {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let ran = dir.join("ran");
+    let git = bin.join("git");
     write_script(
-        &bin.join("git"),
-        &format!(": > '{}'\nexec sleep 5\n", ran.display()),
+        &git,
+        &format!(
+            "[ \"$1\" = --warm ] && exit 0\n: > '{}'\nexec sleep 5\n",
+            ran.display()
+        ),
     );
+    // macOS can hold the first exec of a new executable for over a second
+    // while it assesses it, which would eat the whole resolution window and
+    // get the stub killed before it writes `ran`. Pay that cost here.
+    let warm = std::process::Command::new(&git).arg("--warm").status();
+    assert!(warm.unwrap().success());
     let path = format!(
         "{}:{}",
         bin.display(),
