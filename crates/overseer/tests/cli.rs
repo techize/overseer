@@ -285,7 +285,8 @@ fn ctl_version_without_a_daemon_does_not_start_one() {
     let env = Env::new();
     let out = stdout_of(&mut env.ctl(&["version"]));
     assert!(out.lines().any(|l| l == "daemon  not running"), "{out}");
-    assert!(out.starts_with("app     0.1.0 build dev"), "{out}");
+    let app = format!("app     {} build dev", env!("CARGO_PKG_VERSION"));
+    assert!(out.starts_with(&app), "{out}");
     assert!(!env.home.join("overseer.sock").exists());
 }
 
@@ -294,11 +295,8 @@ fn ctl_version_names_the_running_daemon() {
     let env = Env::new();
     env.ctl(&["status"]).assert().success();
     let out = stdout_of(&mut env.ctl(&["version"]));
-    assert!(
-        out.lines()
-            .any(|l| l.starts_with("daemon  0.1.0 build dev  pid ")),
-        "{out}"
-    );
+    let daemon = format!("daemon  {} build dev  pid ", env!("CARGO_PKG_VERSION"));
+    assert!(out.lines().any(|l| l.starts_with(&daemon)), "{out}");
 }
 
 #[test]
