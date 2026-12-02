@@ -503,6 +503,9 @@ pub struct OverseerApp {
     pub(crate) cards: crate::reentry_card::Cards,
     /// The slots whose card is shown in full; see `reentry_card::wraps`.
     pub(crate) cards_full: crate::reentry_card::FullCards,
+    /// The slots whose card is collapsed to one line (#147). Kept while the
+    /// app runs, through new cards, so a slot stays as you left it.
+    pub(crate) cards_collapsed: crate::reentry_card::FullCards,
     /// Today's sessions on a shared time axis, from the daemon; see
     /// `timeline_view`.
     pub(crate) timeline: DayView,
@@ -648,6 +651,7 @@ impl OverseerApp {
             attention: AttentionView::default(),
             cards: Default::default(),
             cards_full: Default::default(),
+            cards_collapsed: Default::default(),
             timeline: DayView::default(),
             convs: empty_convs(),
             pane_hidden: crate::kanban_size::pane_hidden_from(&crate::kanban_size::path()),

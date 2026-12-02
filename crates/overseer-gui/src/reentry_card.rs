@@ -181,26 +181,55 @@ pub(crate) fn has_full_lines(lines: &[CardLine]) -> bool {
     lines.iter().any(|l| !wraps(l, false))
 }
 
-/// The card for `pane`, nothing when it has no lines. `full` shows every
-/// line in full; see [`wraps`].
-pub(crate) fn render_card(card: &ReentryCard, now: i64, full: bool) -> Option<gpui::Div> {
+/// The one line a collapsed card shows: the summary a waiting row shows,
+/// else the `Since` header. `None` when the card has nothing to say.
+pub fn collapsed_line(card: &ReentryCard, now: i64) -> Option<CardLine> {
     let lines = card_lines(card, now);
     if lines.is_empty() {
         return None;
     }
-    let toggle = has_full_lines(&lines).then_some(if full { "show less" } else { "show all" });
-    let rows: Vec<gpui::Div> = lines
+    row_hint(card).or_else(|| lines.into_iter().find(|l| matches!(l, CardLine::Since(_))))
+}
+
+/// The card for `pane`, nothing when it has no lines. `full` shows every
+/// line in full; see [`wraps`]. `collapsed` shows only [`collapsed_line`],
+/// cut to the width, to give the conversation room (#147). `toggle` goes at
+/// the right of the first row: what collapses or expands the card.
+pub(crate) fn render_card(
+    card: &ReentryCard,
+    now: i64,
+    full: bool,
+    collapsed: bool,
+    toggle: gpui::AnyElement,
+) -> Option<gpui::Div> {
+    let lines = if collapsed {
+        collapsed_line(card, now).into_iter().collect()
+    } else {
+        card_lines(card, now)
+    };
+    if lines.is_empty() {
+        return None;
+    }
+    let more = has_full_lines(&lines).then_some(if full { "show less" } else { "show all" });
+    let mut rows: Vec<gpui::Div> = lines
         .into_iter()
         .map(|l| {
             let wrap = wraps(&l, full);
             match l {
-                l @ (CardLine::Haiku { .. } | CardLine::Session { .. }) => summary_row(l, false),
+                l @ (CardLine::Haiku { .. } | CardLine::Session { .. }) => {
+                    summary_row(l, collapsed)
+                }
                 CardLine::Since(t) => div()
                     .flex()
                     .gap_2()
                     .text_color(rgb(colors::MUTED))
-                    .child(div().flex_1().child(t))
-                    .children(toggle.map(|t| div().flex_none().child(t))),
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(t))
+                    .children(
+                        (!collapsed)
+                            .then_some(more)
+                            .flatten()
+                            .map(|t| div().flex_none().child(t)),
+                    ),
                 CardLine::Edited(t) => fact("edited", t, wrap),
                 CardLine::Ran(t) => fact("ran", t, wrap),
                 CardLine::Touched(t) => fact("touched", t, wrap),
@@ -211,6 +240,20 @@ pub(crate) fn render_card(card: &ReentryCard, now: i64, full: bool) -> Option<gp
             }
         })
         .collect();
+    let first = rows.remove(0);
+    rows.insert(
+        0,
+        div()
+            .flex()
+            .gap_2()
+            .child(first.flex_1().min_w(px(0.)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(colors::MUTED))
+                    .child(toggle),
+            ),
+    );
     Some(
         div()
             .flex_none()
@@ -451,6 +494,37 @@ mod tests {
                 at: 1_000_200,
             }),
         }
+    }
+
+    #[test]
+    fn a_collapsed_card_shows_its_summary_or_the_since_line() {
+        let c = demo();
+        assert_eq!(
+            collapsed_line(&c, 1_000_300),
+            Some(CardLine::Haiku {
+                text: "Lowered UAT CPU requests.".into(),
+                at: local_hhmm(1_000_200),
+            })
+        );
+        let bare = ReentryCard {
+            haiku: None,
+            self_report: None,
+            ..demo()
+        };
+        assert_eq!(
+            collapsed_line(&bare, 1_000_300),
+            Some(CardLine::Since(format!(
+                "Since you looked ({})",
+                local_hhmm(1_000_000)
+            )))
+        );
+        let empty = ReentryCard {
+            edited: vec![],
+            ran: vec![],
+            touched: vec![],
+            ..bare
+        };
+        assert_eq!(collapsed_line(&empty, 1_000_300), None);
     }
 
     #[test]
