@@ -462,6 +462,9 @@ impl Typist {
 
 #[cfg(test)]
 mod tests {
+    // Every async test runs on paused time: the sleeps that stand for a
+    // screen drawn mid-answer and the typist's polls advance in a fixed
+    // order, whatever the machine's load (#165).
     use super::*;
     use crate::relay::screen::screen_of;
     use overseer_proto::msg::{PromptInfo, QuestionAnswer};
@@ -619,7 +622,7 @@ mod tests {
         c.iter().map(|c| c.to_vec()).collect()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn multi_line_reply_needs_bracketed_paste() {
         let fake = FakeSlot::showing(Some(screen(None, false, false)));
         let t = fake_typist(&fake, &Arc::new(Mutex::new(at_rest())));
@@ -634,7 +637,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"one", b"\r"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn idle_reply_is_pasted_then_returned() {
         let fake = FakeSlot::showing(idle());
         let t = fake_typist(&fake, &Arc::new(Mutex::new(at_rest())));
@@ -645,7 +648,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b[200~go\ron\x1b[201~", b"\r"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn interrupt_types_escape() {
         let fake = FakeSlot::showing(Some(screen(None, true, true)));
         let state = Arc::new(Mutex::new(at_rest()));
@@ -660,7 +663,7 @@ mod tests {
         assert_eq!(fake.typed().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn courier_and_reply_do_not_interleave() {
         let fake = FakeSlot::showing(idle());
         let t = Arc::new(fake_typist(&fake, &Arc::new(Mutex::new(at_rest()))));
@@ -684,7 +687,7 @@ mod tests {
         assert!(typed == relay_first || typed == reply_first, "{typed:?}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_working_slot_is_stopped_before_the_reply() {
         let fake = FakeSlot::showing(Some(screen(None, true, true)));
         fake.when(b"\x1b", idle());
@@ -700,7 +703,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slot_that_does_not_stop_gets_no_reply() {
         let fake = FakeSlot::showing(Some(screen(None, true, true)));
         let state = Arc::new(Mutex::new(State {
@@ -735,7 +738,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_at_the_shown_prompt_answers_no_then_sends() {
         // The dialog replaces the box; Esc brings it back.
         let fake = FakeSlot::showing(Some(screen_of(b"Do you want to proceed?\r\n", COLS, 12)));
@@ -755,7 +758,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_is_refused_when_the_slot_moved_on() {
         let fake = FakeSlot::showing(idle());
         let state = Arc::new(Mutex::new(State {
@@ -774,7 +777,7 @@ mod tests {
         assert!(fake.typed().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_waits_for_the_lock_then_checks_again() {
         let fake = FakeSlot::showing(idle());
         let state = Arc::new(Mutex::new(at_rest()));
@@ -792,7 +795,7 @@ mod tests {
         assert!(fake.typed().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_never_joins_text_in_the_box() {
         let fake = FakeSlot::showing(Some(screen(Some("half a thought"), false, true)));
         let t = fake_typist(&fake, &Arc::new(Mutex::new(at_rest())));
@@ -803,7 +806,7 @@ mod tests {
         assert!(fake.typed().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_left_in_the_box_is_reported() {
         let fake = FakeSlot::showing(idle());
         fake.when(b"\r", Some(screen(Some("hi"), false, true)));
@@ -822,7 +825,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_types_its_keys_at_the_shown_prompt() {
         let fake = FakeSlot::showing(Some(screen_of(
             b"Which repo?\r\n  1. demo-api\r\n  2. demo-ws\r\n",
@@ -894,7 +897,7 @@ mod tests {
         }))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_the_session_does_not_take_is_reported() {
         let fake = FakeSlot::showing(dialog());
         let t = fake_typist(&fake, &at_permission("p1"));
@@ -906,7 +909,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"1"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_is_taken_once_the_box_is_back_or_the_prompt_is_gone() {
         // The dialog closes and the empty box shows.
         let fake = FakeSlot::showing(dialog());
@@ -931,7 +934,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn text_left_in_the_box_after_esc_is_named() {
         let fake = FakeSlot::showing(Some(screen(Some("queued draft"), true, true)));
         fake.when(b"\x1b", Some(screen(Some("queued draft"), false, true)));
@@ -947,7 +950,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn interrupt_needs_the_working_line_a_prompt_or_a_turn() {
         // Stopped by an earlier Esc: no hook says so, so the slot still
         // reads as working, but the transcript has the interrupt and the
@@ -992,7 +995,7 @@ mod tests {
         assert_eq!(input_box(&snap), InputBox::Empty);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn interrupt_stops_a_slot_streaming_its_reply() {
         let fake = FakeSlot::showing(streaming());
         let state = Arc::new(Mutex::new(State {
@@ -1018,7 +1021,7 @@ mod tests {
         assert!(blind.typed().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_to_a_streaming_slot_stops_it_first() {
         let fake = FakeSlot::showing(streaming());
         let state = Arc::new(Mutex::new(State {
@@ -1036,7 +1039,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_waits_for_the_turn_to_end_after_esc() {
         // The Esc did not land: the turn is still open, though the screen
         // looks at rest. The reply is not pasted into a streaming session.
@@ -1054,7 +1057,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_after_an_interrupt_types_no_second_esc() {
         // The hooks still say working, but the transcript has the
         // interrupt: the session is at rest, and Esc there could open the
@@ -1065,7 +1068,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b[200~next\x1b[201~", b"\r"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_at_a_dialog_with_no_prompt_is_refused() {
         // A dialog the hooks never named, as Claude Code's folder trust
         // question: no prompt is open and the box is gone.
@@ -1086,7 +1089,7 @@ mod tests {
         assert!(fake.typed().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_at_the_input_box_is_refused_and_the_prompt_dropped() {
         // Approved in the terminal: the tool runs, the prompt is still open.
         for subagent in [false, true] {
@@ -1120,7 +1123,7 @@ mod tests {
         assert!(state.lock().unwrap().prompt.is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_waits_a_moment_for_the_dialog() {
         // The hook comes before Claude Code draws its dialog, and the
         // click lands in between.
@@ -1153,7 +1156,7 @@ mod tests {
         assert_eq!(state.lock().unwrap().prompt, Some(permission("p2")));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_old_prompt_at_the_input_box_is_refused_at_once() {
         // Answered in the terminal a while ago; another dialog, with no
         // hook yet, is drawn just after the click. Its keys are not p1's.
@@ -1186,7 +1189,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b[200~next\x1b[201~", b"\r"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_as_the_dialog_is_drawn_answers_no_first() {
         // The hook came, the dialog is drawn just after the reply: a
         // Return pasted then would pick Yes.
@@ -1207,7 +1210,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stale_prompt_at_an_idle_session_gets_no_esc() {
         // Answered in the terminal with no hook to say so: the prompt is
         // still open but the box is back. Esc there could open the rewind
@@ -1225,7 +1228,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"\x1b[200~next\x1b[201~", b"\r"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_box_that_never_went_is_not_an_answer() {
         let fake = FakeSlot::showing(idle());
         let t = fake_typist(&fake, &at_permission("p1"));
@@ -1242,7 +1245,7 @@ mod tests {
         assert!(taken);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_taken_permission_answer_drops_the_prompt() {
         let fake = FakeSlot::showing(dialog());
         fake.when(b"1", Some(screen(None, true, true)));
@@ -1263,7 +1266,7 @@ mod tests {
         assert_eq!(fake.typed(), chunks(&[b"1"]));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_without_bracketed_paste_types_no_tab_or_delete() {
         let fake = FakeSlot::showing(Some(screen(None, false, false)));
         let t = fake_typist(&fake, &Arc::new(Mutex::new(at_rest())));
