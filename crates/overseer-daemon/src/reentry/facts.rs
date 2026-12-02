@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use overseer_proto::{HookEvent, HookKind, SlotId};
 
 /// Facts kept per slot; the oldest are dropped past this.
-const CAP: usize = 500;
+pub const CAP: usize = 500;
 
 /// How long a side agent's transcript is waited for, in seconds, before
 /// its stop is dropped with no words.
@@ -87,6 +87,17 @@ impl Facts {
         true
     }
 
+    /// Puts back a fact kept from before the daemon restarted. They come
+    /// oldest first.
+    pub fn restore(&mut self, slot: SlotId, fact: Fact) {
+        self.push(slot, fact);
+    }
+
+    /// The slot's newest fact.
+    pub fn newest(&self, slot: SlotId) -> Option<&Fact> {
+        self.by_slot.get(&slot)?.back()
+    }
+
     fn push(&mut self, slot: SlotId, fact: Fact) {
         let facts = self.by_slot.entry(slot).or_default();
         facts.push_back(fact);
@@ -128,15 +139,19 @@ impl Facts {
     /// Settles the pending side agent that stopped `at` with transcript
     /// `path`: with words it becomes a `Remark`; with none it waits, unless
     /// it stopped more than `PENDING_FOR` before `now`, when it is dropped.
-    pub fn settle(&mut self, slot: SlotId, at: i64, path: &str, text: Option<String>, now: i64) {
-        let Some(facts) = self.by_slot.get_mut(&slot) else {
-            return;
-        };
-        let Some(i) = facts.iter().position(|f| {
+    /// The `Remark` it became, if it did.
+    pub fn settle(
+        &mut self,
+        slot: SlotId,
+        at: i64,
+        path: &str,
+        text: Option<String>,
+        now: i64,
+    ) -> Option<Fact> {
+        let facts = self.by_slot.get_mut(&slot)?;
+        let i = facts.iter().position(|f| {
             f.at == at && matches!(&f.kind, FactKind::Pending { path: p, .. } if p == path)
-        }) else {
-            return;
-        };
+        })?;
         match text {
             Some(text) => {
                 if let FactKind::Pending { agent, .. } = &facts[i].kind {
@@ -145,11 +160,13 @@ impl Facts {
                         text,
                     };
                 }
+                Some(facts[i].clone())
             }
             None if at < now - PENDING_FOR => {
                 facts.remove(i);
+                None
             }
-            None => {}
+            None => None,
         }
     }
 

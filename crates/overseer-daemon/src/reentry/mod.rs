@@ -117,7 +117,9 @@ pub fn build_card(
 }
 
 /// Holds what each slot did and when the user last looked, and answers the
-/// card for a slot.
+/// card for a slot. What each slot did and its summary are kept in the
+/// ledger as well, so a restarted daemon (an install restarts it) still
+/// has the cards the old one had.
 pub struct ReentryService {
     ledger: Arc<Ledger>,
     events: broadcast::Sender<Event>,
@@ -133,18 +135,48 @@ impl ReentryService {
         events: broadcast::Sender<Event>,
         patterns: Arc<[Pattern]>,
     ) -> Arc<Self> {
+        // An unreadable store costs only the cards from before the restart.
+        let mut facts = Facts::new();
+        match ledger.slot_facts() {
+            Ok(kept) => kept
+                .into_iter()
+                .for_each(|(slot, f)| facts.restore(slot, f)),
+            Err(e) => tracing::warn!("cards from before the restart unreadable: {e:#}"),
+        }
+        let haiku = ledger.slot_haikus().unwrap_or_else(|e| {
+            tracing::warn!("summaries from before the restart unreadable: {e:#}");
+            Vec::new()
+        });
         Arc::new(Self {
             ledger,
             events,
             patterns,
-            facts: Mutex::new(Facts::new()),
-            haiku: Mutex::new(HashMap::new()),
+            facts: Mutex::new(facts),
+            haiku: Mutex::new(haiku.into_iter().collect()),
         })
     }
 
     /// Keeps the hook's edit or command, if it is one. True when it was.
     pub fn record(&self, ev: &HookEvent, now: i64) -> bool {
-        self.facts.lock().unwrap().record(ev.slot, now, ev)
+        let kept = {
+            let mut facts = self.facts.lock().unwrap();
+            if !facts.record(ev.slot, now, ev) {
+                return false;
+            }
+            facts.newest(ev.slot).cloned()
+        };
+        if let Some(fact) = kept {
+            self.keep(ev.slot, &fact);
+        }
+        true
+    }
+
+    /// Writes a fact to the ledger. A failed write costs only that fact
+    /// after a restart, so it is logged and the card goes on.
+    fn keep(&self, slot: SlotId, fact: &Fact) {
+        if let Err(e) = self.ledger.put_slot_fact(slot, fact, facts::CAP) {
+            tracing::warn!("cannot keep slot {slot}'s card fact: {e:#}");
+        }
     }
 
     /// Reads the last words of the slot's side agents that stopped before
@@ -163,9 +195,14 @@ impl ReentryService {
                 (at, path, text)
             })
             .collect();
-        let mut facts = self.facts.lock().unwrap();
-        for (at, path, text) in read {
-            facts.settle(slot, at, &path, text, now);
+        let settled: Vec<Fact> = {
+            let mut facts = self.facts.lock().unwrap();
+            read.into_iter()
+                .filter_map(|(at, path, text)| facts.settle(slot, at, &path, text, now))
+                .collect()
+        };
+        for fact in &settled {
+            self.keep(slot, fact);
         }
     }
 
@@ -175,6 +212,9 @@ impl ReentryService {
     }
 
     pub fn set_haiku(&self, slot: SlotId, summary: Stamped) {
+        if let Err(e) = self.ledger.set_slot_haiku(slot, &summary) {
+            tracing::warn!("cannot keep slot {slot}'s summary: {e:#}");
+        }
         self.haiku.lock().unwrap().insert(slot, summary);
     }
 
@@ -185,6 +225,9 @@ impl ReentryService {
 
     /// Drops the slot's stored summary. True when there was one.
     pub fn clear_haiku(&self, slot: SlotId) -> bool {
+        if let Err(e) = self.ledger.clear_slot_haiku(slot) {
+            tracing::warn!("cannot drop slot {slot}'s kept summary: {e:#}");
+        }
         self.haiku.lock().unwrap().remove(&slot).is_some()
     }
 
@@ -677,5 +720,55 @@ mod tests {
         assert!(svc.has_pending(3));
         svc.resolve(3, now);
         assert!(!svc.has_pending(3));
+        // The words that came late are kept for a restarted daemon too.
+        let (tx, _rx) = broadcast::channel(8);
+        let again = ReentryService::new(ledger_of(&svc), tx, default_patterns().into());
+        let card = again.card(3, Some(now - 10), None).unwrap();
+        assert_eq!(card.remarks[0].text, "the cache is stale");
+        assert!(!again.has_pending(3));
+    }
+
+    fn ledger_of(svc: &ReentryService) -> Arc<Ledger> {
+        svc.ledger.clone()
+    }
+
+    #[test]
+    fn a_restarted_daemon_keeps_the_card() {
+        // Installing restarts the daemon; what the slot did and its summary
+        // are read back, so the card is the one the old daemon had.
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, _rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger.clone(), tx.clone(), default_patterns().into());
+        svc.record(&hook_edit("/w/demo/a.rs"), 100);
+        let mut cmd = hook_edit("");
+        cmd.tool = Some("Bash".into());
+        cmd.detail = Some("cargo test".into());
+        svc.record(&cmd, 101);
+        let mut stop = hook_edit("");
+        stop.event = overseer_proto::HookKind::SubagentStop;
+        stop.tool = None;
+        stop.detail = None;
+        stop.agent_type = Some("reviewer".into());
+        stop.remark = Some("Looks fine.".into());
+        svc.record(&stop, 102);
+        svc.set_haiku(
+            3,
+            Stamped {
+                text: "Edited a.rs and ran the tests.".into(),
+                at: 110,
+            },
+        );
+        let before = svc.card(3, Some(50), None).unwrap();
+        assert_eq!(before.remarks.len(), 1);
+        drop(svc);
+        let again = ReentryService::new(ledger.clone(), tx.clone(), default_patterns().into());
+        assert_eq!(again.card(3, Some(50), None), Some(before));
+        assert_eq!(again.last_fact_at(3), Some(102));
+        // A summary given up on stays gone after a restart.
+        assert!(again.clear_haiku(3));
+        drop(again);
+        let third = ReentryService::new(ledger, tx, default_patterns().into());
+        assert_eq!(third.haiku(3), None);
+        assert!(third.card(3, Some(50), None).is_some());
     }
 }
