@@ -582,22 +582,47 @@ impl OverseerApp {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
             );
         let full = self.cards_full.contains(&slot);
+        let collapsed = self.cards_collapsed.contains(&slot);
         let card = self.cards.get(&slot).and_then(|c| {
             let expandable = crate::reentry_card::has_full_lines(&crate::reentry_card::card_lines(
                 c,
                 now_secs(),
             ));
-            crate::reentry_card::render_card(c, now_secs(), full).map(|d| {
-                // A click shows every line in full, or cuts them again.
-                d.id("reentry-card").when(expandable, |d| {
+            // Collapses the card to one line, or opens it again (#147).
+            let toggle = div()
+                .id("reentry-collapse")
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(colors::TEXT)))
+                .child(if collapsed { "expand" } else { "collapse" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.cards_collapsed.remove(&slot) {
+                        this.cards_collapsed.insert(slot);
+                    }
+                    cx.notify();
+                }))
+                .into_any_element();
+            crate::reentry_card::render_card(c, now_secs(), full, collapsed, toggle).map(|d| {
+                let d = d.id("reentry-card");
+                if collapsed {
+                    // A click on the collapsed line opens the card again.
                     d.cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.cards_full.remove(&slot) {
-                                this.cards_full.insert(slot);
-                            }
+                            this.cards_collapsed.remove(&slot);
                             cx.notify();
                         }))
-                })
+                } else {
+                    // A click shows every line in full, or cuts them again.
+                    d.when(expandable, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.cards_full.remove(&slot) {
+                                    this.cards_full.insert(slot);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                }
             })
         });
         let entries: Vec<_> = conv
