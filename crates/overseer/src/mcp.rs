@@ -263,13 +263,14 @@ fn tools() -> Value {
         },
         {
             "name": "report_progress",
-            "description": "Tell the coordinator where you are, in two or three lines. Use it when asked for a status and when you finish something.",
+            "description": "Tell the coordinator where you are, in two or three lines. Use it when asked for a status and when you finish something. Example: {\"text\": \"doing: syncing UAT values\\nnext: check the pods\"}. `doing` and `next` may be given instead of `text`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Your progress."}
-                },
-                "required": ["text"]
+                    "text": {"type": "string", "description": "Your progress."},
+                    "doing": {"type": "string", "description": "What you are doing, when `text` is not given."},
+                    "next": {"type": "string", "description": "What comes next, when `text` is not given."}
+                }
             }
         },
         {
@@ -351,6 +352,28 @@ fn detail_text(d: &ItemDetail) -> String {
 
 fn tool_result(text: impl Into<String>, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text.into()}], "isError": is_error})
+}
+
+/// A progress report's text: `text`, or else `doing` and `next` joined as
+/// `doing: ...` and `next: ...` lines, since sessions often send those (#148).
+fn progress_text(args: &Value) -> Result<String, String> {
+    if args.get("text").is_some() {
+        return str_arg(args, "text").map(str::to_owned);
+    }
+    let mut lines = Vec::new();
+    for name in ["doing", "next"] {
+        match args.get(name) {
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                lines.push(format!("{name}: {}", s.trim()))
+            }
+            Some(Value::String(_)) | None => {}
+            Some(_) => return Err(format!("`{name}` must be a string")),
+        }
+    }
+    if lines.is_empty() {
+        return Err("missing `text` (or `doing` and `next`)".into());
+    }
+    Ok(lines.join("\n"))
 }
 
 /// A string argument that must be present.
@@ -539,7 +562,7 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
         }
         "report_progress" => ToolPlan::Send(Request::ReportProgress {
             slot: own,
-            text: str_arg(args, "text")?.to_owned(),
+            text: progress_text(args)?,
         }),
         "set_board_summary" => ToolPlan::Send(Request::SetBoardSummary {
             from: slot,
@@ -1547,6 +1570,37 @@ mod tests {
         );
         assert!(seen.is_empty());
         assert_eq!(text_of(&out.unwrap()), (NOT_IN_A_SLOT, true));
+    }
+
+    #[test]
+    fn report_progress_takes_doing_and_next_for_text() {
+        let sent = |args: Value| {
+            let (out, seen) = call_with(&tool("report_progress", args), Some(4), Ok(Response::Ok));
+            match seen.first() {
+                Some(Request::ReportProgress { text, .. }) => Ok(text.clone()),
+                _ => Err(out.unwrap()["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()),
+            }
+        };
+        assert_eq!(
+            sent(json!({"doing": "syncing UAT", "next": "check the pods"})),
+            Ok("doing: syncing UAT\nnext: check the pods".into())
+        );
+        assert_eq!(
+            sent(json!({"doing": "syncing UAT"})),
+            Ok("doing: syncing UAT".into())
+        );
+        // `text` wins when given.
+        assert_eq!(
+            sent(json!({"text": "done", "doing": "x"})),
+            Ok("done".into())
+        );
+        let missing = sent(json!({})).unwrap_err();
+        assert!(missing.contains("missing `text`"), "{missing}");
+        let bad = sent(json!({"doing": 3})).unwrap_err();
+        assert!(bad.contains("`doing` must be a string"), "{bad}");
     }
 
     #[test]
