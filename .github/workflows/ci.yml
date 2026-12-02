@@ -8,6 +8,11 @@ on:
 jobs:
   check:
     runs-on: macos-latest
+    # A run takes about 6 minutes with a warm cache. The limits make a hang
+    # fail here, with its log kept: cargo test names any test that runs for
+    # over 60 seconds. A job that never gets a runner is not covered; GitHub
+    # cancels that one after 15 minutes with no steps (#150).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -18,3 +23,4 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo test --workspace
+        timeout-minutes: 20
