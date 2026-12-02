@@ -48,6 +48,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0xaba64201957d69d7, // before the user's name was a placeholder
     0x906c2b3901ce9b53, // before workers could message S0
     0x97d8166a334cb45c, // before workers reported doing/next ahead of a question (2026-11-30)
+    0xa42447895b9553b8, // before the doing/next report named the `text` field (#148)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -1290,6 +1291,25 @@ mod tests {
         );
         assert!(!roles.join("worker.md.new").exists());
         assert!(WORKER_ROLE.contains("Before you ask the user anything, call `report_progress`"));
+    }
+
+    const BEFORE_PROGRESS_TEXT_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-progress-text/worker.md");
+
+    #[test]
+    fn worker_role_from_before_progress_text_upgrades() {
+        assert_eq!(text_hash(BEFORE_PROGRESS_TEXT_WORKER), 0xa42447895b9553b8);
+        assert!(PREVIOUS_WORKER.contains(&text_hash(BEFORE_PROGRESS_TEXT_WORKER)));
+        let dir = temp("beforeprogresstext");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_PROGRESS_TEXT_WORKER).unwrap();
+        let path = ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap().trim_end(),
+            WORKER_ROLE.trim_end()
+        );
+        assert!(WORKER_ROLE.contains("call `report_progress` with `text` set to"));
     }
 
     #[test]
