@@ -669,7 +669,7 @@ impl OverseerApp {
             kanban_drag: None,
             kanban_measured: Default::default(),
             screen: Screen::Board,
-            selected: 1,
+            selected: crate::kanban_size::selected_from(&crate::kanban_size::path()),
             home: std::env::var_os("HOME").map(PathBuf::from),
             status: None,
             entry: None,
@@ -1188,6 +1188,11 @@ impl OverseerApp {
             self.looked_since = (!self.pane_hidden).then_some(now);
             self.request_card(id, cx);
             self.request_conversation(id, cx);
+            // The app reopens on it. A failed save only costs that.
+            let path = crate::kanban_size::path();
+            if let Err(e) = crate::kanban_size::save_selected(&path, id) {
+                self.status = Some(format!("cannot save the selected slot: {e}"));
+            }
         }
     }
 

@@ -6,11 +6,15 @@
 //! The same file keeps `pane_hidden`, whether the board's conversation
 //! pane is hidden; a file without it reads as shown. It also keeps
 //! `pane_width`, the pane's dragged width; a double click on the pane's
-//! left edge goes back to [`PANE_WIDTH`].
+//! left edge goes back to [`PANE_WIDTH`]. And it keeps `selected`, the
+//! slot selected when the app last ran, so the app reopens on it.
 
 use std::path::{Path, PathBuf};
 
+use overseer_proto::SlotId;
 use serde::{Deserialize, Serialize};
+
+use crate::conversation_view::SLOT_COUNT;
 
 /// The shortest the kanban gets, by drag or by a small window.
 pub const MIN: f32 = 180.;
@@ -32,7 +36,12 @@ struct GuiState {
     pane_hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pane_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<SlotId>,
 }
+
+/// The slot the app opens on when none was saved: the first worker.
+pub const SELECTED: SlotId = 1;
 
 /// What `path` holds, or the defaults when it is missing or unreadable.
 fn read(path: &Path) -> GuiState {
@@ -99,6 +108,23 @@ pub fn save_pane_width(path: &Path, width: f32) -> std::io::Result<()> {
     let mut state = read(path);
     let w = width.clamp(PANE_MIN, PANE_MAX).round();
     state.pane_width = (w != PANE_WIDTH).then_some(w);
+    write(path, &state)
+}
+
+/// The slot selected when the app last ran, or [`SELECTED`] when `path` is
+/// missing, unreadable or names no slot.
+pub fn selected_from(path: &Path) -> SlotId {
+    read(path)
+        .selected
+        .filter(|s| usize::from(*s) < SLOT_COUNT)
+        .unwrap_or(SELECTED)
+}
+
+/// Saves the selected slot, keeping the other settings. The default is not
+/// written.
+pub fn save_selected(path: &Path, slot: SlotId) -> std::io::Result<()> {
+    let mut state = read(path);
+    state.selected = (slot != SELECTED).then_some(slot);
     write(path, &state)
 }
 
@@ -192,6 +218,31 @@ mod tests {
         assert_eq!(load_from(&p), None);
         std::fs::write(&p, "not toml [").unwrap();
         assert_eq!(load_from(&p), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_selected_slot_is_remembered_with_the_rest() {
+        let dir = std::env::temp_dir().join(format!("ovs-{}", std::process::id()));
+        let p = dir.join("gui.toml");
+        // No file, or one from before selection was kept: S1.
+        assert_eq!(selected_from(&p), SELECTED);
+        save_pane_hidden(&p, true).unwrap();
+        assert_eq!(selected_from(&p), SELECTED);
+        save_selected(&p, 2).unwrap();
+        assert_eq!(selected_from(&p), 2);
+        assert!(pane_hidden_from(&p), "the other settings are kept");
+        save_selected(&p, 0).unwrap();
+        assert_eq!(selected_from(&p), 0);
+        // The default is not written.
+        save_selected(&p, SELECTED).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("selected"));
+        assert_eq!(selected_from(&p), SELECTED);
+        // A slot that does not exist reads as the default.
+        std::fs::write(&p, "selected = 7\n").unwrap();
+        assert_eq!(selected_from(&p), SELECTED);
+        std::fs::write(&p, "not toml [").unwrap();
+        assert_eq!(selected_from(&p), SELECTED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
