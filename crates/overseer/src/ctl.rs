@@ -12,9 +12,9 @@ use overseer_proto::paths::{log_dir, socket_path};
 use overseer_proto::settings::{parse_text, Applies, SettingEdit, SettingsView};
 use overseer_proto::{
     age_text, build_notice, local_hhmm, slot_name, ActivityKind, AttentionKind, AttentionView,
-    BoardView, BrainRun, BrainView, ClaimKind, Client, DaemonInfo, DayDraft, DayView, ItemKind,
-    LockView, Plan, PlanDecision, PlanRecord, PlanState, QueueState, RelayState, Request, Response,
-    SlotId, SlotInfo, SlotState, SpanKind, WorkItem, WorkView,
+    BoardView, BrainRun, BrainView, ClaimKind, Client, DaemonInfo, DayDraft, DayView, EnvName,
+    Event, ItemKind, LockView, Plan, PlanDecision, PlanRecord, PlanState, QueueState, ReentryCard,
+    RelayState, Request, Response, SlotId, SlotInfo, SlotState, SpanKind, WorkItem, WorkView,
 };
 
 #[derive(Subcommand)]
@@ -163,6 +163,22 @@ pub enum CtlCmd {
         /// The day's total in hours, in whole quarter hours (for example 9 or 8.75).
         #[arg(long)]
         target: Option<f64>,
+    },
+    /// A slot's re-entry card: what it did since you last looked, as the
+    /// side panel shows it. Reading it does not mark the slot seen.
+    Card {
+        /// The slot, as S2 or 2.
+        slot: String,
+        /// Print the raw ReentryCard as JSON (`null` when there is none).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stream the daemon's events as JSON lines until the daemon goes away.
+    Events {
+        /// Only the events about this slot (slot, conversation and card
+        /// changes), as S2 or 2.
+        #[arg(long)]
+        slot: Option<String>,
     },
     /// Everything on the board: summary, slots, work, locks, pending plan.
     Board {
@@ -357,6 +373,85 @@ async fn synced(client: &overseer_proto::client::Client) -> anyhow::Result<()> {
             })
             .await?,
     )
+}
+
+/// A re-entry card as lines of plain text, in the order the side panel
+/// shows it.
+pub fn card_text(slot: SlotId, card: Option<&ReentryCard>) -> Vec<String> {
+    let name = slot_name(slot);
+    let Some(c) = card else {
+        return vec![format!("{name}: nothing new since you looked")];
+    };
+    let env = |e: &EnvName| match e {
+        EnvName::Test => "test",
+        EnvName::Uat => "uat",
+        EnvName::Prod => "prod",
+    };
+    let mut out = vec![format!(
+        "{name}, since you looked ({})",
+        local_hhmm(c.since)
+    )];
+    if let Some(h) = &c.haiku {
+        out.push(format!("Haiku ({}): {}", local_hhmm(h.at), h.text.trim()));
+    }
+    if let Some(r) = &c.self_report {
+        let stale = if r.stale > 0 {
+            let commands = r.stale_commands.min(r.stale);
+            let parts: Vec<String> = [(r.stale - commands, "edit"), (commands, "command")]
+                .into_iter()
+                .filter(|&(k, _)| k > 0)
+                .map(|(k, one)| match k {
+                    1 => format!("1 {one}"),
+                    k => format!("{k} {one}s"),
+                })
+                .collect();
+            format!(", {} after it", parts.join(" and "))
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "Session ({}{stale}): {}",
+            local_hhmm(r.at),
+            r.text.trim()
+        ));
+    }
+    if !c.edited.is_empty() {
+        out.push(format!("  edited: {}", c.edited.join(", ")));
+    }
+    for r in &c.ran {
+        out.push(format!("  ran: {}", r.line));
+    }
+    if !c.touched.is_empty() {
+        let envs: Vec<&str> = c.touched.iter().map(env).collect();
+        out.push(format!("  touched: {}", envs.join(", ")));
+    }
+    for a in &c.applied {
+        out.push(format!("  applied: {a}"));
+    }
+    for r in &c.remarks {
+        out.push(format!(
+            "  side agent {} ({}): \"{}\"",
+            r.agent,
+            local_hhmm(r.at),
+            r.text
+        ));
+    }
+    out
+}
+
+/// Whether `ctl events` prints `e`: every event, or with `--slot` only the
+/// ones about that slot.
+pub fn shown_event(e: &Event, only: Option<SlotId>) -> bool {
+    let Some(slot) = only else {
+        return !matches!(e, Event::Unknown { .. });
+    };
+    let about = match e {
+        Event::SlotChanged(s) => s.id,
+        Event::ConversationChanged(v) => v.slot,
+        Event::ReentryChanged(c) => c.slot,
+        _ => return false,
+    };
+    about == slot
 }
 
 fn expect_ok(resp: Response) -> anyhow::Result<()> {
@@ -1491,6 +1586,41 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
             Response::Error { message } => bail!("{message}"),
             other => bail!("unexpected reply: {other:?}"),
         },
+        CtlCmd::Card { slot, json } => {
+            let slot = parse_slot(&slot)?;
+            match client.request(Request::Reentry { slot }).await? {
+                Response::Reentry(card) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&card)?);
+                    } else {
+                        for l in card_text(slot, card.as_ref()) {
+                            println!("{l}");
+                        }
+                    }
+                    Ok(())
+                }
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected reply: {other:?}"),
+            }
+        }
+        CtlCmd::Events { slot } => {
+            let only = slot.as_deref().map(parse_slot).transpose()?;
+            let mut frames = client.subscribe();
+            while let Some(frame) = frames.recv().await {
+                let overseer_proto::frame::Frame::Event(e) = frame else {
+                    continue;
+                };
+                if shown_event(&e, only) {
+                    println!("{}", serde_json::to_string(&e)?);
+                }
+            }
+            if client.inbox_overflowed() {
+                bail!(
+                    "events came faster than they were printed; the daemon dropped the connection"
+                );
+            }
+            Ok(())
+        }
         CtlCmd::Board { json } => match client.request(Request::GetBoard).await? {
             Response::Board(v) => {
                 if json {
@@ -2381,6 +2511,90 @@ mod tests {
                 target: Some(t)
             } if t == 9.0
         ));
+    }
+
+    fn demo_card() -> ReentryCard {
+        use overseer_proto::{RanCommand, SelfReport, SideRemark, Stamped};
+        ReentryCard {
+            slot: 2,
+            since: 1_000_000,
+            edited: vec!["charts/demo-api/values-uat.yaml".into(), "notes.md".into()],
+            ran: vec![RanCommand {
+                line: "kubectl top pods (uat)".into(),
+                envs: vec![EnvName::Uat],
+                write: false,
+            }],
+            touched: vec![EnvName::Uat, EnvName::Prod],
+            applied: vec!["helm upgrade demo-api (uat)".into()],
+            remarks: vec![SideRemark {
+                agent: "reviewer".into(),
+                text: "looks fine".into(),
+                at: 1_000_050,
+            }],
+            self_report: Some(SelfReport {
+                text: "UAT values done\n".into(),
+                at: 1_000_100,
+                stale: 3,
+                stale_commands: 1,
+            }),
+            haiku: Some(Stamped {
+                text: "Lowered UAT CPU requests.".into(),
+                at: 1_000_200,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_card_prints_as_the_panel_shows_it() {
+        let t = |at| local_hhmm(at);
+        assert_eq!(
+            card_text(2, Some(&demo_card())),
+            [
+                format!("S2, since you looked ({})", t(1_000_000)),
+                format!("Haiku ({}): Lowered UAT CPU requests.", t(1_000_200)),
+                format!(
+                    "Session ({}, 2 edits and 1 command after it): UAT values done",
+                    t(1_000_100)
+                ),
+                "  edited: charts/demo-api/values-uat.yaml, notes.md".into(),
+                "  ran: kubectl top pods (uat)".into(),
+                "  touched: uat, prod".into(),
+                "  applied: helm upgrade demo-api (uat)".into(),
+                format!("  side agent reviewer ({}): \"looks fine\"", t(1_000_050)),
+            ]
+        );
+        assert_eq!(card_text(3, None), ["S3: nothing new since you looked"]);
+    }
+
+    #[test]
+    fn events_for_a_slot_are_its_slot_conversation_and_card() {
+        let card = Event::ReentryChanged(demo_card());
+        assert!(shown_event(&card, None));
+        assert!(shown_event(&card, Some(2)));
+        assert!(!shown_event(&card, Some(3)));
+        let timeline = Event::TimelineChanged(DayView {
+            day: "2026-12-02".into(),
+            start: 0,
+            now: 0,
+            rows: vec![],
+        });
+        assert!(shown_event(&timeline, None));
+        assert!(!shown_event(&timeline, Some(2)));
+        let unknown = Event::Unknown {
+            kind: "Later".into(),
+        };
+        assert!(!shown_event(&unknown, None));
+    }
+
+    #[test]
+    fn ctl_card_and_events_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["x", "card", "S2", "--json"]).unwrap();
+        assert!(matches!(cli.cmd, CtlCmd::Card { ref slot, json: true } if slot == "S2"));
+        let cli = Cli::try_parse_from(["x", "events", "--slot", "2"]).unwrap();
+        assert!(matches!(cli.cmd, CtlCmd::Events { slot: Some(ref s) } if s == "2"));
+        let cli = Cli::try_parse_from(["x", "events"]).unwrap();
+        assert!(matches!(cli.cmd, CtlCmd::Events { slot: None }));
     }
 
     #[test]
