@@ -230,6 +230,13 @@ impl Client {
         self.seq += 1;
         let seq = self.seq;
         self.send(Frame::Request { seq, req }).await;
+        self.response(seq).await
+    }
+
+    /// The reply to request `seq`. Frames before it (broadcast events,
+    /// output) are kept for later, in order, so an event that happens to
+    /// come first cannot be taken for the reply (#164).
+    async fn response(&mut self, seq: u32) -> Response {
         let mut skipped = VecDeque::new();
         let resp = loop {
             match self.recv().await.expect("connection closed") {
@@ -323,13 +330,10 @@ async fn an_unknown_request_is_answered_and_the_connection_stays_open() {
     c.send_raw(0, br#"{"seq":7,"req":{"type":"NoSuchRequest"}}"#)
         .await;
     assert_eq!(
-        c.recv().await,
-        Some(Frame::Response {
-            seq: 7,
-            resp: Response::Error {
-                message: overseer_daemon::server::UNKNOWN_REQUEST.into()
-            }
-        })
+        c.response(7).await,
+        Response::Error {
+            message: overseer_daemon::server::UNKNOWN_REQUEST.into()
+        }
     );
     assert!(matches!(
         c.request(Request::ListSlots).await,
