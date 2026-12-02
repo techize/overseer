@@ -47,7 +47,8 @@ fn bundle_writes_the_build_id_and_signs() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&ver.stdout);
-    assert!(text.contains("app     0.1.0 build test-7"), "{text}");
+    let app = format!("app     {} build test-7", env!("CARGO_PKG_VERSION"));
+    assert!(text.contains(&app), "{text}");
 }
 
 /// A temp rig for the install scripts: `HOME`, `OVERSEER_HOME` and the app
