@@ -11,11 +11,12 @@ use std::sync::Mutex;
 use anyhow::Result;
 use overseer_proto::msg::{
     BuildState, LockView, Notice, Plan, PlanRecord, PlanState, PullRequest, QueueEntry, QueueState,
-    Report, ReportKind, Sender, SlotId, Stage, Summary,
+    Report, ReportKind, Sender, SlotId, Stage, Stamped, Summary,
 };
 use rusqlite::Connection;
 
 use crate::locks::table;
+use crate::reentry::facts::{Fact, FactKind};
 
 /// What the ledger remembers about the session in a slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,7 +238,17 @@ ALTER TABLE pr_seen ADD COLUMN active_since INTEGER";
 const V15_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS slot_seen (
     slot INTEGER PRIMARY KEY, at INTEGER NOT NULL)";
 
-const VERSION: i64 = 15;
+/// What each slot edited, ran and heard from its side agents, and its last
+/// Haiku summary, for its re-entry card, so a restarted daemon still has
+/// them. `kind` is `edited`, `ran` or `remark`; `agent` is a remark's.
+const V16_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS slot_facts (
+    slot INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL,
+    agent TEXT, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS slot_facts_slot ON slot_facts (slot, at);
+CREATE TABLE IF NOT EXISTS slot_haiku (
+    slot INTEGER PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL)";
+
+const VERSION: i64 = 16;
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -251,7 +262,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 15] = [
+    let steps: [(i64, &str); 16] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -267,6 +278,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (13, V13_SCHEMA),
         (14, V14_SCHEMA),
         (15, V15_SCHEMA),
+        (16, V16_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1074,6 +1086,96 @@ impl Ledger {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Keeps one of `slot`'s card facts, dropping its oldest past `cap`. A
+    /// side agent still waiting for its words is not kept; it is once it
+    /// has them.
+    pub fn put_slot_fact(&self, slot: SlotId, fact: &Fact, cap: usize) -> Result<()> {
+        let (kind, agent, text) = match &fact.kind {
+            FactKind::Edited(path) => ("edited", None, path),
+            FactKind::Ran(line) => ("ran", None, line),
+            FactKind::Remark { agent, text } => ("remark", Some(agent), text),
+            FactKind::Pending { .. } => return Ok(()),
+        };
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO slot_facts (slot, at, kind, agent, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![slot, fact.at, kind, agent, text],
+        )?;
+        tx.execute(
+            "DELETE FROM slot_facts WHERE slot = ?1 AND rowid NOT IN (
+                SELECT rowid FROM slot_facts WHERE slot = ?1
+                ORDER BY at DESC, rowid DESC LIMIT ?2)",
+            rusqlite::params![slot, cap as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every slot's kept card facts, each slot's oldest first. A row of a
+    /// kind this build does not know is skipped.
+    pub fn slot_facts(&self) -> Result<Vec<(SlotId, Fact)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT slot, at, kind, agent, text FROM slot_facts ORDER BY slot, at, rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, SlotId>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (slot, at, kind, agent, text) = row?;
+            let kind = match (kind.as_str(), agent) {
+                ("edited", _) => FactKind::Edited(text),
+                ("ran", _) => FactKind::Ran(text),
+                ("remark", Some(agent)) => FactKind::Remark { agent, text },
+                _ => continue,
+            };
+            out.push((slot, Fact { at, kind }));
+        }
+        Ok(out)
+    }
+
+    /// Keeps `slot`'s latest Haiku summary, replacing the one before.
+    pub fn set_slot_haiku(&self, slot: SlotId, summary: &Stamped) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO slot_haiku (slot, text, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(slot) DO UPDATE SET text = excluded.text, at = excluded.at",
+            rusqlite::params![slot, summary.text, summary.at],
+        )?;
+        Ok(())
+    }
+
+    /// Drops `slot`'s summary. True when there was one.
+    pub fn clear_slot_haiku(&self, slot: SlotId) -> Result<bool> {
+        let n = self
+            .conn()
+            .execute("DELETE FROM slot_haiku WHERE slot = ?1", [slot])?;
+        Ok(n > 0)
+    }
+
+    /// Every slot's kept summary.
+    pub fn slot_haikus(&self) -> Result<Vec<(SlotId, Stamped)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT slot, text, at FROM slot_haiku ORDER BY slot")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, SlotId>(0)?,
+                Stamped {
+                    text: r.get(1)?,
+                    at: r.get(2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Records that the user dismissed the attention row `key` as it was at
@@ -2602,7 +2704,7 @@ mod tests {
             .unwrap();
         }
         let l = Ledger::open(&path).unwrap();
-        assert_eq!(user_version(&l), 15);
+        assert_eq!(user_version(&l), VERSION);
         assert_eq!(l.slot_seen(3).unwrap(), None);
         l.set_slot_seen(3, 100).unwrap();
         assert_eq!(l.slot_seen(3).unwrap(), Some(100));
@@ -2610,6 +2712,87 @@ mod tests {
         assert_eq!(l.slot_seen(3).unwrap(), Some(250));
         assert_eq!(l.slot_seen(4).unwrap(), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn slot_facts_keep_the_newest_per_slot_oldest_first() {
+        use crate::reentry::facts::{Fact, FactKind};
+        let l = Ledger::in_memory();
+        let edit = |at, p: &str| Fact {
+            at,
+            kind: FactKind::Edited(p.into()),
+        };
+        l.put_slot_fact(3, &edit(100, "a.rs"), 2).unwrap();
+        l.put_slot_fact(4, &edit(101, "other.rs"), 2).unwrap();
+        l.put_slot_fact(
+            3,
+            &Fact {
+                at: 102,
+                kind: FactKind::Ran("cargo test".into()),
+            },
+            2,
+        )
+        .unwrap();
+        let said = Fact {
+            at: 103,
+            kind: FactKind::Remark {
+                agent: "reviewer".into(),
+                text: "Looks fine.".into(),
+            },
+        };
+        l.put_slot_fact(3, &said, 2).unwrap();
+        let facts = l.slot_facts().unwrap();
+        let slot3: Vec<&Fact> = facts
+            .iter()
+            .filter(|(s, _)| *s == 3)
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(
+            slot3,
+            [
+                &Fact {
+                    at: 102,
+                    kind: FactKind::Ran("cargo test".into())
+                },
+                &said
+            ],
+            "the oldest past the cap is dropped"
+        );
+        assert_eq!(facts.iter().filter(|(s, _)| *s == 4).count(), 1);
+    }
+
+    #[test]
+    fn a_v15_ledger_keeps_its_rows_and_gains_the_card_tables() {
+        let path = temp_db("migrate-v16");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\n{V6_SCHEMA};\n{V7_SCHEMA};\n{V8_SCHEMA};\n{V9_SCHEMA};\n{V10_SCHEMA};\n{V11_SCHEMA};\n{V12_SCHEMA};\n{V13_SCHEMA};\n{V14_SCHEMA};\n{V15_SCHEMA};\nINSERT INTO slot_seen (slot, at) VALUES (3, 100);\nPRAGMA user_version = 15;"
+            ))
+            .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), VERSION);
+        assert_eq!(l.slot_seen(3).unwrap(), Some(100));
+        assert!(l.slot_facts().unwrap().is_empty());
+        assert!(l.slot_haikus().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn slot_haiku_is_replaced_and_cleared() {
+        let l = Ledger::in_memory();
+        let at = |text: &str, at| Stamped {
+            text: text.into(),
+            at,
+        };
+        l.set_slot_haiku(3, &at("First.", 100)).unwrap();
+        l.set_slot_haiku(3, &at("Second.", 120)).unwrap();
+        l.set_slot_haiku(4, &at("Other.", 110)).unwrap();
+        assert!(l.clear_slot_haiku(4).unwrap());
+        assert!(!l.clear_slot_haiku(4).unwrap());
+        assert_eq!(l.slot_haikus().unwrap(), [(3, at("Second.", 120))]);
     }
 
     #[test]
