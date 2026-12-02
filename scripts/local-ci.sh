@@ -54,12 +54,14 @@ target=$(target_dir "$root")
 [ -n "$repo" ] || repo=$("$gh" repo view --json nameWithOwner --jq .nameWithOwner)
 sha=$("$gh" pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid)
 [ -n "$sha" ] || die "no head commit for #$pr"
-log=${OVERSEER_LOCAL_CI_LOG:-${TMPDIR:-/tmp}/overseer-local-ci-$pr.log}
+tmpdir=${TMPDIR:-/tmp}
+tmpdir=${tmpdir%/}
+log=${OVERSEER_LOCAL_CI_LOG:-$tmpdir/overseer-local-ci-$pr.log}
 
 git -C "$root" fetch -q origin "pull/$pr/head"
 [ "$(git -C "$root" rev-parse FETCH_HEAD)" = "$sha" ] ||
     die "origin's pull/$pr/head is not $sha; the PR moved, run this again"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/overseer-local-ci.XXXXXX")
+tmp=$(mktemp -d "$tmpdir/overseer-local-ci.XXXXXX")
 dir="$tmp/checkout"
 cleanup() {
     git -C "$root" worktree remove --force "$dir" 2>/dev/null || true
