@@ -73,14 +73,31 @@ impl HaikuRunner {
         {
             Ok(out) if out.code == 0 => clip_two_lines(&out.stdout),
             Ok(out) => {
-                tracing::debug!("haiku summary exited with code {}", out.code);
+                // Since Claude Code 2.1.314, `claude -p` exits 1 on a lost
+                // transcript write, a full disk, a failed start and an
+                // auto-mode refusal: say which in the daemon log.
+                tracing::warn!("haiku summary: {}", failure(out.code, &out.stderr));
                 None
             }
             Err(e) => {
-                tracing::debug!("haiku summary failed: {e}");
+                tracing::warn!("haiku summary failed: {e}");
                 None
             }
         }
+    }
+}
+
+/// Longest stderr kept in the daemon log's line for a failed summary.
+const STDERR_CHARS: usize = 300;
+
+/// Why a summary run failed, for the daemon log: the exit code and what it
+/// wrote to stderr, as one line.
+fn failure(code: i32, stderr: &str) -> String {
+    let said = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    if said.is_empty() {
+        format!("exited with code {code}, nothing on stderr")
+    } else {
+        format!("exited with code {code}: {}", cut(&said, STDERR_CHARS))
     }
 }
 
@@ -567,6 +584,18 @@ mod tests {
         let t = Instant::now();
         assert_eq!(r.summarise("x", &path_env(dir.path())).await, None);
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_failure_names_the_exit_code_and_stderr() {
+        assert_eq!(
+            failure(1, "Error: could not write the transcript\n  disk full\n"),
+            "exited with code 1: Error: could not write the transcript disk full"
+        );
+        assert_eq!(failure(1, " \n"), "exited with code 1, nothing on stderr");
+        let long = failure(2, &"x".repeat(1000));
+        assert!(long.starts_with("exited with code 2: xxx"));
+        assert!(long.chars().count() < 400, "{}", long.len());
     }
 
     #[tokio::test]
