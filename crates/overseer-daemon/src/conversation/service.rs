@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read as _, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -106,12 +107,13 @@ struct Reader {
 }
 
 /// What one read of a transcript found.
+#[derive(Debug)]
 enum Read {
     /// No file yet, or it could not be read: try again later.
     Missing,
     /// What the lines after the last read held.
     More(Fed),
-    /// The file was shorter than what was read before, so it was read
+    /// The file was cut or replaced since the last read, so it was read
     /// again from the start.
     Restarted(Fed),
 }
@@ -521,9 +523,10 @@ fn append(view: &mut SlotView, entries: Vec<ConvEntry>) {
     }
 }
 
-/// Reads the transcript from where `tail` left off to its end. A file
-/// shorter than that was cut or replaced, and is read from the start. Runs
-/// off the async runtime.
+/// Reads the transcript from where `tail` left off to its end. A file that
+/// was cut or replaced since (shorter than that, another file at the path,
+/// or a different byte where the last read ended) is read from the start.
+/// Runs off the async runtime.
 fn read_new(path: &Path, tail: &mut Tail) -> Read {
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -534,21 +537,36 @@ fn read_new(path: &Path, tail: &mut Tail) -> Read {
         }
     };
     let read = (|| {
-        let restarted = file.metadata()?.len() < tail.offset();
-        let from = if restarted { 0 } else { tail.offset() };
+        let meta = file.metadata()?;
+        let id = (meta.dev(), meta.ino());
+        let offset = tail.offset();
+        let mut restarted = meta.len() < offset || tail.file().is_some_and(|f| f != id);
+        if !restarted && offset > 0 {
+            // A file rewritten in place to the same length or longer: the
+            // byte before the offset is no longer the one read there.
+            file.seek(SeekFrom::Start(offset - 1))?;
+            let mut byte = [0u8; 1];
+            file.read_exact(&mut byte)?;
+            restarted = Some(byte[0]) != tail.last_byte();
+        }
+        let from = if restarted { 0 } else { offset };
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        std::io::Result::Ok((restarted, bytes))
+        std::io::Result::Ok((restarted, id, bytes))
     })();
     // The tail starts over only once the file was read, so a failed read
     // leaves it where it was.
     match read {
-        Ok((true, bytes)) => {
+        Ok((true, id, bytes)) => {
             *tail = Tail::new();
+            tail.set_file(id);
             Read::Restarted(tail.read(&bytes))
         }
-        Ok((false, bytes)) => Read::More(tail.read(&bytes)),
+        Ok((false, id, bytes)) => {
+            tail.set_file(id);
+            Read::More(tail.read(&bytes))
+        }
         Err(e) => {
             tracing::warn!("conversation: {} not read: {e}", path.display());
             Read::Missing
@@ -857,6 +875,46 @@ mod tests {
         // Once the file reads, a shorter one starts over.
         write(&path, &["new"]);
         assert!(matches!(read_new(&path, &mut tail), Read::Restarted(f) if f.entries.len() == 1));
+    }
+
+    #[test]
+    fn a_transcript_replaced_by_a_longer_one_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.jsonl");
+        write(&path, &["a", "b"]);
+        let mut tail = Tail::new();
+        assert!(matches!(read_new(&path, &mut tail), Read::More(f) if f.entries.len() == 2));
+        // Rewritten aside and moved over the old one: another file.
+        let aside = dir.path().join("one.jsonl.new");
+        write(&aside, &["a", "b", "c", "d"]);
+        std::fs::rename(&aside, &path).unwrap();
+        let got = read_new(&path, &mut tail);
+        assert!(
+            matches!(&got, Read::Restarted(f) if texts(&f.entries) == ["a", "b", "c", "d"]),
+            "{got:?}"
+        );
+        add(&path, &["e"]);
+        assert!(matches!(read_new(&path, &mut tail), Read::More(f) if texts(&f.entries) == ["e"]));
+    }
+
+    #[test]
+    fn a_transcript_rewritten_in_place_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.jsonl");
+        write(&path, &["first"]);
+        let mut tail = Tail::new();
+        assert!(matches!(read_new(&path, &mut tail), Read::More(_)));
+        let offset = tail.offset() as usize;
+        // Same file, new contents at least as long, with something other
+        // than the newline where the last read ended.
+        write(&path, &["a much longer first line", "second"]);
+        let body = std::fs::read(&path).unwrap();
+        assert!(body.len() >= offset && body[offset - 1] != b'\n');
+        let got = read_new(&path, &mut tail);
+        assert!(
+            matches!(&got, Read::Restarted(f) if f.entries.len() == 2),
+            "{got:?}"
+        );
     }
 
     #[tokio::test]

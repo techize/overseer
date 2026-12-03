@@ -75,6 +75,11 @@ pub struct Fed {
 pub struct Tail {
     offset: u64,
     partial: Vec<u8>,
+    /// The last byte read, so a reader can tell the file under the offset
+    /// is still the one it read.
+    last: Option<u8>,
+    /// The file read, as device and inode, once the reader has said.
+    file: Option<(u64, u64)>,
 }
 
 impl Tail {
@@ -88,6 +93,20 @@ impl Tail {
         self.offset
     }
 
+    /// The last byte read, at `offset() - 1`.
+    pub fn last_byte(&self) -> Option<u8> {
+        self.last
+    }
+
+    /// The file the bytes came from, as device and inode.
+    pub fn file(&self) -> Option<(u64, u64)> {
+        self.file
+    }
+
+    pub fn set_file(&mut self, file: (u64, u64)) {
+        self.file = Some(file);
+    }
+
     /// Takes the next bytes of the file. An unterminated last line waits for
     /// its newline. Lines that are not JSON, or not a shape we know, are skipped.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<ConvEntry> {
@@ -97,6 +116,7 @@ impl Tail {
     /// [`Tail::feed`], with the tool calls the lines started and finished.
     pub fn read(&mut self, bytes: &[u8]) -> Fed {
         self.offset += bytes.len() as u64;
+        self.last = bytes.last().copied().or(self.last);
         self.partial.extend_from_slice(bytes);
         let mut out = Fed::default();
         let mut start = 0;
@@ -648,6 +668,44 @@ mod tests {
         let got = tail.feed(format!("{b}\r\n").as_bytes());
         assert_eq!(got.len(), 1);
         assert_eq!(tail.offset(), line.len() as u64 + 2);
+    }
+
+    #[test]
+    fn record_types_it_does_not_know_give_nothing() {
+        // Newer transcripts also store each request's system prompt and
+        // tools, and other bookkeeping, under types and subtypes of their own.
+        let lines = [
+            r#"{"type":"system","subtype":"api_request","systemPrompt":"You are Claude.","tools":[{"name":"Bash"}]}"#,
+            r#"{"type":"file-history-snapshot","snapshot":{"files":{}}}"#,
+            r#"{"type":"summary","summary":"Fixed DEMO-1","leafUuid":"u1"}"#,
+            r#"{"type":"demo-type-from-the-future","message":{"role":"user","content":"not a prompt"}}"#,
+        ];
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        assert_eq!(Tail::new().read(input.as_bytes()), Fed::default());
+    }
+
+    #[test]
+    fn line_and_paragraph_separators_stay_inside_a_line() {
+        let text = "first\u{2028}second\u{2029}third";
+        let line = serde_json::json!({"type":"user","message":{"role":"user","content":text}});
+        let raw = format!("{line}\n");
+        assert!(
+            raw.contains('\u{2028}'),
+            "written unescaped, as Claude Code does"
+        );
+        let got = Tail::new().feed(raw.as_bytes());
+        assert_eq!(kinds(&got), [ConvKind::User { text: text.into() }]);
+    }
+
+    #[test]
+    fn a_call_rejected_on_resume_ends_the_call_and_is_not_the_user() {
+        // Resuming a session whose prompt was cut off answers the open call
+        // with a rejection; it is Claude Code's row, not the user's words.
+        let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file)."}]}}"#;
+        let fed = Tail::new().read(format!("{line}\n").as_bytes());
+        assert!(fed.entries.is_empty());
+        assert_eq!(fed.tools, [ToolEvent::Finished { id: "t9".into() }]);
+        assert_eq!(fed.turn, None);
     }
 
     #[test]
