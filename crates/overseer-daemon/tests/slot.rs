@@ -280,3 +280,25 @@ async fn the_live_screen_keeps_the_box_after_the_ring_wraps() {
     assert_eq!(input_box(&replayed), InputBox::NotFound);
     slot.kill();
 }
+
+#[tokio::test]
+async fn the_osc_7501_probe_is_answered_at_once() {
+    // The program asks, then reads its reply back as hex. Nothing attached
+    // answers anything, so the reply can only come from the PTY's reader.
+    let script = r"stty raw -echo; printf '\033]7501;?\033\\'; head -c 10 | od -An -tx1; echo DONE";
+    let (tx, mut rx) = broadcast::channel(1024);
+    let slot = Slot::spawn(
+        5,
+        "test".into(),
+        Path::new("/tmp"),
+        &["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+        80,
+        24,
+        tx,
+    )
+    .unwrap();
+    let out = collect_until(&mut rx, "DONE", Duration::from_secs(5)).await;
+    let hex: String = out.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    assert!(hex.contains("1b5d373530313b3f1b5c"), "got {out:?}");
+    slot.kill();
+}

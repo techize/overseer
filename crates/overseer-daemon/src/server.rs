@@ -2180,6 +2180,32 @@ fn handle_request(
     }
 }
 
+/// A log line for the hook events that move a slot's state (a turn starts
+/// or ends, Claude waits on the user), so they sit next to the OSC 7501
+/// states in the log. `None` for the rest and for side agents.
+fn state_hook_line(ev: &HookEvent) -> Option<String> {
+    use overseer_proto::HookKind as K;
+    if ev.agent_id.is_some() {
+        return None;
+    }
+    match ev.event {
+        K::UserPromptSubmit => Some("UserPromptSubmit".into()),
+        K::Stop => Some("Stop".into()),
+        K::Notification => Some(format!(
+            "Notification {}",
+            ev.notification_type.as_deref().unwrap_or("unknown")
+        )),
+        K::PermissionRequest => Some(format!(
+            "PermissionRequest {}",
+            ev.tool.as_deref().unwrap_or("unknown")
+        )),
+        K::PreToolUse if ev.tool.as_deref() == Some("AskUserQuestion") => {
+            Some("PreToolUse AskUserQuestion".into())
+        }
+        _ => None,
+    }
+}
+
 /// Applies one hook event to its slot, to the lock table and, when it is of
 /// the slot's current run, to its conversation. Shared by the `Hook`
 /// request and the replay of the events spooled while the daemon was down.
@@ -2191,6 +2217,9 @@ fn apply_hook(
     announcer: &Arc<Announcer>,
     ev: &HookEvent,
 ) {
+    if let Some(line) = state_hook_line(ev) {
+        tracing::info!("{} hook {line}", slot_name(ev.slot));
+    }
     if ev.event == overseer_proto::HookKind::Interrupt {
         tracing::info!(
             "{} turn interrupted by {}",

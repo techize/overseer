@@ -14,6 +14,8 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::osc7501;
+
 /// `Some(Some(code))` or `Some(None)` (killed by signal) once exited.
 type ExitValue = Option<Option<i32>>;
 
@@ -44,7 +46,8 @@ pub struct SpawnSpec {
 
 /// The environment a session starts with: `env` less Overseer's API tokens
 /// (`env::TOKEN_VARS`), plus `OVERSEER_SLOT`, `OVERSEER_RUN`, `TERM`,
-/// `COLORTERM` and [`RESUME_HINT_VAR`]. A variable that is not valid UTF-8 is skipped with a warning.
+/// `COLORTERM` and [`RESUME_HINT_VAR`], and never [`TITLE_SWITCH`]. A
+/// variable that is not valid UTF-8 is skipped with a warning.
 pub fn session_env(env: &[(OsString, OsString)], slot: SlotId, run: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = crate::env::for_session(env)
         .into_iter()
@@ -60,6 +63,8 @@ pub fn session_env(env: &[(OsString, OsString)], slot: SlotId, run: &str) -> Vec
             }
         })
         .collect();
+    // It would also turn off OSC 7501, which Overseer reads the state from.
+    out.retain(|(k, _)| k != TITLE_SWITCH);
     out.push(("OVERSEER_SLOT".into(), slot_name(slot)));
     out.push(("OVERSEER_RUN".into(), run.to_string()));
     out.push(("TERM".into(), "xterm-256color".into()));
@@ -68,17 +73,46 @@ pub fn session_env(env: &[(OsString, OsString)], slot: SlotId, run: &str) -> Vec
     out
 }
 
+/// Answers each OSC 7501 probe in `chunk` at once, before the chunk goes
+/// anywhere else: Claude Code turns the protocol off for the whole session
+/// when the reply comes after the attached terminal's answer to its device
+/// attributes query.
+fn answer_probes(
+    probes: &mut osc7501::Scanner,
+    chunk: &[u8],
+    writer: &Mutex<Box<dyn Write + Send>>,
+) {
+    let mut asked = 0;
+    probes.feed(chunk, |seen| {
+        if seen == osc7501::Seen::Probe {
+            asked += 1;
+        }
+    });
+    for _ in 0..asked {
+        let mut w = writer.lock().unwrap();
+        if let Err(e) = w.write_all(osc7501::PROBE_REPLY).and_then(|_| w.flush()) {
+            tracing::warn!("could not answer the OSC 7501 probe: {e}");
+        }
+    }
+}
+
 /// Names the program in the hint Claude Code prints on exit, so it reads
 /// `overseer --resume <id>` (which continues it in its slot) rather than
 /// `claude --resume <id>` (which would run it outside Overseer). Since
 /// Claude Code 2.1.323; the value must be a bare program name.
 pub const RESUME_HINT_VAR: &str = "CLAUDE_CODE_RESUME_HINT_COMMAND";
 
+/// Claude Code's only off switch for OSC 7501 (it also stops title writes,
+/// which mean nothing inside Overseer). Never passed to a session.
+pub const TITLE_SWITCH: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
+
 /// A child on a PTY.
 pub struct LocalPty {
     pid: u32,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Shared with the reader thread, which answers Claude Code's OSC 7501
+    /// probe.
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     exit_rx: watch::Receiver<ExitValue>,
     exited_at: Arc<Mutex<Option<i64>>>,
@@ -119,16 +153,23 @@ impl LocalPty {
         let pid = child.process_id().unwrap_or(0);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().context("clone pty reader")?;
-        let writer = pair.master.take_writer().context("take pty writer")?;
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+            pair.master.take_writer().context("take pty writer")?,
+        ));
+        let answer = writer.clone();
 
         std::thread::Builder::new()
             .name(format!("pty-read-{}", slot_name(spec.slot)))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut probes = osc7501::Scanner::default();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
-                        Ok(n) => on_output(&buf[..n]),
+                        Ok(n) => {
+                            answer_probes(&mut probes, &buf[..n], &answer);
+                            on_output(&buf[..n]);
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
@@ -165,7 +206,7 @@ impl LocalPty {
         Ok(LocalPty {
             pid,
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer,
             killer: Mutex::new(killer),
             exit_rx,
             exited_at,
@@ -217,6 +258,20 @@ impl LocalPty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_switch_never_reaches_a_session() {
+        let env = session_env(
+            &[
+                (TITLE_SWITCH.into(), "1".into()),
+                ("PATH".into(), "/usr/bin".into()),
+            ],
+            2,
+            "run-1",
+        );
+        assert!(env.iter().all(|(k, _)| k != TITLE_SWITCH));
+        assert!(env.iter().any(|(k, _)| k == "PATH"));
+    }
 
     #[test]
     fn the_exit_hint_names_overseer() {
