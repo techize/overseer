@@ -95,6 +95,7 @@ const COMMANDS: &str = "Commands";
 const TERMINAL: &str = "Terminal";
 const EDITOR: &str = "Editor";
 const NUDGES: &str = "Nudges";
+const SESSIONS: &str = "Sessions";
 
 const fn daemon(
     key: &'static str,
@@ -226,6 +227,15 @@ pub const CATALOGUE: &[Spec] = &[
         SettingKind::Bool,
         "Add a two-line Haiku summary to the re-entry card of a slot waiting on you",
         |c| SettingValue::Bool(c.reentry_haiku),
+    ),
+    daemon_note(
+        "permission_mode",
+        SESSIONS,
+        SettingKind::PermissionMode,
+        "Claude's permission mode for every slot: default, acceptEdits, plan, auto, dontAsk \
+         or bypassPermissions. Empty leaves it to Claude Code. A slot command that sets its \
+         own mode keeps it.",
+        |c| text(&c.permission_mode),
     ),
     daemon(
         "sprint_name",

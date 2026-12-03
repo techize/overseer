@@ -25,7 +25,22 @@ pub enum SettingKind {
     Float { min: f64, max: f64 },
     Colour,
     List,
+    PermissionMode,
 }
+
+/// The modes `claude --permission-mode` takes. `default` is the older name
+/// of `manual`; Claude Code accepts both.
+///
+/// `SettingKind::PermissionMode` takes one of these, or empty.
+pub const PERMISSION_MODES: &[&str] = &[
+    "default",
+    "manual",
+    "acceptEdits",
+    "plan",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
 
 /// When a saved value takes effect.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -272,6 +287,16 @@ pub fn check(key: &str, kind: &SettingKind, value: &SettingValue) -> Result<(), 
             }
         }
         (SettingKind::List, SettingValue::List(_)) => Ok(()),
+        (SettingKind::PermissionMode, SettingValue::Text(s)) => {
+            if s.is_empty() || PERMISSION_MODES.contains(&s.as_str()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{key} must be one of {}, or empty",
+                    PERMISSION_MODES.join(", ")
+                ))
+            }
+        }
         _ => Err(needs(key, kind)),
     }
 }
@@ -283,9 +308,10 @@ pub fn parse_text(kind: &SettingKind, key: &str, text: &str) -> Result<SettingVa
     let t = text.trim();
     let value = match kind {
         SettingKind::Text { .. } | SettingKind::Pattern => SettingValue::Text(text.to_string()),
-        SettingKind::Path | SettingKind::Date | SettingKind::Colour => {
-            SettingValue::Text(t.to_string())
-        }
+        SettingKind::Path
+        | SettingKind::Date
+        | SettingKind::Colour
+        | SettingKind::PermissionMode => SettingValue::Text(t.to_string()),
         SettingKind::Bool => match t {
             "true" => SettingValue::Bool(true),
             "false" => SettingValue::Bool(false),
@@ -426,6 +452,25 @@ mod tests {
             t(&SettingKind::Pattern, "("),
             Err("k is not a valid pattern: error: unclosed group".to_string())
         );
+    }
+
+    #[test]
+    fn permission_mode_takes_claude_modes_or_nothing() {
+        let kind = SettingKind::PermissionMode;
+        for mode in ["", "default", "manual", "acceptEdits", "plan", "auto"] {
+            assert_eq!(
+                parse_text(&kind, "k", &format!(" {mode} ")),
+                Ok(SettingValue::Text(mode.to_string())),
+                "{mode}"
+            );
+        }
+        let refusal = Err(
+            "k must be one of default, manual, acceptEdits, plan, auto, dontAsk, \
+             bypassPermissions, or empty"
+                .to_string(),
+        );
+        assert_eq!(parse_text(&kind, "k", "accept-edits"), refusal);
+        assert_eq!(parse_text(&kind, "k", "Manual"), refusal);
     }
 
     #[test]
