@@ -73,7 +73,8 @@ pub const PARENT_TOKEN_VARS: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN"];
 /// from the environment the login shell starts with, so values the user's rc
 /// files set (`GIT_EDITOR=vim`) survive. User preferences a parent also sets
 /// (`CLAUDE_CODE_NO_FLICKER`, `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`,
-/// `CLAUDE_CODE_ENABLE_TELEMETRY`) are deliberately not listed.
+/// `CLAUDE_CODE_ENABLE_TELEMETRY`) are deliberately not listed; the title
+/// switch is dropped later for every session (`pty::TITLE_SWITCH`).
 pub const PARENT_HOST_VARS: &[&str] = &[
     "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_ACCOUNT_UUID",

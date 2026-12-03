@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 
 use crate::holder::client::{self, Greeting, HeldPty};
 use crate::holder::HolderHello;
+use crate::osc7501;
 use crate::pty::{session_env, LocalPty, OnOutput, SpawnSpec};
 use crate::ring::RingBuffer;
 
@@ -112,16 +113,20 @@ impl Backend {
 
 /// The output callback every backend gets: each chunk goes to the ring, the
 /// broadcast and the screen, and its arrival is noted in `last_output`.
+/// Each OSC 7501 state the program reports is logged when it changes.
 /// Dropping it (when the stream ends) drops `out`, which closes the
 /// broadcast.
 fn feeder(
+    id: SlotId,
     ring: Arc<Mutex<RingBuffer>>,
     screen: Arc<Mutex<TermBridge>>,
     out: broadcast::Sender<Bytes>,
     last_output: Arc<Mutex<Option<Instant>>>,
 ) -> OnOutput {
+    let mut status = StatusLog::new(id);
     Box::new(move |chunk| {
         *last_output.lock().unwrap() = Some(Instant::now());
+        status.feed(chunk);
         // Push and broadcast under one lock so `attach` sees each chunk
         // either in its snapshot or on its receiver, never both and never
         // neither.
@@ -136,6 +141,41 @@ fn feeder(
         screen.feed(chunk);
         screen.take_pty_writes();
     })
+}
+
+/// Logs the OSC 7501 states a slot's program reports, each only when it
+/// differs from the one before.
+struct StatusLog {
+    slot: SlotId,
+    scanner: osc7501::Scanner,
+    last: Option<String>,
+}
+
+impl StatusLog {
+    fn new(slot: SlotId) -> Self {
+        StatusLog {
+            slot,
+            scanner: osc7501::Scanner::default(),
+            last: None,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        let (slot, last) = (self.slot, &mut self.last);
+        self.scanner.feed(chunk, |seen| {
+            let osc7501::Seen::Status(data) = seen else {
+                return;
+            };
+            if last.as_deref() == Some(data.as_str()) {
+                return;
+            }
+            match osc7501::parse(&data) {
+                Some(s) => tracing::info!("{} status {s}", slot_name(slot)),
+                None => tracing::info!("{} status unreadable: {data:?}", slot_name(slot)),
+            }
+            *last = Some(data);
+        });
+    }
 }
 
 /// The spec for starting `command` in slot `id` with `env` (already
@@ -233,7 +273,7 @@ impl Slot {
         // stream ends, which closes the broadcast.
         let pty = LocalPty::spawn(
             &spec,
-            feeder(ring.clone(), screen.clone(), out, last_output.clone()),
+            feeder(id, ring.clone(), screen.clone(), out, last_output.clone()),
         )?;
 
         Ok(Slot {
@@ -299,6 +339,7 @@ impl Slot {
         let out_weak = out.downgrade();
         let last_output = Arc::new(Mutex::new(None));
         let pty = greeting.serve(feeder(
+            hello.slot,
             ring.clone(),
             screen.clone(),
             out,
