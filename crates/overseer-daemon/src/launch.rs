@@ -312,6 +312,11 @@ fn settings_json(overseer_bin: &Path) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "hooks": hooks,
         "permissions": { "allow": ALLOWED_TOOLS },
+        // Since Claude Code 2.1.332 a message from another session can be
+        // held behind a Deny / Deliver dialog that Overseer cannot see or
+        // answer, which stalls the slot. Overseer's slots talk to each other,
+        // so they take those messages.
+        "crossSessionInbound": "accept",
     }))
     .expect("settings serialise")
 }
@@ -772,6 +777,14 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(m.split('|').any(|t| t == "AskUserQuestion"), "{m}");
+    }
+
+    #[test]
+    fn settings_accept_messages_from_other_sessions() {
+        let dir = temp("inbound");
+        let f =
+            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        assert_eq!(json(&f.settings)["crossSessionInbound"], "accept");
     }
 
     #[test]
