@@ -681,3 +681,15 @@ stopping at the first one that is not open, has checks failing or still
 running, or conflicts with `main` (it names those left to ship). With
 `--install` it then puts the checkout on `main` (a worktree only, never the
 main checkout), runs the workspace tests and, when they pass, installs.
+
+When the hosted macOS runners are slow to pick up a job, run CI's checks on
+this Mac instead:
+
+```
+scripts/local-ci.sh 81
+```
+
+It checks out the PR's head commit in a throwaway worktree, runs the steps in
+`.github/workflows/ci.yml` (fmt, clippy, the workspace tests) and posts the
+result to that commit as the `local-ci` status. `--no-post` only runs them.
+The output goes to a log it names at the end.
