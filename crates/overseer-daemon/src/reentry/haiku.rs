@@ -496,6 +496,7 @@ mod tests {
             touched: vec![],
             applied: vec![],
             remarks: vec![],
+            refused: Vec::new(),
             self_report: Some(SelfReport {
                 text: "uat values done".into(),
                 at: 5,
@@ -790,6 +791,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }
     }

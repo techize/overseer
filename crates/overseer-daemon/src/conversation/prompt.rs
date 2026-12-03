@@ -392,6 +392,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }
     }

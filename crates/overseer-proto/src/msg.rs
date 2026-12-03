@@ -140,6 +140,8 @@ pub enum HookKind {
     /// An interrupt ended the main conversation's turn (Esc, Ctrl+C, a
     /// denied permission, a rewind). Claude Code fires no `Stop` then.
     Interrupt,
+    /// Auto mode's classifier refused a tool call; carries its reason.
+    PermissionDenied,
     /// A hook this build does not know, so a newer hook cannot break an
     /// older daemon.
     #[serde(other)]
@@ -190,6 +192,10 @@ pub struct HookEvent {
     /// session's Claude) or `system` (a hook, a plugin, a permission check).
     #[serde(default)]
     pub interrupt_source: Option<String>,
+    /// Why auto mode refused the call, on `PermissionDenied`: one line, cut
+    /// short.
+    #[serde(default)]
+    pub reason: Option<String>,
     /// The question or permission prompt this event carries, if any.
     #[serde(default)]
     pub prompt: Option<PromptInfo>,
@@ -385,8 +391,42 @@ pub struct ReentryCard {
     /// The last side agents' remarks since `since`, newest last.
     #[serde(default)]
     pub remarks: Vec<SideRemark>,
+    /// The latest tool calls refused since `since`, newest last. They were
+    /// never run, so they are not in `ran` or `edited`.
+    #[serde(default)]
+    pub refused: Vec<RefusedCall>,
     pub self_report: Option<SelfReport>,
     pub haiku: Option<Stamped>,
+}
+
+/// Who refused a tool call shown on a re-entry card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusedBy {
+    /// Auto mode's classifier.
+    AutoMode,
+    /// You, at a permission dialog.
+    You,
+    /// Overseer's own lock or 2ndBrain write check.
+    Overseer,
+    /// A refuser this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// A tool call that was refused, so never run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedCall {
+    /// The tool, e.g. `Bash` or `Edit`.
+    pub tool: String,
+    /// The command's first line or the file's path, cut short.
+    pub line: String,
+    pub by: RefusedBy,
+    /// Why, when the refuser said: auto mode's or Overseer's reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When, unix seconds.
+    pub at: i64,
 }
 
 /// Your answer to a prompt.
@@ -2476,6 +2516,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }));
         let back: Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
@@ -2531,6 +2572,13 @@ mod tests {
             touched: vec![EnvName::Uat],
             applied: vec!["argocd app sync demo-api-uat".into()],
             remarks: vec![],
+            refused: vec![RefusedCall {
+                tool: "Bash".into(),
+                line: "argocd app delete demo-api-uat".into(),
+                by: RefusedBy::You,
+                reason: None,
+                at: 125,
+            }],
             self_report: Some(SelfReport {
                 text: "synced uat".into(),
                 at: 120,
@@ -2542,6 +2590,20 @@ mod tests {
                 at: 130,
             }),
         }
+    }
+
+    #[test]
+    fn a_card_from_an_older_daemon_has_no_refused_calls() {
+        let mut v = serde_json::to_value(demo_card()).unwrap();
+        v.as_object_mut().unwrap().remove("refused");
+        let card: ReentryCard = serde_json::from_value(v).unwrap();
+        assert!(card.refused.is_empty());
+        let by: RefusedBy = serde_json::from_str(r#""a_new_refuser""#).unwrap();
+        assert_eq!(by, RefusedBy::Other);
+        assert_eq!(
+            serde_json::to_string(&RefusedBy::AutoMode).unwrap(),
+            r#""auto_mode""#
+        );
     }
 
     #[test]

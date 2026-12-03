@@ -1092,11 +1092,17 @@ impl Ledger {
     /// side agent still waiting for its words is not kept; it is once it
     /// has them.
     pub fn put_slot_fact(&self, slot: SlotId, fact: &Fact, cap: usize) -> Result<()> {
+        let refused;
         let (kind, agent, text) = match &fact.kind {
             FactKind::Edited(path) => ("edited", None, path),
             FactKind::Ran(line) => ("ran", None, line),
             FactKind::Remark { agent, text } => ("remark", Some(agent), text),
             FactKind::Pending { .. } => return Ok(()),
+            // Kept whole as JSON in `text`, so the table needs no new columns.
+            FactKind::Refused(r) => {
+                refused = serde_json::to_string(r)?;
+                ("refused", None, &refused)
+            }
         };
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
@@ -1137,6 +1143,10 @@ impl Ledger {
                 ("edited", _) => FactKind::Edited(text),
                 ("ran", _) => FactKind::Ran(text),
                 ("remark", Some(agent)) => FactKind::Remark { agent, text },
+                ("refused", _) => match serde_json::from_str(&text) {
+                    Ok(r) => FactKind::Refused(r),
+                    Err(_) => continue,
+                },
                 _ => continue,
             };
             out.push((slot, Fact { at, kind }));
@@ -2712,6 +2722,24 @@ mod tests {
         assert_eq!(l.slot_seen(3).unwrap(), Some(250));
         assert_eq!(l.slot_seen(4).unwrap(), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_refused_call_is_kept_whole() {
+        use crate::reentry::facts::{Fact, FactKind, Refusal};
+        let l = Ledger::in_memory();
+        let fact = Fact {
+            at: 100,
+            kind: FactKind::Refused(Refusal {
+                tool: "Bash".into(),
+                line: "git push --force".into(),
+                by: overseer_proto::RefusedBy::AutoMode,
+                reason: Some("Force push.".into()),
+                id: Some("tu-1".into()),
+            }),
+        };
+        l.put_slot_fact(2, &fact, 10).unwrap();
+        assert_eq!(l.slot_facts().unwrap(), [(2, fact)]);
     }
 
     #[test]

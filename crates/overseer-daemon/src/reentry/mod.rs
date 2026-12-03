@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use overseer_proto::handback;
 use overseer_proto::{
-    EnvName, Event, HookEvent, RanCommand, ReentryCard, Report, SelfReport, SideRemark, SlotId,
-    Stamped,
+    EnvName, Event, HookEvent, RanCommand, ReentryCard, RefusedCall, Report, SelfReport,
+    SideRemark, SlotId, Stamped,
 };
 use tokio::sync::broadcast;
 
@@ -24,6 +24,13 @@ use facts::{Fact, FactKind, Facts};
 const RAN_SHOWN: usize = 8;
 /// Side agents' remarks shown on a card.
 const REMARKS_SHOWN: usize = 3;
+/// Refused calls shown on a card.
+const REFUSED_SHOWN: usize = 8;
+
+/// The tools whose detail is a file path rather than a command.
+fn is_file_tool(tool: &str) -> bool {
+    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+}
 
 /// A path as its last three components.
 fn short_path(path: &str) -> String {
@@ -73,6 +80,23 @@ pub fn build_card(
         })
         .collect();
     let remarks_from = remarks.len().saturating_sub(REMARKS_SHOWN);
+    let refused: Vec<RefusedCall> = new_facts()
+        .filter_map(|f| match &f.kind {
+            FactKind::Refused(r) => Some(RefusedCall {
+                tool: r.tool.clone(),
+                line: if is_file_tool(&r.tool) {
+                    short_path(&r.line)
+                } else {
+                    r.line.clone()
+                },
+                by: r.by,
+                reason: r.reason.clone(),
+                at: f.at,
+            }),
+            _ => None,
+        })
+        .collect();
+    let refused_from = refused.len().saturating_sub(REFUSED_SHOWN);
     // Every command after `since` counts for what was touched and applied,
     // not only the ones shown.
     let judged: Vec<RanCommand> = ran
@@ -100,6 +124,7 @@ pub fn build_card(
         touched,
         applied,
         remarks: remarks.into_iter().skip(remarks_from).collect(),
+        refused: refused.into_iter().skip(refused_from).collect(),
         self_report: report.map(|r| {
             // Only work makes a report stale; a side agent talking does not.
             let after = || facts.iter().filter(|f| f.at > r.at && f.kind.is_work());
@@ -169,6 +194,18 @@ impl ReentryService {
             self.keep(ev.slot, &fact);
         }
         true
+    }
+
+    /// Keeps a refused call, once per `tool_use_id`. True when it was new.
+    pub fn refuse(&self, slot: SlotId, at: i64, refusal: facts::Refusal) -> bool {
+        let kept = self.facts.lock().unwrap().refuse(slot, at, refusal);
+        match kept {
+            Some(fact) => {
+                self.keep(slot, &fact);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Writes a fact to the ledger. A failed write costs only that fact
@@ -364,6 +401,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }
     }
@@ -400,6 +438,64 @@ mod tests {
                 text: text.into(),
             },
         }
+    }
+
+    fn refused(at: i64, tool: &str, line: &str, by: overseer_proto::RefusedBy) -> Fact {
+        Fact {
+            at,
+            kind: FactKind::Refused(facts::Refusal {
+                tool: tool.into(),
+                line: line.into(),
+                by,
+                reason: Some("why".into()),
+                id: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn card_shows_refused_calls_apart_from_the_work() {
+        use overseer_proto::RefusedBy;
+        let p = default_patterns();
+        let facts = [
+            refused(5, "Bash", "old", RefusedBy::You),
+            ran(20, "cargo test"),
+            refused(21, "Bash", "git push --force", RefusedBy::AutoMode),
+            refused(
+                22,
+                "Edit",
+                "/w/demo-api/src/deep/main.rs",
+                RefusedBy::Overseer,
+            ),
+        ];
+        let card = build_card(3, 10, &facts, None, None, &p).unwrap();
+        assert_eq!(card.ran.len(), 1, "a refused call never ran");
+        assert_eq!(
+            card.refused,
+            [
+                RefusedCall {
+                    tool: "Bash".into(),
+                    line: "git push --force".into(),
+                    by: RefusedBy::AutoMode,
+                    reason: Some("why".into()),
+                    at: 21,
+                },
+                RefusedCall {
+                    tool: "Edit".into(),
+                    line: "src/deep/main.rs".into(),
+                    by: RefusedBy::Overseer,
+                    reason: Some("why".into()),
+                    at: 22,
+                },
+            ]
+        );
+        // A refusal alone is news, and only the latest few are shown.
+        let many: Vec<Fact> = (0..12)
+            .map(|i| refused(20 + i, "Bash", &format!("c{i}"), RefusedBy::You))
+            .collect();
+        let card = build_card(3, 10, &many, None, None, &p).unwrap();
+        assert_eq!(card.refused.len(), REFUSED_SHOWN);
+        assert_eq!(card.refused.last().unwrap().line, "c11");
     }
 
     #[test]

@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use overseer_proto::{HookEvent, HookKind, SlotId};
+use overseer_proto::{HookEvent, HookKind, RefusedBy, SlotId};
+use serde::{Deserialize, Serialize};
 
 /// Facts kept per slot; the oldest are dropped past this.
 pub const CAP: usize = 500;
@@ -25,6 +26,23 @@ pub enum FactKind {
     /// and the transcript to read them from. Never on a card; it becomes a
     /// `Remark` once the words are there.
     Pending { agent: String, path: String },
+    /// A tool call that was refused, so never run.
+    Refused(Refusal),
+}
+
+/// A refused tool call: what it was, who refused it and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub tool: String,
+    /// The hook's or the transcript's one-line detail of the call.
+    pub line: String,
+    pub by: RefusedBy,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Claude Code's `tool_use_id`, when known, so a call read twice (a
+    /// transcript read again from the start) is kept once.
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 impl FactKind {
@@ -72,6 +90,19 @@ impl Facts {
             self.push(slot, Fact { at, kind });
             return true;
         }
+        if ev.event == HookKind::PermissionDenied {
+            let (None, Some(tool), Some(line)) = (&ev.agent_id, &ev.tool, &ev.detail) else {
+                return false;
+            };
+            let refusal = Refusal {
+                tool: tool.clone(),
+                line: line.clone(),
+                by: RefusedBy::AutoMode,
+                reason: ev.reason.clone(),
+                id: ev.tool_use_id.clone(),
+            };
+            return self.refuse(slot, at, refusal).is_some();
+        }
         if ev.event != HookKind::PostToolUse || ev.agent_id.is_some() {
             return false;
         }
@@ -85,6 +116,25 @@ impl Facts {
         };
         self.push(slot, Fact { at, kind });
         true
+    }
+
+    /// Keeps a refused call, unless one with the same `tool_use_id` is
+    /// already kept. The fact kept, if it was.
+    pub fn refuse(&mut self, slot: SlotId, at: i64, refusal: Refusal) -> Option<Fact> {
+        let seen = |f: &Fact| matches!(&f.kind, FactKind::Refused(r) if r.id.is_some() && r.id == refusal.id);
+        if self
+            .by_slot
+            .get(&slot)
+            .is_some_and(|facts| facts.iter().any(seen))
+        {
+            return None;
+        }
+        let fact = Fact {
+            at,
+            kind: FactKind::Refused(refusal),
+        };
+        self.push(slot, fact.clone());
+        Some(fact)
     }
 
     /// Puts back a fact kept from before the daemon restarted. They come
@@ -184,6 +234,57 @@ impl Facts {
 mod tests {
     use super::*;
 
+    fn refusal(id: &str, by: RefusedBy) -> Refusal {
+        Refusal {
+            tool: "Bash".into(),
+            line: "git push".into(),
+            by,
+            reason: None,
+            id: Some(id.into()),
+        }
+    }
+
+    #[test]
+    fn auto_modes_refusal_is_kept_with_its_reason() {
+        let mut f = Facts::new();
+        let mut e = ev(HookKind::PermissionDenied, "Bash", "git push --force");
+        e.tool_use_id = Some("tu-1".into());
+        e.reason = Some("Force push.".into());
+        assert!(f.record(3, 10, &e));
+        let got = f.since(3, 0);
+        assert_eq!(
+            got[0].kind,
+            FactKind::Refused(Refusal {
+                tool: "Bash".into(),
+                line: "git push --force".into(),
+                by: RefusedBy::AutoMode,
+                reason: Some("Force push.".into()),
+                id: Some("tu-1".into()),
+            })
+        );
+        assert!(!got[0].kind.is_work(), "a refused call is not work");
+        // The same call again, and one inside a side agent, add nothing.
+        assert!(!f.record(3, 11, &e));
+        e.tool_use_id = Some("tu-2".into());
+        e.agent_id = Some("a1".into());
+        assert!(!f.record(3, 12, &e));
+        assert_eq!(f.since(3, 0).len(), 1);
+    }
+
+    #[test]
+    fn a_refusal_is_kept_once_per_call() {
+        let mut f = Facts::new();
+        assert!(f.refuse(1, 5, refusal("t1", RefusedBy::You)).is_some());
+        assert!(f.refuse(1, 6, refusal("t1", RefusedBy::You)).is_none());
+        assert!(f.refuse(1, 7, refusal("t2", RefusedBy::You)).is_some());
+        let mut no_id = refusal("x", RefusedBy::Overseer);
+        no_id.id = None;
+        assert!(f.refuse(1, 8, no_id.clone()).is_some());
+        assert!(f.refuse(1, 9, no_id).is_some(), "no id, nothing to match");
+        assert!(f.refuse(2, 5, refusal("t1", RefusedBy::You)).is_some());
+        assert_eq!(f.since(1, 0).len(), 4);
+    }
+
     fn ev(kind: HookKind, tool: &str, detail: &str) -> HookEvent {
         HookEvent {
             slot: 3,
@@ -201,6 +302,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }
     }

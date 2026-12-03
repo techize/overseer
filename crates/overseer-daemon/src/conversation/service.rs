@@ -18,7 +18,7 @@ use overseer_term::Snapshot;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
 
-use super::parse::{Fed, Tail, Turn};
+use super::parse::{Fed, Rejected, Tail, Turn};
 use super::prompt::PromptState;
 use crate::ledger::Ledger;
 use crate::manager::{SlotManager, SLOT_COUNT};
@@ -46,6 +46,10 @@ type Screen = Box<dyn Fn(SlotId) -> Option<Snapshot> + Send + Sync>;
 /// interrupt; see [`SlotManager::turn_ended`].
 type TurnEnded = Box<dyn Fn(SlotId) + Send + Sync>;
 
+/// Told the calls a slot's transcript says the user refused at their
+/// dialogs. A transcript read again from the start tells them again.
+type Refused = Box<dyn Fn(SlotId, Vec<Rejected>) + Send + Sync>;
+
 /// Polls in a row whose screen shows an open permission answered before
 /// it is dropped.
 const ANSWERED_LOOKS: u8 = 2;
@@ -56,6 +60,8 @@ pub struct ConversationService {
     running: Running,
     screen: Screen,
     turn_ended: TurnEnded,
+    /// Set once by the server, after the re-entry cards are set up.
+    refused: std::sync::OnceLock<Refused>,
     events: broadcast::Sender<Event>,
     views: Mutex<HashMap<SlotId, SlotView>>,
     /// One per slot, held across a read so a hook and the poll never read
@@ -126,6 +132,7 @@ impl ConversationService {
         ledger: Arc<Ledger>,
         manager: Arc<Mutex<SlotManager>>,
         events: broadcast::Sender<Event>,
+        refused: Refused,
     ) -> Arc<Self> {
         let looks = manager.clone();
         let ends = manager.clone();
@@ -136,6 +143,8 @@ impl ConversationService {
             Keyboard::screen(&*slot).map(|(snap, _)| snap)
         });
         let (svc, wake) = Self::new(ledger, running, screen, turn_ended, events);
+        // Before the first read, so no refusal is read with no one told.
+        svc.on_refused(refused);
         let loaded = svc.load();
         tokio::spawn(svc.clone().run(wake, loaded, POLL));
         svc
@@ -154,6 +163,7 @@ impl ConversationService {
             running,
             screen,
             turn_ended,
+            refused: std::sync::OnceLock::new(),
             events,
             views: Mutex::new(HashMap::new()),
             readers: Mutex::new(HashMap::new()),
@@ -347,7 +357,11 @@ impl ConversationService {
         };
         // A reset since the read began: the next read starts the new file.
         let mut ended = false;
+        let mut rejected = Vec::new();
         if view.generation == generation {
+            if let Read::More(fed) | Read::Restarted(fed) = &read {
+                rejected.clone_from(&fed.rejected);
+            }
             match read {
                 Read::Missing => {}
                 Read::More(fed) => ended = apply_fed(view, fed),
@@ -365,6 +379,9 @@ impl ConversationService {
         // Outside the views' lock, so the manager's is never taken under it.
         if ended {
             (self.turn_ended)(slot);
+        }
+        if let (false, Some(refused)) = (rejected.is_empty(), self.refused.get()) {
+            refused(slot, rejected);
         }
     }
 
@@ -459,6 +476,12 @@ impl ConversationService {
         if view.prompt.forget(&id) {
             self.publish(slot, view);
         }
+    }
+
+    /// Sets who is told of the calls the user refused. Only the first call
+    /// counts.
+    fn on_refused(&self, f: Refused) {
+        let _ = self.refused.set(f);
     }
 
     /// The prompt the slot's session is waiting on.
@@ -628,6 +651,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }
     }
@@ -733,6 +757,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_refused_at_its_dialog_is_told_once_per_read() {
+        let f = fixture();
+        type Told = Arc<Mutex<Vec<(SlotId, Vec<Rejected>)>>>;
+        let told: Told = Arc::default();
+        let t = told.clone();
+        f.svc
+            .on_refused(Box::new(move |slot, r| t.lock().unwrap().push((slot, r))));
+        let path = f.dir.path().join("no.jsonl");
+        write(&path, &["push it"]);
+        f.svc.hook(&hook(HookKind::SessionStart, &path));
+        f.svc.refresh(2).await;
+        let call = serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git push"}}]}});
+        let no = serde_json::json!({"type":"user","toolUseResult":"User rejected tool use",
+            "message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true}]}});
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{call}\n{no}").unwrap();
+        }
+        f.svc.refresh(2).await;
+        // Nothing new: nothing told.
+        f.svc.refresh(2).await;
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, 2);
+        assert_eq!(told[0].1[0].id, "t1");
+        assert_eq!(told[0].1[0].line, "git push");
+    }
+
+    #[tokio::test]
     async fn appending_lines_sends_only_the_new_entries() {
         let mut f = fixture();
         let path = f.dir.path().join("one.jsonl");
@@ -782,6 +840,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             ..hook(HookKind::SessionStart, &two)
         };
         f.svc.hook(&other);
@@ -1239,6 +1298,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             ..hook(HookKind::SessionStart, &path)
         };
         f.svc.hook(&next);

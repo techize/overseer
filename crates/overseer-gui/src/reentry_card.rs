@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight};
-use overseer_proto::{local_hhmm, EnvName, ReentryCard, Request, Response, SlotId};
+use overseer_proto::{
+    local_hhmm, EnvName, ReentryCard, RefusedBy, RefusedCall, Request, Response, SlotId,
+};
 
 use crate::app::{colors, OverseerApp};
 
@@ -35,6 +37,8 @@ pub enum CardLine {
     Touched(String),
     /// The commands since the look that write to a shared target.
     Applied(String),
+    /// The calls refused since the look, each with who refused it.
+    Refused(String),
     /// A side agent's last words: its kind and what it said, quoted.
     SideAgent {
         agent: String,
@@ -47,6 +51,21 @@ fn env_label(e: EnvName) -> &'static str {
         EnvName::Test => "TEST",
         EnvName::Uat => "UAT",
         EnvName::Prod => "PROD",
+    }
+}
+
+/// A refused call as the card says it: the call, then who refused it and
+/// why when they said, e.g. `git push --force (auto mode: force push)`.
+fn refused_text(r: &RefusedCall) -> String {
+    let by = match r.by {
+        RefusedBy::AutoMode => "auto mode",
+        RefusedBy::You => "you",
+        RefusedBy::Overseer => "Overseer",
+        RefusedBy::Other => "refused",
+    };
+    match &r.reason {
+        Some(why) => format!("{} ({by}: {why})", r.line),
+        None => format!("{} ({by})", r.line),
     }
 }
 
@@ -84,6 +103,10 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
     if !card.applied.is_empty() {
         lines.push(CardLine::Applied(card.applied.join(", ")));
     }
+    if !card.refused.is_empty() {
+        let refused: Vec<String> = card.refused.iter().map(refused_text).collect();
+        lines.push(CardLine::Refused(refused.join(", ")));
+    }
     for r in &card.remarks {
         lines.push(CardLine::SideAgent {
             agent: r.agent.clone(),
@@ -100,6 +123,7 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
                         | CardLine::Ran(_)
                         | CardLine::Touched(_)
                         | CardLine::Applied(_)
+                        | CardLine::Refused(_)
                         | CardLine::SideAgent { .. }
                 )
             })
@@ -168,9 +192,11 @@ fn label(text: &'static str, colour: u32) -> gpui::Div {
 /// in `full`, so the card stays compact until asked.
 pub(crate) fn wraps(line: &CardLine, full: bool) -> bool {
     match line {
-        CardLine::Edited(_) | CardLine::Ran(_) | CardLine::Touched(_) | CardLine::Applied(_) => {
-            full
-        }
+        CardLine::Edited(_)
+        | CardLine::Ran(_)
+        | CardLine::Touched(_)
+        | CardLine::Applied(_)
+        | CardLine::Refused(_) => full,
         _ => true,
     }
 }
@@ -234,6 +260,7 @@ pub(crate) fn render_card(
                 CardLine::Ran(t) => fact("ran", t, wrap),
                 CardLine::Touched(t) => fact("touched", t, wrap),
                 CardLine::Applied(t) => fact("applied", t, wrap),
+                CardLine::Refused(t) => fact("refused", t, wrap),
                 CardLine::SideAgent { agent, text } => {
                     fact("side agent", format!("{agent}: \"{text}\""), wrap)
                 }
@@ -483,6 +510,7 @@ mod tests {
             touched: vec![EnvName::Uat],
             applied: vec![],
             remarks: vec![],
+            refused: Vec::new(),
             self_report: Some(SelfReport {
                 text: "UAT values done, syncing to verify".into(),
                 at: 1_000_100,
@@ -604,12 +632,61 @@ mod tests {
             touched: vec![],
             applied: vec!["git push origin demo-1".into()],
             remarks: vec![],
+            refused: Vec::new(),
             self_report: None,
             haiku: None,
         };
         let lines = card_lines(&c, 0);
         assert!(matches!(lines[0], CardLine::Since(_)));
         assert_eq!(lines[1], CardLine::Applied("git push origin demo-1".into()));
+    }
+
+    #[test]
+    fn refused_calls_say_who_refused_them_before_the_side_agents() {
+        let mut c = demo();
+        c.refused = vec![
+            RefusedCall {
+                tool: "Bash".into(),
+                line: "git push --force".into(),
+                by: RefusedBy::AutoMode,
+                reason: Some("force push to main".into()),
+                at: 1,
+            },
+            RefusedCall {
+                tool: "Edit".into(),
+                line: "src/deep/main.rs".into(),
+                by: RefusedBy::You,
+                reason: None,
+                at: 2,
+            },
+        ];
+        c.remarks = vec![SideRemark {
+            agent: "reviewer".into(),
+            text: "ok".into(),
+            at: 3,
+        }];
+        let lines = card_lines(&c, 0);
+        let i = lines
+            .iter()
+            .position(|l| matches!(l, CardLine::Refused(_)))
+            .unwrap();
+        assert_eq!(
+            lines[i],
+            CardLine::Refused(
+                "git push --force (auto mode: force push to main), src/deep/main.rs (you)".into()
+            )
+        );
+        assert!(matches!(lines[i + 1], CardLine::SideAgent { .. }));
+        assert!(wraps(&lines[i], true) && !wraps(&lines[i], false));
+        // A refusal alone still gets the since header.
+        let mut alone = demo();
+        alone.edited.clear();
+        alone.ran.clear();
+        alone.haiku = None;
+        alone.self_report = None;
+        alone.refused = c.refused.clone();
+        let lines = card_lines(&alone, 0);
+        assert!(matches!(lines[0], CardLine::Since(_)), "{lines:?}");
     }
 
     #[test]
@@ -652,6 +729,7 @@ mod tests {
             touched: vec![],
             applied: vec![],
             remarks: c.remarks.clone(),
+            refused: Vec::new(),
             self_report: None,
             haiku: None,
         };
@@ -737,6 +815,7 @@ mod tests {
             touched: vec![],
             applied: vec![],
             remarks: vec![],
+            refused: Vec::new(),
             self_report: None,
             haiku: None,
         };
