@@ -912,6 +912,13 @@ pub enum Request {
     ResumeSlot {
         id: SlotId,
     },
+    /// Continues a session in the slot that last held it, whether it is
+    /// offered for resume or has exited: what `overseer --resume <id>`, the
+    /// command in Claude Code's exit hint, sends. Answered with `Text`
+    /// naming the slot.
+    ResumeSession {
+        session_id: String,
+    },
     Attach {
         id: SlotId,
     },

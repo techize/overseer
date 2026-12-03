@@ -671,6 +671,53 @@ impl SlotManager {
         self.launch_slot(id, label, &cwd, command, Some(session_id), None)
     }
 
+    /// Continues `session_id` in the slot that last held it: one offered
+    /// for resume, or one whose session has exited. The slot it went to.
+    pub fn resume_session(&mut self, session_id: &str) -> Result<SlotId, String> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err("no session id given".into());
+        }
+        let offered = (0..SLOT_COUNT).find(|&i| {
+            self.restored[i].as_ref().is_some_and(|r| {
+                r.session_id == session_id && matches!(r.info.state, SlotState::Resumable { .. })
+            })
+        });
+        if let Some(i) = offered {
+            let id = i as SlotId;
+            return self.resume(id).map(|()| id);
+        }
+        let held = {
+            let slots = self.slots.lock().unwrap();
+            (0..SLOT_COUNT).find_map(|i| {
+                let e = slots[i].as_ref()?;
+                (e.session_id == session_id)
+                    .then(|| (i as SlotId, e.slot.info(), e.command.clone()))
+            })
+        };
+        match held {
+            Some((id, info, _)) if matches!(info.state, SlotState::Running { .. }) => Err(format!(
+                "session {session_id} is still running in {}",
+                slot_name(id)
+            )),
+            Some((id, info, command)) => {
+                let cwd = info.cwd.clone().unwrap_or_default();
+                self.launch_slot(
+                    id,
+                    info.label,
+                    &cwd,
+                    Some(command),
+                    Some(session_id.into()),
+                    None,
+                )
+                .map(|()| id)
+            }
+            None => Err(format!(
+                "no slot holds session {session_id}; resume it from the board instead"
+            )),
+        }
+    }
+
     /// The shared start path. `resume` is the session to continue, if any.
     fn launch_slot(
         &mut self,

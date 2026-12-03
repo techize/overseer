@@ -1357,6 +1357,62 @@ async fn restart_offers_resume() {
 }
 
 #[tokio::test]
+async fn a_session_is_resumed_by_id_in_the_slot_that_held_it() {
+    let dir = std::env::temp_dir().join(format!("ovs-resume-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (bin, log) = stub_claude(&dir);
+    let cwd = dir.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+
+    let d = start_daemon_with(temp_socket(), claude_env(&dir, true)).await;
+    let mut c = Client::connect(&d.socket).await;
+    let start = Request::StartSlot {
+        id: 4,
+        label: "by id".into(),
+        cwd: cwd.clone(),
+        command: Some(vec![bin.to_string_lossy().into_owned()]),
+        prompt: None,
+    };
+    assert_eq!(c.request(start).await, Response::Ok);
+    let first = wait_for_log(&log, 1).await;
+    let session_id = arg_after(&first[0], "--session-id").expect("fresh start has an id");
+    let resume = |s: &str| Request::ResumeSession {
+        session_id: s.into(),
+    };
+
+    // Still running: refused.
+    assert!(matches!(
+        c.request(resume(&session_id)).await,
+        Response::Error { message } if message.contains("still running in S4")
+    ));
+    // Not a session any slot held: refused.
+    assert!(matches!(
+        c.request(resume("demo-unknown-session")).await,
+        Response::Error { .. }
+    ));
+
+    // Exited: started again in the same slot and folder, resuming it.
+    assert_eq!(c.request(Request::StopSlot { id: 4 }).await, Response::Ok);
+    c.exited_event(4).await;
+    assert_eq!(
+        c.request(resume(&session_id)).await,
+        Response::Text {
+            text: "Resumed in S4".into()
+        }
+    );
+    let lines = wait_for_log(&log, 2).await;
+    assert_eq!(lines[1].split_once('|').unwrap().0, cwd.to_string_lossy());
+    assert_eq!(
+        arg_after(&lines[1], "--resume").as_deref(),
+        Some(session_id.as_str())
+    );
+    let info = c.list().await.remove(4);
+    assert!(matches!(info.state, SlotState::Running { .. }));
+    assert_eq!(info.label, "by id");
+}
+
+#[tokio::test]
 async fn non_claude_slot_is_not_resumable() {
     let d = start_daemon().await;
     let mut c = Client::connect(&d.socket).await;

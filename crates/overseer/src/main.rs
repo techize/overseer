@@ -11,10 +11,18 @@ use overseer_daemon::DaemonConfig;
 use overseer_proto::paths::{log_dir, socket_path};
 
 #[derive(Parser)]
-#[command(name = "overseer", about = "Host Claude Code sessions in one window")]
+#[command(
+    name = "overseer",
+    about = "Host Claude Code sessions in one window",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
+    /// Continue a session in the slot that last held it. Claude Code's exit
+    /// hint in a slot names this.
+    #[arg(long, value_name = "SESSION_ID")]
+    resume: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -123,7 +131,13 @@ fn main() {
     } else {
         Cli::parse()
     };
-    let Some(command) = cli.command else {
+    let command = match cli.resume {
+        Some(session_id) => Some(Cmd::Ctl {
+            cmd: ctl::CtlCmd::ResumeSession { session_id },
+        }),
+        None => cli.command,
+    };
+    let Some(command) = command else {
         if let Err(e) = gui() {
             eprintln!("overseer: {e:#}");
             std::process::exit(1);
@@ -275,4 +289,18 @@ fn gui() -> anyhow::Result<()> {
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Runtime::new()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exit_hint_command_parses() {
+        let cli = Cli::try_parse_from(["overseer", "--resume", "demo-session"]).unwrap();
+        assert_eq!(cli.resume.as_deref(), Some("demo-session"));
+        assert!(cli.command.is_none());
+        // It is a command of its own, not a flag of another.
+        assert!(Cli::try_parse_from(["overseer", "--resume", "x", "ctl", "status"]).is_err());
+    }
 }

@@ -43,8 +43,8 @@ pub struct SpawnSpec {
 }
 
 /// The environment a session starts with: `env` less Overseer's API tokens
-/// (`env::TOKEN_VARS`), plus `OVERSEER_SLOT`, `OVERSEER_RUN`, `TERM` and
-/// `COLORTERM`. A variable that is not valid UTF-8 is skipped with a warning.
+/// (`env::TOKEN_VARS`), plus `OVERSEER_SLOT`, `OVERSEER_RUN`, `TERM`,
+/// `COLORTERM` and [`RESUME_HINT_VAR`]. A variable that is not valid UTF-8 is skipped with a warning.
 pub fn session_env(env: &[(OsString, OsString)], slot: SlotId, run: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = crate::env::for_session(env)
         .into_iter()
@@ -64,8 +64,15 @@ pub fn session_env(env: &[(OsString, OsString)], slot: SlotId, run: &str) -> Vec
     out.push(("OVERSEER_RUN".into(), run.to_string()));
     out.push(("TERM".into(), "xterm-256color".into()));
     out.push(("COLORTERM".into(), "truecolor".into()));
+    out.push((RESUME_HINT_VAR.into(), "overseer".into()));
     out
 }
+
+/// Names the program in the hint Claude Code prints on exit, so it reads
+/// `overseer --resume <id>` (which continues it in its slot) rather than
+/// `claude --resume <id>` (which would run it outside Overseer). Since
+/// Claude Code 2.1.323; the value must be a bare program name.
+pub const RESUME_HINT_VAR: &str = "CLAUDE_CODE_RESUME_HINT_COMMAND";
 
 /// A child on a PTY.
 pub struct LocalPty {
@@ -204,5 +211,23 @@ impl LocalPty {
     /// `Some(Some(code))` or `Some(None)` (killed by signal) once exited.
     pub fn exit(&self) -> watch::Receiver<Option<Option<i32>>> {
         self.exit_rx.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exit_hint_names_overseer() {
+        let env = session_env(&[("PATH".into(), "/usr/bin".into())], 3, "run-1");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get(RESUME_HINT_VAR), Some("overseer"));
+        assert_eq!(get("OVERSEER_SLOT"), Some("S3"));
+        // Claude Code takes only a bare program name here.
+        assert!(get(RESUME_HINT_VAR)
+            .unwrap()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
     }
 }
