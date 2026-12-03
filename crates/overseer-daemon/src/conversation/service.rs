@@ -231,7 +231,10 @@ impl ConversationService {
     pub fn hook(&self, ev: &HookEvent) {
         let mut read = matches!(
             ev.event,
-            HookKind::PostToolUse | HookKind::Stop | HookKind::UserPromptSubmit
+            HookKind::PostToolUse
+                | HookKind::Stop
+                | HookKind::Interrupt
+                | HookKind::UserPromptSubmit
         ) && ev.agent_id.is_none();
         let mut reset = false;
         {
@@ -606,6 +609,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             prompt: None,
         }
     }
@@ -759,6 +763,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             ..hook(HookKind::SessionStart, &two)
         };
         f.svc.hook(&other);
@@ -1175,6 +1180,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             ..hook(HookKind::SessionStart, &path)
         };
         f.svc.hook(&next);

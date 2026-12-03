@@ -470,7 +470,7 @@ impl LockService {
             HookKind::PostToolUse => self.ledger.transaction(|conn| {
                 table::release_commands_on(conn, ev.slot, ev.tool_use_id.as_deref(), now)
             }),
-            HookKind::Stop => self
+            HookKind::Stop | HookKind::Interrupt => self
                 .ledger
                 .transaction(|conn| table::release_on_stop_on(conn, ev.slot, now)),
             _ => return,

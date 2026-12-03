@@ -137,6 +137,9 @@ pub enum HookKind {
     PermissionRequest,
     /// A side agent (subagent) finished; carries its last words.
     SubagentStop,
+    /// An interrupt ended the main conversation's turn (Esc, Ctrl+C, a
+    /// denied permission, a rewind). Claude Code fires no `Stop` then.
+    Interrupt,
     /// A hook this build does not know, so a newer hook cannot break an
     /// older daemon.
     #[serde(other)]
@@ -183,6 +186,10 @@ pub struct HookEvent {
     /// reads the handback from it later when `remark` is empty.
     #[serde(default)]
     pub agent_transcript: Option<String>,
+    /// Who stopped the turn, on `Interrupt`: `user`, `session` (another
+    /// session's Claude) or `system` (a hook, a plugin, a permission check).
+    #[serde(default)]
+    pub interrupt_source: Option<String>,
     /// The question or permission prompt this event carries, if any.
     #[serde(default)]
     pub prompt: Option<PromptInfo>,
@@ -2461,6 +2468,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             prompt: None,
         }));
         let back: Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
