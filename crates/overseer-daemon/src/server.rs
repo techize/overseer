@@ -1976,6 +1976,14 @@ fn handle_request(
             Ok(()) => Response::Ok,
             Err(m) => err(m),
         },
+        Request::ResumeSession { session_id } => {
+            match manager.lock().unwrap().resume_session(&session_id) {
+                Ok(id) => Response::Text {
+                    text: format!("Resumed in {}", slot_name(id)),
+                },
+                Err(m) => err(m),
+            }
+        }
         Request::Attach { id } => match manager.lock().unwrap().attach(id) {
             Ok(a) => {
                 *pending_attach = Some((id, a));

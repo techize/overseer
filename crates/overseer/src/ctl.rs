@@ -41,6 +41,10 @@ pub enum CtlCmd {
     Stop { n: SlotId },
     /// Continue a session that was running when the daemon stopped.
     Resume { n: SlotId },
+    /// Continue a session by id in the slot that last held it (what
+    /// `overseer --resume <id>` runs).
+    #[command(hide = true)]
+    ResumeSession { session_id: String },
     /// Queue a message for a slot's session. It is typed in when the session
     /// is idle, as `$OVERSEER_SLOT` when set and as you otherwise.
     Send {
@@ -1365,6 +1369,11 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
         }
         CtlCmd::Stop { n } => expect_ok(client.request(Request::StopSlot { id: n }).await?),
         CtlCmd::Resume { n } => expect_ok(client.request(Request::ResumeSlot { id: n }).await?),
+        CtlCmd::ResumeSession { session_id } => print_text_or_queued(
+            client
+                .request(Request::ResumeSession { session_id })
+                .await?,
+        ),
         CtlCmd::Send { n, text, raw: true } => {
             // Text and Enter go apart: Claude Code reads a long burst as a
             // paste, and an Enter inside a paste is a newline, not a submit.
