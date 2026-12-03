@@ -39,7 +39,7 @@ pub struct Stretch {
 fn is_work(kind: HookKind) -> bool {
     matches!(
         kind,
-        HookKind::UserPromptSubmit | HookKind::PostToolUse | HookKind::Stop
+        HookKind::UserPromptSubmit | HookKind::PostToolUse | HookKind::Stop | HookKind::Interrupt
     )
 }
 

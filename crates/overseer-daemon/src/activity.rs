@@ -66,7 +66,9 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
             (ActivityKind::Working, doing, None)
         }
         HookKind::Notification => (ActivityKind::NeedsYou, None, ev.notification.clone()),
-        HookKind::Stop | HookKind::SessionStart => (ActivityKind::Idle, None, None),
+        HookKind::Stop | HookKind::Interrupt | HookKind::SessionStart => {
+            (ActivityKind::Idle, None, None)
+        }
         HookKind::PreToolUse
         | HookKind::PermissionRequest
         | HookKind::SubagentStop
@@ -141,6 +143,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             prompt: None,
         }
     }
@@ -324,6 +327,7 @@ mod tests {
         prev.idle_wait = true;
         for kind in [
             HookKind::Stop,
+            HookKind::Interrupt,
             HookKind::SessionStart,
             HookKind::UserPromptSubmit,
             HookKind::PostToolUse,
@@ -336,10 +340,11 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_session_start_go_idle() {
+    fn stop_interrupt_and_session_start_go_idle() {
         let mut prev = act(ActivityKind::Working, 5);
         prev.now_doing = Some("Bash ls".into());
-        for kind in [HookKind::Stop, HookKind::SessionStart] {
+        // An interrupt (Esc) sends no Stop; Working ends at the interrupt.
+        for kind in [HookKind::Stop, HookKind::Interrupt, HookKind::SessionStart] {
             let a = apply(Some(&prev), &ev(kind), 12).unwrap();
             assert_eq!(a, act(ActivityKind::Idle, 12), "{kind:?}");
         }

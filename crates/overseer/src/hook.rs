@@ -39,6 +39,7 @@ fn kind(name: &str) -> Option<HookKind> {
         "PreToolUse" => HookKind::PreToolUse,
         "PermissionRequest" => HookKind::PermissionRequest,
         "SubagentStop" => HookKind::SubagentStop,
+        "Interrupt" => HookKind::Interrupt,
         _ => return None,
     })
 }
@@ -150,6 +151,9 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
             .and_then(|t| handback::remark(&t)),
         agent_transcript: (event == HookKind::SubagentStop && is_side_agent(&json))
             .then(|| text("agent_transcript_path"))
+            .flatten(),
+        interrupt_source: (event == HookKind::Interrupt)
+            .then(|| text("source"))
             .flatten(),
         prompt: prompt_of(event_name, &json),
     })
@@ -458,6 +462,24 @@ mod tests {
         // Only a side agent's stop is a remark, never the main Stop.
         let main = br#"{"last_assistant_message":"Done."}"#;
         assert_eq!(parse_hook("Stop", "S3", main).unwrap().remark, None);
+    }
+
+    #[test]
+    fn interrupt_carries_who_stopped_the_turn() {
+        // The 2.1.335 payload: common fields plus source, reason and via.
+        let json = br#"{"session_id":"s","transcript_path":"/tmp/demo/t.jsonl","hook_event_name":"Interrupt","source":"session","reason":"stop","via":"client"}"#;
+        let ev = parse_hook("Interrupt", "S2", json).unwrap();
+        assert_eq!(ev.event, HookKind::Interrupt);
+        assert_eq!(ev.interrupt_source.as_deref(), Some("session"));
+        assert_eq!(ev.transcript_path.as_deref(), Some("/tmp/demo/t.jsonl"));
+        // Only an interrupt reads source: SessionStart has one too.
+        let start = br#"{"source":"resume"}"#;
+        assert_eq!(
+            parse_hook("SessionStart", "S2", start)
+                .unwrap()
+                .interrupt_source,
+            None
+        );
     }
 
     /// One transcript line: an assistant turn that calls `tool` with `input`.

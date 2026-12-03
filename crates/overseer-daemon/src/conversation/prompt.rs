@@ -97,7 +97,12 @@ impl PromptState {
             HookKind::PostToolUse if self.ended_by(ev) => Some((None, Ends::default())),
             // A session start is a new process (a resume, say): any dialog
             // of the one before is gone.
-            HookKind::UserPromptSubmit | HookKind::Stop | HookKind::SessionStart if main => {
+            HookKind::UserPromptSubmit
+            | HookKind::Stop
+            | HookKind::Interrupt
+            | HookKind::SessionStart
+                if main =>
+            {
                 Some((None, Ends::default()))
             }
             _ => None,
@@ -386,6 +391,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             prompt: None,
         }
     }
@@ -560,6 +566,10 @@ mod tests {
         assert!(s.open().is_none());
         assert!(s.on_hook(&question("tu-2")));
         assert!(s.on_hook(&ev(HookKind::Stop)));
+        assert!(s.open().is_none());
+        // An interrupt ends the turn, and any prompt with it.
+        assert!(s.on_hook(&permission("Bash", RM)));
+        assert!(s.on_hook(&ev(HookKind::Interrupt)));
         assert!(s.open().is_none());
         // Clearing with nothing open is no change.
         assert!(!s.on_hook(&ev(HookKind::Stop)));

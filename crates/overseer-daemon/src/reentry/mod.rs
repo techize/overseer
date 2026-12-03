@@ -363,6 +363,7 @@ mod tests {
             agent_type: None,
             remark: None,
             agent_transcript: None,
+            interrupt_source: None,
             prompt: None,
         }
     }

@@ -2075,6 +2075,13 @@ fn apply_hook(
     announcer: &Arc<Announcer>,
     ev: &HookEvent,
 ) {
+    if ev.event == overseer_proto::HookKind::Interrupt {
+        tracing::info!(
+            "{} turn interrupted by {}",
+            slot_name(ev.slot),
+            ev.interrupt_source.as_deref().unwrap_or("unknown")
+        );
+    }
     let applies = {
         let m = manager.lock().unwrap();
         m.hook(ev);
