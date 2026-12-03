@@ -15,6 +15,9 @@ use crate::app::{colors, OverseerApp};
 /// One line of the card, in display order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardLine {
+    /// The slot's Claude Code is far from the version Overseer was tested
+    /// with.
+    Version(String),
     /// The independent summary and its `HH:MM`.
     Haiku {
         text: String,
@@ -73,6 +76,9 @@ fn refused_text(r: &RefusedCall) -> String {
 /// header only appears with something to introduce.
 pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
     let mut lines = Vec::new();
+    if let Some(note) = &card.version_note {
+        lines.push(CardLine::Version(note.clone()));
+    }
     if let Some(h) = &card.haiku {
         lines.push(CardLine::Haiku {
             text: h.text.clone(),
@@ -255,6 +261,17 @@ pub(crate) fn render_card(
                             .then_some(more)
                             .flatten()
                             .map(|t| div().flex_none().child(t)),
+                    ),
+                CardLine::Version(t) => div()
+                    .flex()
+                    .gap_2()
+                    .child(label("Version", colors::ORANGE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_color(rgb(colors::TEXT_DIM))
+                            .child(t),
                     ),
                 CardLine::Edited(t) => fact("edited", t, wrap),
                 CardLine::Ran(t) => fact("ran", t, wrap),
@@ -511,6 +528,7 @@ mod tests {
             applied: vec![],
             remarks: vec![],
             refused: Vec::new(),
+            version_note: None,
             self_report: Some(SelfReport {
                 text: "UAT values done, syncing to verify".into(),
                 at: 1_000_100,
@@ -633,6 +651,7 @@ mod tests {
             applied: vec!["git push origin demo-1".into()],
             remarks: vec![],
             refused: Vec::new(),
+            version_note: None,
             self_report: None,
             haiku: None,
         };
@@ -690,6 +709,20 @@ mod tests {
     }
 
     #[test]
+    fn a_version_warning_comes_first_and_always_wraps() {
+        let mut c = demo();
+        c.version_note = Some("Claude Code 2.1.300 is older than 2.1.335.".into());
+        let lines = card_lines(&c, 0);
+        assert_eq!(
+            lines[0],
+            CardLine::Version("Claude Code 2.1.300 is older than 2.1.335.".into())
+        );
+        assert!(wraps(&lines[0], false));
+        // It is not a fact since the look, so it does not start that list.
+        assert!(!matches!(lines[1], CardLine::Since(_)), "{lines:?}");
+    }
+
+    #[test]
     fn side_agents_come_last_one_line_each() {
         let mut c = demo();
         c.remarks = vec![
@@ -730,6 +763,7 @@ mod tests {
             applied: vec![],
             remarks: c.remarks.clone(),
             refused: Vec::new(),
+            version_note: None,
             self_report: None,
             haiku: None,
         };
@@ -816,6 +850,7 @@ mod tests {
             applied: vec![],
             remarks: vec![],
             refused: Vec::new(),
+            version_note: None,
             self_report: None,
             haiku: None,
         };

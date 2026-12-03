@@ -3,6 +3,7 @@
 pub mod envs;
 pub mod facts;
 pub mod haiku;
+pub mod version;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -125,6 +126,7 @@ pub fn build_card(
         applied,
         remarks: remarks.into_iter().skip(remarks_from).collect(),
         refused: refused.into_iter().skip(refused_from).collect(),
+        version_note: None,
         self_report: report.map(|r| {
             // Only work makes a report stale; a side agent talking does not.
             let after = || facts.iter().filter(|f| f.at > r.at && f.kind.is_work());
@@ -152,6 +154,9 @@ pub struct ReentryService {
     facts: Mutex<Facts>,
     /// The last Haiku summary per slot, set by the summary runner.
     haiku: Mutex<HashMap<SlotId, Stamped>>,
+    /// The Claude Code version each slot's transcript last named. Not kept
+    /// in the ledger: a restarted daemon reads the transcripts again.
+    versions: Mutex<HashMap<SlotId, String>>,
 }
 
 impl ReentryService {
@@ -178,6 +183,7 @@ impl ReentryService {
             patterns,
             facts: Mutex::new(facts),
             haiku: Mutex::new(haiku.into_iter().collect()),
+            versions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -194,6 +200,13 @@ impl ReentryService {
             self.keep(ev.slot, &fact);
         }
         true
+    }
+
+    /// Notes the Claude Code version the slot runs. True when the card's
+    /// version warning changed, so it is worth announcing.
+    pub fn set_version(&self, slot: SlotId, version: String) -> bool {
+        let before = self.versions.lock().unwrap().insert(slot, version.clone());
+        before.as_deref().and_then(version::note) != version::note(&version)
     }
 
     /// Keeps a refused call, once per `tool_use_id`. True when it was new.
@@ -300,7 +313,16 @@ impl ReentryService {
         // started is an earlier run's and never shows. One written before
         // the last look was read then, and is not news either.
         let haiku = self.haiku(slot).filter(|h| h.at >= start && h.at > since);
-        build_card(slot, since, &facts, report, haiku, &self.patterns)
+        let note = self
+            .versions
+            .lock()
+            .unwrap()
+            .get(&slot)
+            .and_then(|v| version::note(v));
+        build_card(slot, since, &facts, report, haiku, &self.patterns).map(|mut card| {
+            card.version_note = note;
+            card
+        })
     }
 
     /// Sends the card to the clients.
@@ -669,6 +691,31 @@ mod tests {
         let card = build_card(3, 0, &facts, None, None, &live).unwrap();
         assert!(card.ran[0].write);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slot_far_from_the_tested_version_says_so_on_its_card() {
+        let ledger = Arc::new(Ledger::in_memory());
+        let (tx, _rx) = broadcast::channel(8);
+        let svc = ReentryService::new(ledger, tx, default_patterns().into());
+        assert!(svc.record(&hook_edit("/w/demo/a.rs"), 100));
+        // The tested version: no warning, nothing to announce.
+        assert!(!svc.set_version(3, "2.1.335".into()));
+        assert_eq!(svc.card(3, Some(50), None).unwrap().version_note, None);
+        // An older one warns, once.
+        assert!(svc.set_version(3, "2.1.300".into()));
+        assert!(!svc.set_version(3, "2.1.300".into()));
+        let note = svc.card(3, Some(50), None).unwrap().version_note.unwrap();
+        assert!(note.contains("2.1.300 is older than 2.1.335"), "{note}");
+        // Another slot is its own.
+        assert!(svc.record(
+            &HookEvent {
+                slot: 4,
+                ..hook_edit("/w/demo/b.rs")
+            },
+            100
+        ));
+        assert_eq!(svc.card(4, Some(50), None).unwrap().version_note, None);
     }
 
     #[test]

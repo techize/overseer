@@ -395,6 +395,10 @@ pub struct ReentryCard {
     /// never run, so they are not in `ran` or `edited`.
     #[serde(default)]
     pub refused: Vec<RefusedCall>,
+    /// A warning when the slot's Claude Code is older than the version
+    /// Overseer was tested with, or much newer.
+    #[serde(default)]
+    pub version_note: Option<String>,
     pub self_report: Option<SelfReport>,
     pub haiku: Option<Stamped>,
 }
@@ -2579,6 +2583,7 @@ mod tests {
                 reason: None,
                 at: 125,
             }],
+            version_note: None,
             self_report: Some(SelfReport {
                 text: "synced uat".into(),
                 at: 120,

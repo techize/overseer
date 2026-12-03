@@ -2541,6 +2541,7 @@ mod tests {
                 at: 1_000_050,
             }],
             refused: Vec::new(),
+            version_note: None,
             self_report: Some(SelfReport {
                 text: "UAT values done\n".into(),
                 at: 1_000_100,

@@ -393,8 +393,24 @@ pub async fn run_until(
             },
         )
     };
-    let conversation =
-        ConversationService::spawn(ledger.clone(), manager.clone(), events.clone(), on_refused);
+    let conversation = ConversationService::spawn(
+        ledger.clone(),
+        manager.clone(),
+        events.clone(),
+        crate::conversation::service::Told {
+            refused: on_refused,
+            // A slot's Claude Code far from the tested version is said
+            // on its card.
+            version: {
+                let (r, a) = (reentry.clone(), announcer.clone());
+                Box::new(move |slot, version| {
+                    if r.set_version(slot, version) && valid_id(slot) {
+                        a.schedule(slot);
+                    }
+                })
+            },
+        },
+    );
     let haiku = {
         let (look_manager, look_coord, look_reentry, look_conv) = (
             manager.clone(),
