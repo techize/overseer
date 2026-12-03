@@ -279,7 +279,7 @@ pub enum CheckOutcome {
     /// A daemon is there but did not answer within `CHECK_WITHIN`, or the
     /// connection failed some other way.
     NoAnswer,
-    Answer(Response),
+    Answer(Box<Response>),
 }
 
 /// Sorts a failed connect: only a missing socket or a refused connection
@@ -322,7 +322,9 @@ fn pre_tool_use(slot_env: &str, stdin: &[u8]) {
                 Ok(client) => client
                     .request(check)
                     .await
-                    .map_or(CheckOutcome::NoAnswer, CheckOutcome::Answer),
+                    .map_or(CheckOutcome::NoAnswer, |a| {
+                        CheckOutcome::Answer(Box::new(a))
+                    }),
             }
         })
         .await
@@ -753,7 +755,10 @@ mod tests {
             deny: None,
             rewrite: None,
         };
-        assert_eq!(outcome_json(&CheckOutcome::Answer(allow), None), None);
+        assert_eq!(
+            outcome_json(&CheckOutcome::Answer(Box::new(allow)), None),
+            None
+        );
     }
 
     #[test]
