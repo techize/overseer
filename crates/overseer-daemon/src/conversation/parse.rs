@@ -1,6 +1,8 @@
 //! Turns Claude Code transcript lines into conversation entries. Pure: the
 //! caller reads the file and feeds the bytes.
 
+use std::collections::VecDeque;
+
 use overseer_proto::msg::{ConvEntry, ConvKind, Question};
 use serde_json::Value;
 
@@ -17,6 +19,14 @@ pub const ASK_USER_QUESTION: &str = "AskUserQuestion";
 
 /// Longest tool summary, in characters.
 const SUMMARY_MAX: usize = 80;
+
+/// The `toolUseResult` Claude Code writes on the line answering a call the
+/// user refused at its permission dialog. A call cut off by a restart and
+/// rejected on resume carries the same result text but not this mark.
+pub const USER_REJECTED: &str = "User rejected tool use";
+
+/// Calls remembered so a refusal read later can say what it refused.
+const CALLS_KEPT: usize = 256;
 
 /// Longest entry text, in bytes once escaped for JSON, so a few huge
 /// pastes cannot make a full view too big to send.
@@ -67,6 +77,22 @@ pub struct Fed {
     /// The context the last main-conversation assistant line used, in
     /// tokens, if any line said.
     pub context: Option<u64>,
+    /// Main-conversation calls the user refused at a permission dialog.
+    pub rejected: Vec<Rejected>,
+}
+
+/// A call the user refused at its permission dialog, read from the
+/// transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    /// Claude Code's `tool_use_id`.
+    pub id: String,
+    pub tool: String,
+    /// The command's first line, cut short, or the file's whole path.
+    pub line: String,
+    /// When the refusal was written, unix seconds; 0 when the line had no
+    /// time.
+    pub at: i64,
 }
 
 /// Follows a transcript file as it grows. Feed it the new bytes; it hands back
@@ -80,6 +106,8 @@ pub struct Tail {
     last: Option<u8>,
     /// The file read, as device and inode, once the reader has said.
     file: Option<(u64, u64)>,
+    /// The latest calls started: id, tool and line.
+    calls: VecDeque<(String, String, String)>,
 }
 
 impl Tail {
@@ -128,6 +156,17 @@ impl Tail {
             }
             if let Ok(value) = serde_json::from_slice::<Value>(line) {
                 out.entries.extend(entry_of(&value));
+                self.remember_calls(&value);
+                for (id, at) in rejected_of(&value) {
+                    if let Some((_, tool, line)) = self.calls.iter().find(|(i, ..)| *i == id) {
+                        out.rejected.push(Rejected {
+                            tool: tool.clone(),
+                            line: line.clone(),
+                            id,
+                            at,
+                        });
+                    }
+                }
                 out.tools.extend(tools_of(&value));
                 out.turn = turn_of(&value).or(out.turn);
                 out.context = context_of(&value).or(out.context);
@@ -136,6 +175,70 @@ impl Tail {
         self.partial.drain(..start);
         out
     }
+}
+
+impl Tail {
+    /// Keeps the main-conversation calls a line starts, the newest
+    /// `CALLS_KEPT`.
+    fn remember_calls(&mut self, line: &Value) {
+        if flag(line, "isSidechain")
+            || line.get("type").and_then(Value::as_str) != Some("assistant")
+        {
+            return;
+        }
+        let Some(Value::Array(blocks)) = line.pointer("/message/content") else {
+            return;
+        };
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let text = |k: &str| b.get(k).and_then(Value::as_str).map(String::from);
+            let (Some(id), Some(name)) = (text("id"), text("name")) else {
+                continue;
+            };
+            let line = call_line(b.get("input"));
+            self.calls.push_back((id, name, line));
+            if self.calls.len() > CALLS_KEPT {
+                self.calls.pop_front();
+            }
+        }
+    }
+}
+
+/// A call's line for a refusal: like its summary, but a file's path is
+/// kept whole so its end (the file name) is never cut off.
+fn call_line(input: Option<&Value>) -> String {
+    let path = input
+        .and_then(|i| i.get("file_path").or_else(|| i.get("notebook_path")))
+        .and_then(Value::as_str);
+    match path {
+        Some(p) => p.lines().next().unwrap_or("").trim().to_string(),
+        None => summary_of(input),
+    }
+}
+
+/// The calls a main-conversation line says the user refused, with when.
+pub fn rejected_of(line: &Value) -> Vec<(String, i64)> {
+    if flag(line, "isSidechain")
+        || line.get("type").and_then(Value::as_str) != Some("user")
+        || line.get("toolUseResult").and_then(Value::as_str) != Some(USER_REJECTED)
+    {
+        return Vec::new();
+    }
+    let at = line
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_time)
+        .unwrap_or(0);
+    let Some(Value::Array(blocks)) = line.pointer("/message/content") else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .filter_map(|b| Some((b.get("tool_use_id")?.as_str()?.to_string(), at)))
+        .collect()
 }
 
 /// The entries one transcript line carries. Side chains, meta lines, the
@@ -695,6 +798,46 @@ mod tests {
         );
         let got = Tail::new().feed(raw.as_bytes());
         assert_eq!(kinds(&got), [ConvKind::User { text: text.into() }]);
+    }
+
+    #[test]
+    fn a_call_refused_at_its_dialog_is_read_with_what_it_was() {
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git push --force\necho"}},{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/w/demo-api/src/a/very/long/path/main.rs"}}]}}"#;
+        let no = r#"{"type":"user","timestamp":"2026-12-03T10:00:00.000Z","toolUseResult":"User rejected tool use","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}]}}"#;
+        let mut tail = Tail::new();
+        assert!(tail
+            .read(format!("{call}\n").as_bytes())
+            .rejected
+            .is_empty());
+        let fed = tail.read(format!("{no}\n").as_bytes());
+        assert_eq!(
+            fed.rejected,
+            [Rejected {
+                id: "t1".into(),
+                tool: "Bash".into(),
+                line: "git push --force".into(),
+                at: parse_iso_time("2026-12-03T10:00:00.000Z").unwrap(),
+            }]
+        );
+        let edit_no = no.replace("\"t1\"", "\"t2\"");
+        let fed = tail.read(format!("{edit_no}\n").as_bytes());
+        assert_eq!(
+            fed.rejected[0].line,
+            "/w/demo-api/src/a/very/long/path/main.rs"
+        );
+    }
+
+    #[test]
+    fn only_the_users_refusal_is_one() {
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"ls"}}]}}"#;
+        // Rejected on resume: the same text, no mark.
+        let resume = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file)."}]}}"#;
+        // A side agent's refusal is its own.
+        let side = r#"{"type":"user","isSidechain":true,"toolUseResult":"User rejected tool use","message":{"content":[{"type":"tool_result","tool_use_id":"t9"}]}}"#;
+        // An id never seen started has nothing to show.
+        let unknown = r#"{"type":"user","toolUseResult":"User rejected tool use","message":{"content":[{"type":"tool_result","tool_use_id":"t0"}]}}"#;
+        let input = format!("{call}\n{resume}\n{side}\n{unknown}\n");
+        assert!(Tail::new().read(input.as_bytes()).rejected.is_empty());
     }
 
     #[test]

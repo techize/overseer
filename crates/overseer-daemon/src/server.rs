@@ -362,7 +362,39 @@ pub async fn run_until(
     }
     let manager: Manager = Arc::new(Mutex::new(mgr));
     // Before the spooled hooks, so a new transcript among them is followed.
-    let conversation = ConversationService::spawn(ledger.clone(), manager.clone(), events.clone());
+    let announcer = {
+        let (m, c, r) = (manager.clone(), coord.clone(), reentry.clone());
+        Announcer::new(
+            reentry.clone(),
+            Box::new(move |slot| slot_card(&m, &c, &r, slot)),
+            ANNOUNCE_EVERY,
+        )
+    };
+    // A call refused at its dialog fires no hook; the transcript says so.
+    let on_refused = {
+        let (r, a) = (reentry.clone(), announcer.clone());
+        Box::new(
+            move |slot, rejected: Vec<crate::conversation::parse::Rejected>| {
+                let mut kept = false;
+                for call in rejected {
+                    let refusal = crate::reentry::facts::Refusal {
+                        tool: call.tool,
+                        line: call.line,
+                        by: overseer_proto::RefusedBy::You,
+                        reason: None,
+                        id: Some(call.id),
+                    };
+                    let at = if call.at > 0 { call.at } else { unix_now() };
+                    kept |= r.refuse(slot, at, refusal);
+                }
+                if kept && valid_id(slot) {
+                    a.schedule(slot);
+                }
+            },
+        )
+    };
+    let conversation =
+        ConversationService::spawn(ledger.clone(), manager.clone(), events.clone(), on_refused);
     let haiku = {
         let (look_manager, look_coord, look_reentry, look_conv) = (
             manager.clone(),
@@ -402,14 +434,6 @@ pub async fn run_until(
         );
         service.watch(events.subscribe());
         service
-    };
-    let announcer = {
-        let (m, c, r) = (manager.clone(), coord.clone(), reentry.clone());
-        Announcer::new(
-            reentry.clone(),
-            Box::new(move |slot| slot_card(&m, &c, &r, slot)),
-            ANNOUNCE_EVERY,
-        )
     };
     // Hooks that found no daemon were spooled. They come after the restore,
     // so what happened while down wins over the saved activity; an event of
@@ -1546,8 +1570,15 @@ fn handle_frame(
         } => {
             // The writer's own checks come first and need no lookups; a
             // rewrite or deny answers at once.
+            let refused = guard_refusal(
+                check.slot,
+                "Bash",
+                &check.command,
+                check.tool_use_id.clone(),
+            );
             if let Some(b) = ctx.brain {
                 if let Some(resp) = b.check_bash(&check, &b.context().owners) {
+                    note_guard_refusal(ctx.reentry, ctx.announcer, &refused, &resp);
                     outbox.send(Frame::Response { seq, resp });
                     return;
                 }
@@ -1555,8 +1586,10 @@ fn handle_frame(
             let owned = owned_items(&store.view(), check.slot);
             let locks = ctx.locks.clone();
             let outbox = outbox.clone();
+            let (reentry, announcer) = (ctx.reentry.clone(), ctx.announcer.clone());
             store.spawn(async move {
                 let resp = locks.check_bash(check, owned).await;
+                note_guard_refusal(&reentry, &announcer, &refused, &resp);
                 outbox.send(Frame::Response { seq, resp });
             });
         }
@@ -1719,6 +1752,58 @@ async fn brain_request(brain: &BrainService, req: Request, label: &str) -> Respo
         other => Response::Error {
             message: format!("not a notes writer request: {other:?}"),
         },
+    }
+}
+
+/// A call the guard is asked about, as the card would show it if refused:
+/// the slot, and the call with Overseer as its refuser.
+fn guard_refusal(
+    slot: SlotId,
+    tool: &str,
+    detail: &str,
+    id: Option<String>,
+) -> (SlotId, crate::reentry::facts::Refusal) {
+    let first = detail.lines().next().unwrap_or("").trim();
+    // A command is cut like a hook's detail; a path is kept whole, since the
+    // card shortens it to its last parts.
+    let line = if tool == "Bash" {
+        first.chars().take(GUARD_LINE_MAX).collect()
+    } else {
+        first.to_string()
+    };
+    (
+        slot,
+        crate::reentry::facts::Refusal {
+            tool: tool.to_string(),
+            line,
+            by: overseer_proto::RefusedBy::Overseer,
+            reason: None,
+            id,
+        },
+    )
+}
+
+/// A refused command is kept to this many chars, as a hook's detail is.
+const GUARD_LINE_MAX: usize = 80;
+
+/// Puts the guard's deny on the slot's card. A rewrite or an allow is not
+/// a refusal.
+fn note_guard_refusal(
+    reentry: &ReentryService,
+    announcer: &Arc<Announcer>,
+    (slot, refusal): &(SlotId, crate::reentry::facts::Refusal),
+    resp: &Response,
+) {
+    let Response::Verdict {
+        deny: Some(reason), ..
+    } = resp
+    else {
+        return;
+    };
+    let mut refusal = refusal.clone();
+    refusal.reason = reason.lines().next().map(|l| l.trim().to_string());
+    if valid_id(*slot) && reentry.refuse(*slot, unix_now(), refusal) {
+        announcer.schedule(*slot);
     }
 }
 
@@ -1892,12 +1977,19 @@ fn handle_request(
             |b| b.view(),
         )),
         // While the writer is off the hook applies none of its checks.
-        Request::CheckWrite(check) => Response::Verdict {
-            deny: ctx
-                .brain
-                .and_then(|b| b.check_write(&check, &b.context().owners)),
-            rewrite: None,
-        },
+        Request::CheckWrite(check) => {
+            let resp = Response::Verdict {
+                deny: ctx
+                    .brain
+                    .and_then(|b| b.check_write(&check, &b.context().owners)),
+                rewrite: None,
+            };
+            if let Some(path) = check.paths.first() {
+                let refused = guard_refusal(check.slot, &check.tool, &path.to_string_lossy(), None);
+                note_guard_refusal(ctx.reentry, ctx.announcer, &refused, &resp);
+            }
+            resp
+        }
         Request::Kickoff { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),
         Request::Kickoff { slot } => {
             let items = store.view().items;

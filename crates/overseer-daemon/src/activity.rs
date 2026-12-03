@@ -44,11 +44,13 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
     if ev.event == HookKind::Notification && prev.is_some_and(|p| p.question) {
         return prev.cloned();
     }
-    // These carry a prompt or a tool about to run, not a change of state.
+    // These carry a prompt, a tool about to run or one auto mode refused
+    // (the session goes on), not a change of state.
     if matches!(
         ev.event,
         HookKind::PreToolUse
             | HookKind::PermissionRequest
+            | HookKind::PermissionDenied
             | HookKind::SubagentStop
             | HookKind::Other
     ) {
@@ -71,6 +73,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         }
         HookKind::PreToolUse
         | HookKind::PermissionRequest
+        | HookKind::PermissionDenied
         | HookKind::SubagentStop
         | HookKind::Other => {
             unreachable!("returned above")
@@ -144,6 +147,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            reason: None,
             prompt: None,
         }
     }

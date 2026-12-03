@@ -2540,6 +2540,7 @@ mod tests {
                 text: "looks fine".into(),
                 at: 1_000_050,
             }],
+            refused: Vec::new(),
             self_report: Some(SelfReport {
                 text: "UAT values done\n".into(),
                 at: 1_000_100,

@@ -962,6 +962,7 @@ fn hook(slot: u8, event: HookKind) -> HookEvent {
         remark: None,
         agent_transcript: None,
         interrupt_source: None,
+        reason: None,
         prompt: None,
     }
 }
@@ -7625,6 +7626,7 @@ async fn a_hooked_transcript_is_followed_and_answered() {
         remark: None,
         agent_transcript: None,
         interrupt_source: None,
+        reason: None,
         ..hook(slot, kind)
     };
     c.hook(in_transcript(2, HookKind::SessionStart)).await;
@@ -7760,6 +7762,7 @@ async fn an_interrupt_in_the_transcript_answers_needs_you() {
         remark: None,
         agent_transcript: None,
         interrupt_source: None,
+        reason: None,
         ..hook(2, kind)
     };
     c.hook(in_transcript(HookKind::SessionStart)).await;

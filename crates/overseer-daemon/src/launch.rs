@@ -186,7 +186,7 @@ pub fn first_prompt(
 }
 
 /// The hook events Overseer listens to.
-const HOOK_EVENTS: [&str; 9] = [
+const HOOK_EVENTS: [&str; 10] = [
     "SessionStart",
     "UserPromptSubmit",
     "Notification",
@@ -196,6 +196,7 @@ const HOOK_EVENTS: [&str; 9] = [
     "PermissionRequest",
     "SubagentStop",
     "Interrupt",
+    "PermissionDenied",
 ];
 
 /// One matcher entry of a hook event in a slot's settings.
@@ -223,7 +224,9 @@ fn hook_shapes(event: &str) -> Vec<HookShape> {
         blocks_on_failure: false,
     };
     match event {
-        "PostToolUse" | "PermissionRequest" => vec![observe(Some("*"), 2)],
+        "PostToolUse" | "PermissionRequest" | "PermissionDenied" => {
+            vec![observe(Some("*"), 2)]
+        }
         "PreToolUse" => vec![
             HookShape {
                 matcher: Some(GUARDED_TOOLS),
@@ -747,14 +750,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_file_has_nine_hooks() {
+    fn settings_file_has_ten_hooks() {
         let dir = temp("settings");
         let bin = Path::new("/Applications/My App/overseer");
         let f = write_slot_files(&dir, 3, "api", bin, &RoleDirs::default(), None).unwrap();
         let v = json(&f.settings);
         let hooks = v["hooks"].as_object().unwrap();
-        assert_eq!(hooks.len(), 9);
+        assert_eq!(hooks.len(), 10);
         assert!(hooks.contains_key("Interrupt"));
+        assert!(hooks.contains_key("PermissionDenied"));
         for ev in HOOK_EVENTS {
             let entry = &hooks[ev][0];
             let h = &entry["hooks"][0];
@@ -764,7 +768,7 @@ mod tests {
                 format!("'/Applications/My App/overseer' hook {ev}")
             );
             match ev {
-                "PostToolUse" | "PermissionRequest" => {
+                "PostToolUse" | "PermissionRequest" | "PermissionDenied" => {
                     assert_eq!(entry["matcher"], "*");
                     assert_eq!(h["timeout"], 2);
                 }

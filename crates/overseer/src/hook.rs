@@ -29,6 +29,8 @@ pub const DAEMON_DOWN: &str = "Overseer's daemon is not running, so this slot's 
 2ndBrain writes cannot be checked, and this call was not run. Wait for Overseer to start \
 again, then retry. Do not work around this check.";
 const DETAIL_MAX: usize = 80;
+/// Auto mode's reason for a refusal is kept to this many chars.
+const REASON_MAX: usize = 200;
 /// A file path is sent whole up to this many chars (macOS `PATH_MAX`), so
 /// the daemon can shorten it to the parts that end with the file name.
 const PATH_DETAIL_MAX: usize = 1024;
@@ -46,6 +48,7 @@ fn kind(name: &str) -> Option<HookKind> {
         "PermissionRequest" => HookKind::PermissionRequest,
         "SubagentStop" => HookKind::SubagentStop,
         "Interrupt" => HookKind::Interrupt,
+        "PermissionDenied" => HookKind::PermissionDenied,
         _ => return None,
     })
 }
@@ -126,6 +129,17 @@ fn side_agent_words(json: &serde_json::Value) -> Option<String> {
         .or_else(|| Some(json.get("last_assistant_message")?.as_str()?.to_string()))
 }
 
+/// The first line of `text`, cut to `max` chars (never mid-character).
+fn one_line(text: &str, max: usize) -> String {
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
+}
+
 /// Empty stdin is a valid event (only slot and kind are needed); non-empty
 /// stdin that is not a JSON object is not.
 pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent> {
@@ -161,6 +175,10 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         interrupt_source: (event == HookKind::Interrupt)
             .then(|| text("source"))
             .flatten(),
+        reason: (event == HookKind::PermissionDenied)
+            .then(|| text("reason"))
+            .flatten()
+            .map(|r| one_line(&r, REASON_MAX)),
         prompt: prompt_of(event_name, &json),
     })
 }
@@ -784,6 +802,19 @@ mod tests {
     fn bad_json_gives_none() {
         assert!(parse_hook("Stop", "S1", b"not json").is_none());
         assert!(parse_hook("Bogus", "S1", b"{}").is_none());
+    }
+
+    #[test]
+    fn permission_denied_carries_the_call_and_auto_modes_reason() {
+        let json = br#"{"tool_name":"Bash","tool_use_id":"tu-4","tool_input":{"command":"git push --force\necho done"},"reason":"Force push to a shared branch.\nMore."}"#;
+        let ev = parse_hook("PermissionDenied", "S2", json).unwrap();
+        assert_eq!(ev.event, HookKind::PermissionDenied);
+        assert_eq!(ev.tool.as_deref(), Some("Bash"));
+        assert_eq!(ev.detail.as_deref(), Some("git push --force"));
+        assert_eq!(ev.tool_use_id.as_deref(), Some("tu-4"));
+        assert_eq!(ev.reason.as_deref(), Some("Force push to a shared branch."));
+        let stop = parse_hook("Stop", "S2", br#"{"reason":"x"}"#).unwrap();
+        assert_eq!(stop.reason, None);
     }
 
     #[test]
