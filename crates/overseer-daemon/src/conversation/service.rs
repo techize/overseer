@@ -50,6 +50,16 @@ type TurnEnded = Box<dyn Fn(SlotId) + Send + Sync>;
 /// dialogs. A transcript read again from the start tells them again.
 type Refused = Box<dyn Fn(SlotId, Vec<Rejected>) + Send + Sync>;
 
+/// Told the Claude Code version a slot's transcript names, when it first
+/// does and whenever it changes.
+type Version = Box<dyn Fn(SlotId, String) + Send + Sync>;
+
+/// Who the service tells what it reads beyond the conversation itself.
+pub struct Told {
+    pub refused: Refused,
+    pub version: Version,
+}
+
 /// Polls in a row whose screen shows an open permission answered before
 /// it is dropped.
 const ANSWERED_LOOKS: u8 = 2;
@@ -60,8 +70,8 @@ pub struct ConversationService {
     running: Running,
     screen: Screen,
     turn_ended: TurnEnded,
-    /// Set once by the server, after the re-entry cards are set up.
-    refused: std::sync::OnceLock<Refused>,
+    /// Set once, before the first read.
+    told: std::sync::OnceLock<Told>,
     events: broadcast::Sender<Event>,
     views: Mutex<HashMap<SlotId, SlotView>>,
     /// One per slot, held across a read so a hook and the poll never read
@@ -75,6 +85,8 @@ pub struct ConversationService {
 #[derive(Default)]
 struct SlotView {
     session: String,
+    /// The Claude Code version the transcript last named.
+    version: Option<String>,
     path: Option<PathBuf>,
     /// Bumped on every reset, so a read of the file before is not applied.
     generation: u64,
@@ -132,7 +144,7 @@ impl ConversationService {
         ledger: Arc<Ledger>,
         manager: Arc<Mutex<SlotManager>>,
         events: broadcast::Sender<Event>,
-        refused: Refused,
+        told: Told,
     ) -> Arc<Self> {
         let looks = manager.clone();
         let ends = manager.clone();
@@ -143,8 +155,8 @@ impl ConversationService {
             Keyboard::screen(&*slot).map(|(snap, _)| snap)
         });
         let (svc, wake) = Self::new(ledger, running, screen, turn_ended, events);
-        // Before the first read, so no refusal is read with no one told.
-        svc.on_refused(refused);
+        // Before the first read, so nothing is read with no one told.
+        svc.tell(told);
         let loaded = svc.load();
         tokio::spawn(svc.clone().run(wake, loaded, POLL));
         svc
@@ -163,7 +175,7 @@ impl ConversationService {
             running,
             screen,
             turn_ended,
-            refused: std::sync::OnceLock::new(),
+            told: std::sync::OnceLock::new(),
             events,
             views: Mutex::new(HashMap::new()),
             readers: Mutex::new(HashMap::new()),
@@ -358,9 +370,14 @@ impl ConversationService {
         // A reset since the read began: the next read starts the new file.
         let mut ended = false;
         let mut rejected = Vec::new();
+        let mut version = None;
         if view.generation == generation {
             if let Read::More(fed) | Read::Restarted(fed) = &read {
                 rejected.clone_from(&fed.rejected);
+                if fed.version.is_some() && fed.version != view.version {
+                    view.version.clone_from(&fed.version);
+                    version.clone_from(&fed.version);
+                }
             }
             match read {
                 Read::Missing => {}
@@ -380,8 +397,13 @@ impl ConversationService {
         if ended {
             (self.turn_ended)(slot);
         }
-        if let (false, Some(refused)) = (rejected.is_empty(), self.refused.get()) {
-            refused(slot, rejected);
+        if let Some(told) = self.told.get() {
+            if !rejected.is_empty() {
+                (told.refused)(slot, rejected);
+            }
+            if let Some(v) = version {
+                (told.version)(slot, v);
+            }
         }
     }
 
@@ -478,10 +500,10 @@ impl ConversationService {
         }
     }
 
-    /// Sets who is told of the calls the user refused. Only the first call
-    /// counts.
-    fn on_refused(&self, f: Refused) {
-        let _ = self.refused.set(f);
+    /// Sets who is told of refused calls and the version. Only the first
+    /// call counts.
+    fn tell(&self, told: Told) {
+        let _ = self.told.set(told);
     }
 
     /// The prompt the slot's session is waiting on.
@@ -759,18 +781,22 @@ mod tests {
     #[tokio::test]
     async fn a_call_refused_at_its_dialog_is_told_once_per_read() {
         let f = fixture();
-        type Told = Arc<Mutex<Vec<(SlotId, Vec<Rejected>)>>>;
-        let told: Told = Arc::default();
+        type Heard = Arc<Mutex<Vec<(SlotId, Vec<Rejected>)>>>;
+        let told: Heard = Arc::default();
         let t = told.clone();
-        f.svc
-            .on_refused(Box::new(move |slot, r| t.lock().unwrap().push((slot, r))));
+        let versions: Arc<Mutex<Vec<String>>> = Arc::default();
+        let v = versions.clone();
+        f.svc.tell(Told {
+            refused: Box::new(move |slot, r| t.lock().unwrap().push((slot, r))),
+            version: Box::new(move |_, version| v.lock().unwrap().push(version)),
+        });
         let path = f.dir.path().join("no.jsonl");
         write(&path, &["push it"]);
         f.svc.hook(&hook(HookKind::SessionStart, &path));
         f.svc.refresh(2).await;
         let call = serde_json::json!({"type":"assistant","message":{"content":[
             {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git push"}}]}});
-        let no = serde_json::json!({"type":"user","toolUseResult":"User rejected tool use",
+        let no = serde_json::json!({"type":"user","version":"2.1.335","toolUseResult":"User rejected tool use",
             "message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true}]}});
         {
             use std::io::Write;
@@ -788,6 +814,8 @@ mod tests {
         assert_eq!(told[0].0, 2);
         assert_eq!(told[0].1[0].id, "t1");
         assert_eq!(told[0].1[0].line, "git push");
+        // The version is told once, when first seen.
+        assert_eq!(*versions.lock().unwrap(), ["2.1.335"]);
     }
 
     #[tokio::test]

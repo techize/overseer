@@ -79,6 +79,8 @@ pub struct Fed {
     pub context: Option<u64>,
     /// Main-conversation calls the user refused at a permission dialog.
     pub rejected: Vec<Rejected>,
+    /// The Claude Code version the last main-conversation line named.
+    pub version: Option<String>,
 }
 
 /// A call the user refused at its permission dialog, read from the
@@ -170,6 +172,7 @@ impl Tail {
                 out.tools.extend(tools_of(&value));
                 out.turn = turn_of(&value).or(out.turn);
                 out.context = context_of(&value).or(out.context);
+                out.version = version_of(&value).or(out.version.take());
             }
         }
         self.partial.drain(..start);
@@ -301,6 +304,21 @@ pub fn tools_of(line: &Value) -> Vec<ToolEvent> {
             _ => None,
         })
         .collect()
+}
+
+/// The Claude Code version that wrote a main-conversation user or assistant
+/// line, as the line says.
+pub fn version_of(line: &Value) -> Option<String> {
+    if flag(line, "isSidechain")
+        || !matches!(
+            line.get("type").and_then(Value::as_str),
+            Some("user" | "assistant")
+        )
+    {
+        return None;
+    }
+    let v = line.get("version")?.as_str()?.trim();
+    (!v.is_empty()).then(|| v.to_string())
 }
 
 /// The context an assistant line's request used: its input tokens, the ones
@@ -838,6 +856,27 @@ mod tests {
         let unknown = r#"{"type":"user","toolUseResult":"User rejected tool use","message":{"content":[{"type":"tool_result","tool_use_id":"t0"}]}}"#;
         let input = format!("{call}\n{resume}\n{side}\n{unknown}\n");
         assert!(Tail::new().read(input.as_bytes()).rejected.is_empty());
+    }
+
+    #[test]
+    fn the_last_main_line_names_the_version() {
+        let input = concat!(
+            r#"{"type":"user","version":"2.1.330","message":{"content":"hi"}}"#,
+            "\n",
+            r#"{"type":"assistant","version":"2.1.335","message":{"content":[]}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"version":"9.9.9","message":{"content":[]}}"#,
+            "\n",
+            r#"{"type":"summary","version":"8.8.8"}"#,
+            "\n",
+        );
+        let fed = Tail::new().read(input.as_bytes());
+        assert_eq!(fed.version.as_deref(), Some("2.1.335"));
+        let none = r#"{"type":"user","message":{"content":"hi"}}"#;
+        assert_eq!(
+            Tail::new().read(format!("{none}\n").as_bytes()).version,
+            None
+        );
     }
 
     #[test]
