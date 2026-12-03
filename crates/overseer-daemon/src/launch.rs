@@ -198,17 +198,41 @@ const HOOK_EVENTS: [&str; 9] = [
     "Interrupt",
 ];
 
-/// The tool matcher and timeout (seconds) of each hook. `PreToolUse` is the
-/// lock and 2ndBrain write check, which may take up to 1 s, so it gets more
-/// room; it runs for Bash and the file-writing tools.
-fn hook_shape(event: &str) -> (Option<&'static str>, u64) {
+/// One matcher entry of a hook event in a slot's settings.
+struct HookShape {
+    matcher: Option<&'static str>,
+    /// Seconds.
+    timeout: u64,
+    /// True for the guard: a hook that crashes, cannot be run or times out
+    /// counts as a block (Claude Code's `"onFailure": "block"`, since
+    /// 2.1.295). Every other hook only observes, so it fails open.
+    blocks_on_failure: bool,
+}
+
+/// The tools the `PreToolUse` guard checks: Bash and the file-writing tools.
+pub const GUARDED_TOOLS: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit";
+
+/// The matcher entries of each hook. `PreToolUse` is the lock and 2ndBrain
+/// write check, which may take up to 1 s, so it gets more room, and it is
+/// the only hook whose failure blocks. `AskUserQuestion` is only reported,
+/// so it has an entry of its own that fails open.
+fn hook_shapes(event: &str) -> Vec<HookShape> {
+    let observe = |matcher, timeout| HookShape {
+        matcher,
+        timeout,
+        blocks_on_failure: false,
+    };
     match event {
-        "PostToolUse" | "PermissionRequest" => (Some("*"), 2),
-        "PreToolUse" => (
-            Some("Bash|Edit|Write|MultiEdit|NotebookEdit|AskUserQuestion"),
-            5,
-        ),
-        _ => (None, 2),
+        "PostToolUse" | "PermissionRequest" => vec![observe(Some("*"), 2)],
+        "PreToolUse" => vec![
+            HookShape {
+                matcher: Some(GUARDED_TOOLS),
+                timeout: 5,
+                blocks_on_failure: true,
+            },
+            observe(Some("AskUserQuestion"), 5),
+        ],
+        _ => vec![observe(None, 2)],
     }
 }
 
@@ -294,20 +318,26 @@ fn settings_json(overseer_bin: &Path) -> String {
     let bin = shell_quote(&overseer_bin.to_string_lossy());
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
-        let (matcher, timeout) = hook_shape(event);
-        let mut entry = serde_json::Map::new();
-        if let Some(m) = matcher {
-            entry.insert("matcher".into(), m.into());
-        }
-        entry.insert(
-            "hooks".into(),
-            serde_json::json!([{
-                "type": "command",
-                "command": format!("{bin} hook {event}"),
-                "timeout": timeout,
-            }]),
-        );
-        hooks.insert(event.into(), serde_json::json!([entry]));
+        let entries: Vec<serde_json::Value> = hook_shapes(event)
+            .into_iter()
+            .map(|shape| {
+                let mut hook = serde_json::json!({
+                    "type": "command",
+                    "command": format!("{bin} hook {event}"),
+                    "timeout": shape.timeout,
+                });
+                if shape.blocks_on_failure {
+                    hook["onFailure"] = "block".into();
+                }
+                let mut entry = serde_json::Map::new();
+                if let Some(m) = shape.matcher {
+                    entry.insert("matcher".into(), m.into());
+                }
+                entry.insert("hooks".into(), serde_json::json!([hook]));
+                serde_json::Value::Object(entry)
+            })
+            .collect();
+        hooks.insert(event.into(), entries.into());
     }
     serde_json::to_string_pretty(&serde_json::json!({
         "hooks": hooks,
@@ -739,10 +769,7 @@ mod tests {
                     assert_eq!(h["timeout"], 2);
                 }
                 "PreToolUse" => {
-                    assert_eq!(
-                        entry["matcher"],
-                        "Bash|Edit|Write|MultiEdit|NotebookEdit|AskUserQuestion"
-                    );
+                    assert_eq!(entry["matcher"], "Bash|Edit|Write|MultiEdit|NotebookEdit");
                     assert_eq!(h["timeout"], 5);
                 }
                 _ => {
@@ -768,15 +795,48 @@ mod tests {
     }
 
     #[test]
-    fn ask_user_question_is_in_the_pre_tool_use_matcher() {
+    fn ask_user_question_has_a_pre_tool_use_entry_that_fails_open() {
         let dir = temp("askq");
         let f =
             write_slot_files(&dir, 1, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
-        let m = json(&f.settings)["hooks"]["PreToolUse"][0]["matcher"]
-            .as_str()
+        let entries = json(&f.settings)["hooks"]["PreToolUse"].clone();
+        let ask = entries
+            .as_array()
             .unwrap()
-            .to_owned();
-        assert!(m.split('|').any(|t| t == "AskUserQuestion"), "{m}");
+            .iter()
+            .find(|e| e["matcher"] == "AskUserQuestion")
+            .expect("an AskUserQuestion entry");
+        assert_eq!(ask["hooks"][0]["timeout"], 5);
+        assert!(ask["hooks"][0].get("onFailure").is_none(), "{ask}");
+    }
+
+    /// Only the guard fails closed: a crashed, missing or timed-out
+    /// `overseer hook PreToolUse` blocks Bash and file writes, while every
+    /// hook that only observes leaves Claude Code's default, which goes on.
+    #[test]
+    fn only_the_guard_blocks_when_its_hook_fails() {
+        let dir = temp("onfail");
+        let f =
+            write_slot_files(&dir, 1, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let v = json(&f.settings);
+        let mut blocking = Vec::new();
+        for (event, entries) in v["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                for hook in entry["hooks"].as_array().unwrap() {
+                    match hook.get("onFailure") {
+                        None => {}
+                        Some(f) => {
+                            assert_eq!(f, "block", "{event}");
+                            blocking.push((event.clone(), entry["matcher"].clone()));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            blocking,
+            [("PreToolUse".to_string(), serde_json::json!(GUARDED_TOOLS))]
+        );
     }
 
     #[test]

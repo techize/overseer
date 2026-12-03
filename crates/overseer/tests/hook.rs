@@ -256,12 +256,33 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
     home
 }
 
+/// Held slots outlive the daemon, so a stopped daemon must not lift the
+/// checks: the call is refused, and quickly.
 #[test]
-fn pre_tool_use_allows_silently_without_a_daemon() {
+fn pre_tool_use_denies_without_a_daemon() {
     let home = temp_home("pnod");
     let (out, took) = run_pre_tool_use(&home, BASH);
-    assert!(out.is_empty(), "stdout: {out:?}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("a deny");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("daemon is not running"), "{reason}");
     assert!(took < FAST, "took {took:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A tool the guard does not check is never refused, daemon or not.
+#[test]
+fn pre_tool_use_lets_unchecked_tools_through_without_a_daemon() {
+    let home = temp_home("pnodq");
+    let grep = br#"{"tool_name":"Grep","tool_use_id":"tu-2","tool_input":{"pattern":"a"}}"#;
+    let (out, _) = run_pre_tool_use(&home, grep);
+    assert!(out.is_empty(), "stdout: {out:?}");
+    let ask =
+        br#"{"tool_name":"AskUserQuestion","tool_use_id":"tu-3","tool_input":{"questions":[]}}"#;
+    let (out, _) = run_pre_tool_use(&home, ask);
+    assert!(out.is_empty(), "stdout: {out:?}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

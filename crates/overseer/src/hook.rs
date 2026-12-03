@@ -22,6 +22,12 @@ const DELIVER_WITHIN: Duration = Duration::from_millis(50);
 /// Budget for the `PreToolUse` lock check, connect included. Past it the
 /// command is allowed: a slow daemon never stops work.
 const CHECK_WITHIN: Duration = Duration::from_secs(1);
+/// Why a checked call is refused when no daemon is listening. Held slots
+/// outlive the daemon, so without this a stopped or crashed daemon would
+/// lift the lock and 2ndBrain checks for every slot still running.
+pub const DAEMON_DOWN: &str = "Overseer's daemon is not running, so this slot's locks and \
+2ndBrain writes cannot be checked, and this call was not run. Wait for Overseer to start \
+again, then retry. Do not work around this check.";
 const DETAIL_MAX: usize = 80;
 /// A file path is sent whole up to this many chars (macOS `PATH_MAX`), so
 /// the daemon can shorten it to the parts that end with the file name.
@@ -265,8 +271,41 @@ fn runtime() -> Option<tokio::runtime::Runtime> {
         .ok()
 }
 
+/// What came of asking the daemon about a checked call.
+#[derive(Debug)]
+pub enum CheckOutcome {
+    /// Nothing listens on the socket: it is missing or refuses connections.
+    Down,
+    /// A daemon is there but did not answer within `CHECK_WITHIN`, or the
+    /// connection failed some other way.
+    NoAnswer,
+    Answer(Box<Response>),
+}
+
+/// Sorts a failed connect: only a missing socket or a refused connection
+/// means no daemon. Anything else (a full backlog, say) is a daemon that is
+/// there but busy, which never stops work.
+pub fn connect_failure(e: &std::io::Error) -> CheckOutcome {
+    match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => CheckOutcome::Down,
+        _ => CheckOutcome::NoAnswer,
+    }
+}
+
+/// What the hook prints for a check's outcome: the daemon's deny or
+/// rewrite, a deny when no daemon is running, and nothing for a slow or
+/// confused daemon.
+pub fn outcome_json(outcome: &CheckOutcome, input: Option<&serde_json::Value>) -> Option<String> {
+    match outcome {
+        CheckOutcome::Down => Some(deny_json(DAEMON_DOWN)),
+        CheckOutcome::NoAnswer => None,
+        CheckOutcome::Answer(a) => decision_json(a, input),
+    }
+}
+
 /// Asks the daemon about a Bash command or file write and prints its deny
-/// or rewrite decision if it gives one. A missing, slow or confused daemon means allow.
+/// or rewrite decision if it gives one. No daemon means deny; a slow or
+/// confused one means allow.
 fn pre_tool_use(slot_env: &str, stdin: &[u8]) {
     let stdin = stdin.to_vec();
     let Some(check) = parse_pre_tool_use(slot_env, &stdin, |k| std::env::var(k).ok()) else {
@@ -276,19 +315,22 @@ fn pre_tool_use(slot_env: &str, stdin: &[u8]) {
         .ok()
         .and_then(|j| j.get("tool_input").cloned());
     let Some(rt) = runtime() else { return };
-    let answer = rt.block_on(async {
+    let outcome = rt.block_on(async {
         tokio::time::timeout(CHECK_WITHIN, async {
-            let client = Client::connect(paths::socket_path()).await.ok()?;
-            client.request(check).await.ok()
+            match Client::connect(paths::socket_path()).await {
+                Err(e) => connect_failure(&e),
+                Ok(client) => client
+                    .request(check)
+                    .await
+                    .map_or(CheckOutcome::NoAnswer, |a| {
+                        CheckOutcome::Answer(Box::new(a))
+                    }),
+            }
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or(CheckOutcome::NoAnswer)
     });
-    if let Some(out) = answer
-        .as_ref()
-        .and_then(|a| decision_json(a, input.as_ref()))
-    {
+    if let Some(out) = outcome_json(&outcome, input.as_ref()) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{out}");
         let _ = stdout.flush();
@@ -693,6 +735,29 @@ mod tests {
                 "timeout": 5000,
                 "run_in_background": true
             })
+        );
+    }
+
+    #[test]
+    fn no_daemon_denies_and_a_busy_one_allows() {
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(matches!(connect_failure(&gone), CheckOutcome::Down));
+        assert!(matches!(connect_failure(&refused), CheckOutcome::Down));
+        assert!(matches!(connect_failure(&busy), CheckOutcome::NoAnswer));
+        assert_eq!(
+            outcome_json(&CheckOutcome::Down, None).as_deref(),
+            Some(deny_json(DAEMON_DOWN).as_str())
+        );
+        assert_eq!(outcome_json(&CheckOutcome::NoAnswer, None), None);
+        let allow = Response::Verdict {
+            deny: None,
+            rewrite: None,
+        };
+        assert_eq!(
+            outcome_json(&CheckOutcome::Answer(Box::new(allow)), None),
+            None
         );
     }
 
