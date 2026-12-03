@@ -486,16 +486,28 @@ pub fn write_slot_files(
     Ok(files)
 }
 
+/// Whether a command already picks Claude's permission mode, so a slot
+/// started with its own mode keeps it.
+fn chooses_mode(base: &[String]) -> bool {
+    base.iter().any(|a| {
+        a == "--permission-mode"
+            || a.starts_with("--permission-mode=")
+            || a == "--dangerously-skip-permissions"
+    })
+}
+
 /// `base` plus Overseer's flags. Each value is its own argument, so a label
 /// with spaces needs no quoting. A first prompt goes last, as the positional
 /// argument, on a fresh start only: it is passed at launch because text typed
-/// before Claude's input box is ready can be lost.
+/// before Claude's input box is ready can be lost. `permission_mode` becomes
+/// `--permission-mode` unless it is empty or `base` already chooses a mode.
 pub fn claude_argv(
     base: &[String],
     slot: SlotId,
     label: &str,
     files: &LaunchFiles,
     start: Start,
+    permission_mode: &str,
     prompt: Option<&str>,
 ) -> Vec<String> {
     let mut argv = base.to_vec();
@@ -516,6 +528,9 @@ pub fn claude_argv(
         "--append-system-prompt-file".into(),
         files.role.to_string_lossy().into_owned(),
     ]);
+    if !permission_mode.is_empty() && !chooses_mode(base) {
+        argv.extend(["--permission-mode".into(), permission_mode.to_string()]);
+    }
     if let (true, Some(p)) = (fresh, prompt) {
         // "--" so a prompt starting with "-" is not parsed as a flag.
         argv.push("--".into());
@@ -581,7 +596,15 @@ mod tests {
         assert!(is_claude(&s(&["claude"])));
         assert!(!is_claude(&[]));
         let base = s(&["/opt/homebrew/bin/claude", "--model", "x"]);
-        let argv = claude_argv(&base, 2, "api", &files(), Start::New("uuid-1".into()), None);
+        let argv = claude_argv(
+            &base,
+            2,
+            "api",
+            &files(),
+            Start::New("uuid-1".into()),
+            "",
+            None,
+        );
         assert_eq!(&argv[..3], &base[..]);
         assert_eq!(
             &argv[3..],
@@ -600,6 +623,73 @@ mod tests {
         );
     }
 
+    fn mode_after(argv: &[String]) -> Option<&str> {
+        let i = argv.iter().position(|a| a == "--permission-mode")?;
+        argv.get(i + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn permission_mode_is_passed_on_start_and_resume() {
+        let base = s(&["claude"]);
+        for start in [Start::New("u".into()), Start::Resume("u".into())] {
+            let argv = claude_argv(&base, 1, "api", &files(), start, "default", None);
+            assert_eq!(mode_after(&argv), Some("default"), "{argv:?}");
+        }
+        let argv = claude_argv(
+            &base,
+            1,
+            "api",
+            &files(),
+            Start::New("u".into()),
+            "plan",
+            Some("go"),
+        );
+        assert_eq!(mode_after(&argv), Some("plan"));
+        // The prompt stays the last argument, after "--".
+        assert_eq!(&argv[argv.len() - 2..], &s(&["--", "go"])[..]);
+    }
+
+    #[test]
+    fn empty_permission_mode_passes_no_flag() {
+        let argv = claude_argv(
+            &s(&["claude"]),
+            1,
+            "",
+            &files(),
+            Start::New("u".into()),
+            "",
+            None,
+        );
+        assert!(!argv.iter().any(|a| a.starts_with("--permission-mode")));
+    }
+
+    #[test]
+    fn a_command_with_its_own_mode_keeps_it() {
+        for base in [
+            s(&["claude", "--permission-mode", "acceptEdits"]),
+            s(&["claude", "--permission-mode=acceptEdits"]),
+            s(&["claude", "--dangerously-skip-permissions"]),
+        ] {
+            let argv = claude_argv(
+                &base,
+                1,
+                "",
+                &files(),
+                Start::New("u".into()),
+                "default",
+                None,
+            );
+            assert_eq!(
+                argv.iter()
+                    .filter(|a| a.starts_with("--permission-mode"))
+                    .count(),
+                usize::from(base.iter().any(|a| a.starts_with("--permission-mode"))),
+                "{argv:?}"
+            );
+            assert_ne!(mode_after(&argv), Some("default"), "{argv:?}");
+        }
+    }
+
     #[test]
     fn resume_uses_resume_not_session_id() {
         let argv = claude_argv(
@@ -608,6 +698,7 @@ mod tests {
             "api",
             &files(),
             Start::Resume("uuid-9".into()),
+            "",
             None,
         );
         assert!(!argv.contains(&"--session-id".to_string()));
@@ -737,6 +828,7 @@ mod tests {
             "api",
             &files(),
             Start::Resume("u".into()),
+            "",
             None,
         );
         let i = argv.iter().position(|a| a == "--mcp-config").unwrap();
@@ -849,6 +941,7 @@ mod tests {
             "fix the login bug",
             &files(),
             Start::New("u".into()),
+            "",
             None,
         );
         let i = argv.iter().position(|a| a == "--name").unwrap();
@@ -863,6 +956,7 @@ mod tests {
             "api",
             &files(),
             Start::New("u".into()),
+            "",
             Some("do the thing"),
         );
         assert_eq!(argv.last().unwrap(), "do the thing");
@@ -879,6 +973,7 @@ mod tests {
                 "api",
                 &files(),
                 Start::New("u".into()),
+                "",
                 Some(p),
             );
             assert_eq!(argv.last().unwrap(), p);
@@ -890,6 +985,7 @@ mod tests {
             "api",
             &files(),
             Start::New("u".into()),
+            "",
             None,
         );
         assert!(!argv.contains(&"--".to_string()));
@@ -903,6 +999,7 @@ mod tests {
             "api",
             &files(),
             Start::Resume("u".into()),
+            "",
             Some("do the thing"),
         );
         assert!(!argv.contains(&"do the thing".to_string()));

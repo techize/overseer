@@ -144,6 +144,8 @@ pub struct SlotManager {
     /// `session_note` from the config: a fresh start fixes the slot's note
     /// from it in the ledger; a resume keeps the one it had.
     session_note: Option<String>,
+    /// `--permission-mode` for Claude sessions; empty passes none.
+    permission_mode: String,
     /// The program run as `<program> hold <state_dir>` to keep each
     /// session's terminal; `None` runs sessions in the daemon itself.
     holder: Option<PathBuf>,
@@ -267,6 +269,7 @@ impl SlotManager {
             shutting_down: Default::default(),
             restored: Default::default(),
             session_note: None,
+            permission_mode: String::new(),
             holder: None,
             key_locks: Default::default(),
         }
@@ -603,6 +606,13 @@ impl SlotManager {
         self
     }
 
+    /// Starts every Claude session from now on in `mode`; empty passes no
+    /// `--permission-mode`.
+    pub fn with_permission_mode(mut self, mode: String) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
     /// Runs every session started from now on under a holder process,
     /// `<program> hold <state_dir>`. Needs [`SlotManager::with_launch`] for
     /// the state dir; without it sessions run in the daemon.
@@ -755,7 +765,15 @@ impl SlotManager {
             };
             let prompt = first_prompt(&launch.state_dir, id, &how, prompt)
                 .map_err(|e| format!("cannot read {} kickoff: {e}", slot_name(id)))?;
-            argv = claude_argv(&command, id, &label, &files, how, prompt.as_deref());
+            argv = claude_argv(
+                &command,
+                id,
+                &label,
+                &files,
+                how,
+                &self.permission_mode,
+                prompt.as_deref(),
+            );
         }
         let row_label = label.clone();
         let entry_session_id = session_id.clone();

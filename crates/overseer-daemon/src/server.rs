@@ -332,6 +332,7 @@ pub async fn run_until(
     let mut mgr = SlotManager::new(cfg.default_command, events.clone())
         .with_env(env.clone())
         .with_session_note(cfg.settings.session_note.clone())
+        .with_permission_mode(cfg.settings.permission_mode.clone())
         .with_launch(
             cfg.state_dir,
             cfg.hook_program,
