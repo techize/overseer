@@ -351,6 +351,7 @@ pub async fn run_until(
                     keep_in_worktree: cfg.settings.workers_stay_in_worktree,
                     sandbox: cfg.settings.workers_sandbox,
                     sandbox_auto_allow: cfg.settings.workers_sandbox_auto_allow,
+                    unattended: cfg.settings.workers_unattended,
                 },
             },
         );
