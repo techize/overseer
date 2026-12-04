@@ -377,6 +377,14 @@ fn settings_json(overseer_bin: &Path, guard: &Guardrails, slot: SlotId) -> Strin
     if kept_in_worktree(slot, guard) {
         settings["permissions"]["blockWritesOutsideWorkingDirectories"] = true.into();
     }
+    // A worker's sandbox prompts are its own, not inherited from your
+    // settings, so an unattended worker does not ask on every command.
+    if slot != 0 {
+        if guard.sandbox {
+            settings["sandbox"]["enabled"] = true.into();
+        }
+        settings["sandbox"]["autoAllowBashIfSandboxed"] = guard.sandbox_auto_allow.into();
+    }
     if guard.keep_transcripts_days > 0 {
         settings["cleanupPeriodDays"] = guard.keep_transcripts_days.into();
     }
@@ -446,6 +454,10 @@ pub struct Guardrails {
     pub retry_max_wait_mins: u64,
     /// Worker slots get `permissions.blockWritesOutsideWorkingDirectories`.
     pub keep_in_worktree: bool,
+    /// Worker slots get `sandbox.enabled: true`.
+    pub sandbox: bool,
+    /// Every worker slot gets `sandbox.autoAllowBashIfSandboxed` set to this.
+    pub sandbox_auto_allow: bool,
 }
 
 impl Guardrails {
@@ -857,6 +869,7 @@ mod tests {
                 retry_watchdog: true,
                 retry_max_wait_mins: 30,
                 keep_in_worktree: false,
+                ..Guardrails::default()
             },
             ..RoleDirs::default()
         };
@@ -937,6 +950,32 @@ mod tests {
             write_slot_files(&dir, 3, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
         assert!(!block(&json(&f.settings)));
         assert!(f.add_dirs.is_empty());
+    }
+
+    #[test]
+    fn workers_get_their_own_sandbox_settings() {
+        let dir = temp("sandbox");
+        let on = RoleDirs {
+            guardrails: Guardrails {
+                sandbox: true,
+                sandbox_auto_allow: true,
+                ..Guardrails::default()
+            },
+            ..RoleDirs::default()
+        };
+        let f = write_slot_files(&dir, 4, "api", Path::new("/o"), &on, None).unwrap();
+        let v = json(&f.settings);
+        assert_eq!(v["sandbox"]["enabled"], true);
+        assert_eq!(v["sandbox"]["autoAllowBashIfSandboxed"], true);
+        // Off: the sandbox is left to your settings, but its prompt is not.
+        let f =
+            write_slot_files(&dir, 4, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let v = json(&f.settings);
+        assert!(v["sandbox"].get("enabled").is_none());
+        assert_eq!(v["sandbox"]["autoAllowBashIfSandboxed"], false);
+        // The coordinator keeps your settings.
+        let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &on, None).unwrap();
+        assert!(json(&f.settings).get("sandbox").is_none());
     }
 
     #[test]
