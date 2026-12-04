@@ -19,6 +19,12 @@ use crate::osc7501::Status;
 /// An `AskUserQuestion` (seen at `PreToolUse`) is `NeedsYou` with the
 /// question as its reason. It stays until the session moves on: Claude's
 /// own notice for it ("needs your permission") does not replace it.
+///
+/// An MCP server's `Elicitation` (a form or a link) is `NeedsYou` with the
+/// server and its message as the reason, until its `ElicitationResult` or
+/// Claude's `elicitation_complete` notice puts the slot back to Working.
+/// Notices that wait on nothing (`auth_success`, `agent_completed`) change
+/// nothing (#183).
 pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activity> {
     if let (HookKind::PreToolUse, Some(PromptInfo::Question { questions })) = (ev.event, &ev.prompt)
     {
@@ -69,6 +75,36 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
     if ev.event == HookKind::Notification && prev.is_some_and(|p| p.failed) && is_idle_wait(ev) {
         return prev.cloned();
     }
+    let notice = (ev.event == HookKind::Notification).then(|| notice_kind(ev));
+    // A sign-in that worked, a finished side agent, a plugin's message:
+    // news, not a change of state.
+    if notice == Some(Notice::News) {
+        return prev.cloned();
+    }
+    // An MCP server's form or link was answered, declined or dismissed
+    // (#183): the turn goes on.
+    if ev.event == HookKind::ElicitationResult || notice == Some(Notice::WaitOver) {
+        return match prev {
+            Some(p) if p.kind == ActivityKind::NeedsYou && !p.question && !p.failed => {
+                Some(Activity {
+                    kind: ActivityKind::Working,
+                    since: now,
+                    now_doing: None,
+                    reason: None,
+                    idle_wait: false,
+                    question: false,
+                    failed: false,
+                    background: None,
+                })
+            }
+            _ => prev.cloned(),
+        };
+    }
+    // Claude's own notice for a form its `Elicitation` hook already named
+    // says less than the hook did.
+    let named = prev
+        .filter(|p| notice == Some(Notice::Form) && p.kind == ActivityKind::NeedsYou)
+        .and_then(|p| p.reason.clone());
     // These carry a prompt, a tool about to run or one auto mode refused
     // (the session goes on), not a change of state.
     if matches!(
@@ -92,7 +128,18 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
             });
             (ActivityKind::Working, doing, None)
         }
-        HookKind::Notification => (ActivityKind::NeedsYou, None, ev.notification.clone()),
+        HookKind::Notification => (
+            ActivityKind::NeedsYou,
+            None,
+            named.or_else(|| ev.notification.clone()),
+        ),
+        HookKind::Elicitation => (
+            ActivityKind::NeedsYou,
+            None,
+            ev.notification
+                .clone()
+                .or_else(|| Some("An MCP server asks for input".into())),
+        ),
         HookKind::Stop | HookKind::Interrupt | HookKind::SessionStart => {
             (ActivityKind::Idle, None, None)
         }
@@ -101,6 +148,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         | HookKind::PermissionDenied
         | HookKind::SubagentStop
         | HookKind::StopFailure
+        | HookKind::ElicitationResult
         | HookKind::Other => {
             unreachable!("returned above")
         }
@@ -140,7 +188,8 @@ fn left_running(prev: Option<&Activity>, ev: &HookEvent, kind: ActivityKind) -> 
 /// - `working` is Working; its `msg` (what it is doing, or "1 shell still
 ///   running" after the turn) is the now-doing line, else the one before.
 /// - `blocked` is Needs you, with `msg` as the reason. A question keeps the
-///   reason its `AskUserQuestion` hook already gave.
+///   reason its `AskUserQuestion` hook already gave, and a `blocked` with
+///   no `msg` keeps the one an `Elicitation` hook gave.
 /// - `done`, `idle` and `error` are Idle: the turn finished, was cut short
 ///   (Esc fires no `Stop`), or failed.
 /// - `clear`, and any state this version does not know, change nothing:
@@ -173,8 +222,11 @@ pub fn from_status(prev: Option<&Activity>, status: &Status, now: i64) -> Option
         }
         "blocked" => {
             let question = status.kind.as_deref() == Some("question");
+            // A question keeps the reason its hook gave; so does a wait the
+            // state does not describe, such as an MCP server's form.
             let asked = prev
-                .filter(|p| question && p.question && p.kind == ActivityKind::NeedsYou)
+                .filter(|p| p.kind == ActivityKind::NeedsYou && !p.failed)
+                .filter(|p| (question && p.question) || (!question && status.msg.is_none()))
                 .and_then(|p| p.reason.clone());
             let reason = asked.or_else(|| status.msg.clone()).or_else(|| {
                 Some(
@@ -216,7 +268,11 @@ pub fn beside_status(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Optio
         ev.event == HookKind::PostToolUse && prev.is_some_and(|p| p.kind == ActivityKind::Working);
     // The state says `error` but not which one.
     let failed = ev.event == HookKind::StopFailure;
-    if asks || tool_ran || failed {
+    // The state says `blocked` but not which MCP server asks, or what.
+    let form = ev.event == HookKind::Elicitation
+        || (ev.event == HookKind::ElicitationResult
+            && prev.is_some_and(|p| p.kind == ActivityKind::NeedsYou));
+    if asks || tool_ran || failed || form {
         apply(prev, ev, now)
     } else if ev.event == HookKind::Stop {
         // Comes just before its `done`, which keeps it (see `from_status`).
@@ -247,6 +303,30 @@ pub fn after_turn(prev: Option<&Activity>, now: i64) -> Option<Activity> {
             background: None,
         }),
         _ => prev.cloned(),
+    }
+}
+
+/// What a `Notification` means for the slot, by its type (#183).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    /// It waits on you: a permission prompt, a background task's question,
+    /// or a type this build does not know.
+    Waits,
+    /// An MCP server's form or link waits on you.
+    Form,
+    /// An MCP server's form or link was answered or went away.
+    WaitOver,
+    /// It tells you something and waits on nothing.
+    News,
+}
+
+fn notice_kind(ev: &HookEvent) -> Notice {
+    match ev.notification_type.as_deref().unwrap_or("") {
+        "elicitation_dialog" | "elicitation_url_dialog" => Notice::Form,
+        "elicitation_complete" | "elicitation_response" => Notice::WaitOver,
+        "auth_success" | "agent_completed" | "plugin_notification" => Notice::News,
+        t if t.starts_with("quota_auto_resume") => Notice::News,
+        _ => Notice::Waits,
     }
 }
 
@@ -579,6 +659,126 @@ mod tests {
             assert_eq!(from_status(Some(&prev), &s, 9), Some(prev.clone()));
             assert_eq!(from_status(None, &s, 9), None);
         }
+    }
+
+    fn notice(kind: &str, message: &str) -> HookEvent {
+        let mut e = ev(HookKind::Notification);
+        e.notification_type = Some(kind.into());
+        e.notification = Some(message.into());
+        e
+    }
+
+    fn form(text: &str) -> HookEvent {
+        let mut e = ev(HookKind::Elicitation);
+        e.notification = Some(text.into());
+        e
+    }
+
+    #[test]
+    fn an_mcp_form_needs_you_until_it_is_answered() {
+        let working = act(ActivityKind::Working, 10);
+        let asked = apply(Some(&working), &form("demo-api asks: Pick a project"), 20).unwrap();
+        assert_eq!(asked.kind, ActivityKind::NeedsYou);
+        assert_eq!(asked.since, 20);
+        assert_eq!(
+            asked.reason.as_deref(),
+            Some("demo-api asks: Pick a project")
+        );
+        // Claude's own notice for the same form says less: the hook's reason stays.
+        let shown = notice("elicitation_dialog", "MCP server requests input");
+        let still = apply(Some(&asked), &shown, 21).unwrap();
+        assert_eq!(
+            still.reason.as_deref(),
+            Some("demo-api asks: Pick a project")
+        );
+        assert_eq!(still.since, 20);
+        let answered = apply(Some(&still), &ev(HookKind::ElicitationResult), 30).unwrap();
+        assert_eq!(answered.kind, ActivityKind::Working);
+        assert_eq!(answered.reason, None);
+        assert_eq!(answered.since, 30);
+    }
+
+    #[test]
+    fn an_mcp_form_notice_alone_needs_you_and_its_completion_ends_the_wait() {
+        let working = act(ActivityKind::Working, 10);
+        let link = notice(
+            "elicitation_url_dialog",
+            "Open a link to sign in to demo-api",
+        );
+        let waits = apply(Some(&working), &link, 20).unwrap();
+        assert_eq!(waits.kind, ActivityKind::NeedsYou);
+        assert_eq!(
+            waits.reason.as_deref(),
+            Some("Open a link to sign in to demo-api")
+        );
+        for done in ["elicitation_complete", "elicitation_response"] {
+            let back = apply(Some(&waits), &notice(done, "done"), 30).unwrap();
+            assert_eq!(back.kind, ActivityKind::Working, "{done}");
+        }
+    }
+
+    #[test]
+    fn a_background_task_asking_needs_you() {
+        let idle = act(ActivityKind::Idle, 10);
+        let asks = notice("agent_needs_input", "A background agent needs your input");
+        let a = apply(Some(&idle), &asks, 20).unwrap();
+        assert_eq!(a.kind, ActivityKind::NeedsYou);
+        assert_eq!(
+            a.reason.as_deref(),
+            Some("A background agent needs your input")
+        );
+        assert!(!a.idle_wait);
+    }
+
+    #[test]
+    fn news_notices_change_nothing() {
+        let working = act(ActivityKind::Working, 10);
+        for kind in [
+            "auth_success",
+            "agent_completed",
+            "plugin_notification",
+            "quota_auto_resume_scheduled",
+        ] {
+            let a = apply(Some(&working), &notice(kind, "news"), 20).unwrap();
+            assert_eq!(a, working, "{kind}");
+        }
+        assert_eq!(apply(None, &notice("auth_success", "news"), 20), None);
+    }
+
+    #[test]
+    fn an_answer_with_no_wait_changes_nothing() {
+        let working = act(ActivityKind::Working, 10);
+        let a = apply(Some(&working), &ev(HookKind::ElicitationResult), 20).unwrap();
+        assert_eq!(a, working);
+        // A question or an API error is not an MCP form: its answer is elsewhere.
+        let mut failed = act(ActivityKind::NeedsYou, 10);
+        failed.failed = true;
+        let done = notice("elicitation_complete", "done");
+        assert_eq!(apply(Some(&failed), &done, 20).unwrap(), failed);
+    }
+
+    #[test]
+    fn an_mcp_form_beside_status_keeps_its_reason_through_blocked() {
+        let working = act(ActivityKind::Working, 10);
+        let asked = beside_status(Some(&working), &form("demo-api asks: Pick a project"), 20);
+        let asked = asked.unwrap();
+        assert_eq!(asked.kind, ActivityKind::NeedsYou);
+        let blocked = from_status(Some(&asked), &status("blocked", None, None), 21).unwrap();
+        assert_eq!(
+            blocked.reason.as_deref(),
+            Some("demo-api asks: Pick a project")
+        );
+        assert_eq!(blocked.since, 20);
+        // A blocked state with its own words says what it waits for.
+        let said = status("blocked", None, Some("Allow Bash?"));
+        let b = from_status(Some(&asked), &said, 22).unwrap();
+        assert_eq!(b.reason.as_deref(), Some("Allow Bash?"));
+        let answered = beside_status(Some(&blocked), &ev(HookKind::ElicitationResult), 30);
+        assert_eq!(answered.unwrap().kind, ActivityKind::Working);
+        // With no wait, the answer leaves the state to OSC 7501.
+        let idle = act(ActivityKind::Idle, 5);
+        let a = beside_status(Some(&idle), &ev(HookKind::ElicitationResult), 30).unwrap();
+        assert_eq!(a, idle);
     }
 
     #[test]

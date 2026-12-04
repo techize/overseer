@@ -157,6 +157,11 @@ pub enum HookKind {
     /// The turn ended in an API error (a usage limit, sign-in, billing or
     /// server error) instead of a `Stop`; `reason` says which.
     StopFailure,
+    /// An MCP server asks the user for input (a form or a link) through
+    /// Claude Code; `notification` names the server and what it asks.
+    Elicitation,
+    /// The user answered, declined or dismissed an MCP server's request.
+    ElicitationResult,
     /// A hook this build does not know, so a newer hook cannot break an
     /// older daemon.
     #[serde(other)]
