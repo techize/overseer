@@ -48,6 +48,7 @@ use gpui::{
     TouchPhase, UTF16Selection, UnderlineStyle, WeakEntity, Window,
 };
 use overseer_proto::{Client, Request, Response, SlotId, SlotState};
+use overseer_term::prompt::{input_box, InputBox};
 use overseer_term::{
     encode_key, encode_mouse, encode_paste, find_link_span_at, Cell, CellSide, CursorShape,
     GridPos, Key, KeyInput, Link, LinkSpan, MouseButton as TermButton, MouseEvent, MouseInput,
@@ -442,6 +443,17 @@ pub fn route_wheel(
         }
     }
     WheelAction::Scrollback(lines)
+}
+
+/// True for a bare Left arrow on Claude Code's empty prompt, which the view
+/// drops (#186): there it opens Claude Code's own background view, out from
+/// under Overseer's terminal. With text in the box, in a dialog (no box on
+/// screen) or with a modifier, the arrow goes through. `live` is the screen
+/// scrolled to live output.
+fn leaves_the_prompt(ks: &Keystroke, live: &Snapshot) -> bool {
+    let m = &ks.modifiers;
+    let bare = !(m.platform || m.control || m.alt || m.shift || m.function);
+    bare && ks.key == "left" && input_box(live) == InputBox::Empty
 }
 
 /// Maps a named GPUI key to a terminal key.
@@ -1676,6 +1688,16 @@ impl TerminalView {
         let bytes = keystroke_bytes(ks, &self.modes());
         if bytes.is_empty() {
             return;
+        }
+        if ks.key == "left" {
+            let mut bridge = self.shared.bridge.lock().unwrap();
+            bridge.scroll_to_bottom();
+            if leaves_the_prompt(ks, &bridge.snapshot()) {
+                drop(bridge);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         self.send_user_input(&bytes);
         cx.stop_propagation();
@@ -3070,6 +3092,52 @@ mod tests {
 
     fn bytes(k: Keystroke) -> Vec<u8> {
         keystroke_bytes(&k, &TermModes::default())
+    }
+
+    /// Claude Code's screen with its input box holding `typed`, or empty
+    /// with a dim placeholder, or a permission dialog in its place.
+    fn claude_screen(typed: Option<&str>, dialog: bool) -> Snapshot {
+        let mut out = String::from("\u{25cf} Done.\r\n\r\n");
+        out.push_str(&"\u{2500}".repeat(40));
+        out.push_str("\r\n");
+        if dialog {
+            out.push_str(" Allow Bash?\r\n \u{276f} 1. Yes\r\n   2. No\r\n");
+        } else {
+            match typed {
+                Some(t) => out.push_str(&format!("\u{276f} {t}\r\n")),
+                None => out.push_str("\u{276f} \x1b[2mTry \"fix the test\"\x1b[0m\r\n"),
+            }
+            out.push_str(&"\u{2500}".repeat(40));
+            out.push_str("\r\n");
+        }
+        let mut bridge = TermBridge::new(40, 10, 0);
+        bridge.feed(out.as_bytes());
+        bridge.snapshot()
+    }
+
+    #[test]
+    fn a_bare_left_on_an_empty_prompt_is_dropped() {
+        let left = ks("left", None, |_| {});
+        assert!(leaves_the_prompt(&left, &claude_screen(None, false)));
+        // Text in the box, a dialog, another key or a modifier: it goes through.
+        assert!(!leaves_the_prompt(
+            &left,
+            &claude_screen(Some("fix it"), false)
+        ));
+        assert!(!leaves_the_prompt(&left, &claude_screen(None, true)));
+        let empty = claude_screen(None, false);
+        assert!(!leaves_the_prompt(&ks("right", None, |_| {}), &empty));
+        assert!(!leaves_the_prompt(
+            &ks("left", None, |m| m.alt = true),
+            &empty
+        ));
+        assert!(!leaves_the_prompt(
+            &ks("left", None, |m| m.shift = true),
+            &empty
+        ));
+        // No Claude Code prompt on screen at all.
+        let shell = TermBridge::new(40, 10, 0).snapshot();
+        assert!(!leaves_the_prompt(&left, &shell));
     }
 
     #[test]

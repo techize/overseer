@@ -8,6 +8,7 @@ pub mod keys;
 pub mod links;
 pub mod mouse;
 pub mod paste;
+pub mod prompt;
 
 pub use bridge::{
     Cell, CellSide, Cursor, CursorShape, GridPos, Match, Palette, Rgb, Selection, SelectionKind,
