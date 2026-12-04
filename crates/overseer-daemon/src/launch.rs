@@ -324,7 +324,7 @@ fn shell_quote(s: &str) -> String {
 /// How often Claude Code re-runs the status line when nothing changed.
 const STATUS_LINE_EVERY_SECS: u64 = 30;
 
-fn settings_json(overseer_bin: &Path) -> String {
+fn settings_json(overseer_bin: &Path, guard: &Guardrails) -> String {
     let bin = shell_quote(&overseer_bin.to_string_lossy());
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
@@ -349,7 +349,7 @@ fn settings_json(overseer_bin: &Path) -> String {
             .collect();
         hooks.insert(event.into(), entries.into());
     }
-    serde_json::to_string_pretty(&serde_json::json!({
+    let mut settings = serde_json::json!({
         "hooks": hooks,
         "permissions": { "allow": ALLOWED_TOOLS },
         // The card's context, cost, model and rate limits (#182). Claude
@@ -365,8 +365,25 @@ fn settings_json(overseer_bin: &Path) -> String {
         // answer, which stalls the slot. Overseer's slots talk to each other,
         // so they take those messages.
         "crossSessionInbound": "accept",
-    }))
-    .expect("settings serialise")
+    });
+    if guard.keep_transcripts_days > 0 {
+        settings["cleanupPeriodDays"] = guard.keep_transcripts_days.into();
+    }
+    let mut env = serde_json::Map::new();
+    if guard.retry_watchdog {
+        env.insert("CLAUDE_CODE_RETRY_WATCHDOG".into(), "1".into());
+        if guard.retry_max_wait_mins > 0 {
+            let ms = guard.retry_max_wait_mins.saturating_mul(60_000);
+            env.insert(
+                "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS".into(),
+                ms.to_string().into(),
+            );
+        }
+    }
+    if !env.is_empty() {
+        settings["env"] = env.into();
+    }
+    serde_json::to_string_pretty(&settings).expect("settings serialise")
 }
 
 /// The slot's MCP config: `overseer mcp` over stdio, told its slot.
@@ -402,6 +419,45 @@ pub struct RoleDirs {
     /// setting; the slot manager keeps it only when `twg` is on the
     /// session's PATH ([`twg_on_path`]).
     pub twg: bool,
+    /// Claude Code settings Overseer adds to every slot (#185).
+    pub guardrails: Guardrails,
+}
+
+/// Claude Code settings written into every slot's settings file (#185).
+/// The default writes none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Guardrails {
+    /// `cleanupPeriodDays`; 0 writes none.
+    pub keep_transcripts_days: u64,
+    /// Sets `CLAUDE_CODE_RETRY_WATCHDOG=1`.
+    pub retry_watchdog: bool,
+    /// `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS`, in minutes; 0 writes none.
+    pub retry_max_wait_mins: u64,
+}
+
+impl Guardrails {
+    /// With the retention raised to `user_days`, your own Claude settings'
+    /// `cleanupPeriodDays`, when that is longer. A slot's settings win over
+    /// yours and its cleanup sweep removes every project's old transcripts,
+    /// not only its own, so a shorter value would delete yours.
+    pub fn keeping_at_least(self, user_days: Option<u64>) -> Self {
+        Guardrails {
+            keep_transcripts_days: match self.keep_transcripts_days {
+                0 => 0,
+                days => days.max(user_days.unwrap_or(0)),
+            },
+            ..self
+        }
+    }
+}
+
+/// `cleanupPeriodDays` from your own Claude settings (`settings.json` in
+/// `CLAUDE_CONFIG_DIR`, else `~/.claude`), if it sets one.
+pub fn user_cleanup_days(env: &[(OsString, OsString)]) -> Option<u64> {
+    let projects = claude_projects_dir(env)?;
+    let text = std::fs::read_to_string(projects.parent()?.join("settings.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("cleanupPeriodDays")?.as_u64()
 }
 
 impl Default for RoleDirs {
@@ -414,6 +470,7 @@ impl Default for RoleDirs {
             current_session: PathBuf::from("~/.claude/CURRENT_SESSION.md"),
             user: "you".into(),
             twg: false,
+            guardrails: Guardrails::default(),
         }
     }
 }
@@ -534,7 +591,10 @@ pub fn write_slot_files(
         role: dir.join("role.md"),
         mcp: dir.join("mcp.json"),
     };
-    std::fs::write(&files.settings, settings_json(overseer_bin))?;
+    std::fs::write(
+        &files.settings,
+        settings_json(overseer_bin, &dirs.guardrails),
+    )?;
     std::fs::write(&files.mcp, mcp_json(overseer_bin, slot))?;
     std::fs::write(&files.role, role_text)?;
     Ok(files)
@@ -762,6 +822,86 @@ mod tests {
 
     fn json(path: &Path) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn guardrails_go_into_the_slot_settings() {
+        let dir = temp("guardrails");
+        let dirs = RoleDirs {
+            guardrails: Guardrails {
+                keep_transcripts_days: 3650,
+                retry_watchdog: true,
+                retry_max_wait_mins: 30,
+            },
+            ..RoleDirs::default()
+        };
+        let f = write_slot_files(&dir, 2, "api", Path::new("/o"), &dirs, None).unwrap();
+        let v = json(&f.settings);
+        assert_eq!(v["cleanupPeriodDays"], 3650);
+        assert_eq!(v["env"]["CLAUDE_CODE_RETRY_WATCHDOG"], "1");
+        assert_eq!(
+            v["env"]["CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS"],
+            "1800000"
+        );
+        // No limit: the watchdog alone.
+        let dirs = RoleDirs {
+            guardrails: Guardrails {
+                retry_max_wait_mins: 0,
+                ..dirs.guardrails
+            },
+            ..dirs
+        };
+        let f = write_slot_files(&dir, 2, "api", Path::new("/o"), &dirs, None).unwrap();
+        let v = json(&f.settings);
+        assert_eq!(v["env"]["CLAUDE_CODE_RETRY_WATCHDOG"], "1");
+        assert!(v["env"]
+            .get("CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS")
+            .is_none());
+        // All off: none of them, and no env at all.
+        let f =
+            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let v = json(&f.settings);
+        assert!(v.get("cleanupPeriodDays").is_none());
+        assert!(v.get("env").is_none());
+    }
+
+    #[test]
+    fn retention_is_never_shorter_than_your_own() {
+        let g = Guardrails {
+            keep_transcripts_days: 3650,
+            ..Guardrails::default()
+        };
+        assert_eq!(g.keeping_at_least(None).keep_transcripts_days, 3650);
+        assert_eq!(g.keeping_at_least(Some(30)).keep_transcripts_days, 3650);
+        assert_eq!(g.keeping_at_least(Some(9999)).keep_transcripts_days, 9999);
+        // Off stays off: your own setting applies.
+        let off = Guardrails::default();
+        assert_eq!(off.keeping_at_least(Some(9999)).keep_transcripts_days, 0);
+    }
+
+    #[test]
+    fn user_cleanup_days_reads_your_claude_settings() {
+        let home = temp("user-cleanup");
+        let claude = home.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let env = vec![(OsString::from("HOME"), home.clone().into_os_string())];
+        assert_eq!(user_cleanup_days(&env), None, "no settings file");
+        std::fs::write(claude.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+        assert_eq!(user_cleanup_days(&env), None, "no key");
+        std::fs::write(
+            claude.join("settings.json"),
+            r#"{"cleanupPeriodDays": 400}"#,
+        )
+        .unwrap();
+        assert_eq!(user_cleanup_days(&env), Some(400));
+        // CLAUDE_CONFIG_DIR wins over HOME.
+        let other = temp("user-cleanup-config");
+        std::fs::write(other.join("settings.json"), r#"{"cleanupPeriodDays": 90}"#).unwrap();
+        let env = vec![
+            (OsString::from("HOME"), home.into_os_string()),
+            (OsString::from("CLAUDE_CONFIG_DIR"), other.into_os_string()),
+        ];
+        assert_eq!(user_cleanup_days(&env), Some(90));
     }
 
     #[test]

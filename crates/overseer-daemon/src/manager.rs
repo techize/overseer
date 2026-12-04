@@ -20,7 +20,7 @@ use crate::holder::{
 };
 use crate::launch::{
     claude_argv, claude_projects_dir, first_prompt, has_transcript, is_claude, twg_on_path,
-    write_slot_files, RoleDirs, Start,
+    user_cleanup_days, write_slot_files, RoleDirs, Start,
 };
 use crate::ledger::{Ledger, SessionRow};
 use crate::slot::{spawn_spec, Attached, Slot, StatusTx};
@@ -832,6 +832,10 @@ impl SlotManager {
         if let Some(launch) = self.launch.as_ref().filter(|_| is_claude(&command)) {
             let dirs = RoleDirs {
                 twg: launch.dirs.twg && twg_on_path(&env),
+                guardrails: launch
+                    .dirs
+                    .guardrails
+                    .keeping_at_least(user_cleanup_days(&env)),
                 ..launch.dirs.clone()
             };
             let files = write_slot_files(

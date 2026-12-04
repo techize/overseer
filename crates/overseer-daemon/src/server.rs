@@ -344,6 +344,11 @@ pub async fn run_until(
                 current_session: cfg.settings.current_session.clone(),
                 user: cfg.settings.user().to_string(),
                 twg: cfg.settings.twg,
+                guardrails: crate::launch::Guardrails {
+                    keep_transcripts_days: cfg.settings.keep_transcripts_days,
+                    retry_watchdog: cfg.settings.retry_watchdog,
+                    retry_max_wait_mins: cfg.settings.retry_max_wait_mins,
+                },
             },
         );
     if let Some(program) = holder_program {
