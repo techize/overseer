@@ -50,6 +50,8 @@ fn kind(name: &str) -> Option<HookKind> {
         "Interrupt" => HookKind::Interrupt,
         "PermissionDenied" => HookKind::PermissionDenied,
         "StopFailure" => HookKind::StopFailure,
+        "Elicitation" => HookKind::Elicitation,
+        "ElicitationResult" => HookKind::ElicitationResult,
         _ => return None,
     })
 }
@@ -162,7 +164,14 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
             HookKind::Stop => still_running(&json),
             _ => json.get("tool_input").and_then(detail),
         },
-        notification: text("message"),
+        notification: match event {
+            HookKind::Elicitation => Some(elicitation_text(
+                text("mcp_server_name").as_deref(),
+                text("message").as_deref(),
+                text("mode").as_deref(),
+            )),
+            _ => text("message"),
+        },
         tool_use_id: text("tool_use_id"),
         notification_type: text("notification_type"),
         run: std::env::var("OVERSEER_RUN").ok(),
@@ -190,6 +199,24 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         .map(|r| one_line(&r, REASON_MAX)),
         prompt: prompt_of(event_name, &json),
     })
+}
+
+/// What an MCP server's `Elicitation` asks of the user, in one line:
+/// `demo-api asks: Pick a project`, or `demo-api asks you to open a link`
+/// when it sends a URL and no message.
+pub fn elicitation_text(server: Option<&str>, message: Option<&str>, mode: Option<&str>) -> String {
+    let server = server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("An MCP server");
+    match message
+        .map(|m| one_line(m, REASON_MAX))
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => format!("{server} asks: {m}"),
+        None if mode == Some("url") => format!("{server} asks you to open a link"),
+        None => format!("{server} asks for input"),
+    }
 }
 
 /// What a `Stop` leaves running or scheduled (#183), from its
@@ -995,6 +1022,40 @@ mod tests {
         let ev = parse_hook("Stop", "S1", b"").unwrap();
         assert_eq!(ev.event, HookKind::Stop);
         assert_eq!(ev.session_id, None);
+    }
+
+    #[test]
+    fn an_elicitation_names_its_server_and_what_it_asks() {
+        let json = serde_json::json!({
+            "session_id": "sid-1",
+            "mcp_server_name": "demo-api",
+            "message": "Pick a project\nfrom the list",
+            "mode": "form",
+            "elicitation_id": "e1",
+            "requested_schema": {"type": "object"}
+        })
+        .to_string();
+        let ev = parse_hook("Elicitation", "S2", json.as_bytes()).unwrap();
+        assert_eq!(ev.event, HookKind::Elicitation);
+        assert_eq!(
+            ev.notification.as_deref(),
+            Some("demo-api asks: Pick a project")
+        );
+        let result = br#"{"mcp_server_name":"demo-api","action":"accept","mode":"form"}"#;
+        let ev = parse_hook("ElicitationResult", "S2", result).unwrap();
+        assert_eq!(ev.event, HookKind::ElicitationResult);
+    }
+
+    #[test]
+    fn elicitation_text_without_a_message() {
+        assert_eq!(
+            elicitation_text(Some("demo-api"), None, Some("url")),
+            "demo-api asks you to open a link"
+        );
+        assert_eq!(
+            elicitation_text(Some(" "), Some("  "), Some("form")),
+            "An MCP server asks for input"
+        );
     }
 
     #[test]
