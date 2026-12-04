@@ -1439,6 +1439,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         let c = &columns(&v, now)[3].cards[0];
         let m = hover_model(c, &slots, &v, now);

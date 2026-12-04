@@ -582,6 +582,7 @@ mod tests {
             idle_wait,
             question: false,
             failed: false,
+            background: None,
         }
     }
 
