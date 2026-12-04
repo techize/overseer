@@ -713,6 +713,7 @@ mod tests {
                 reason: None,
                 idle_wait: false,
                 question: false,
+                failed: false,
             }),
             session_note: None,
             held: false,
@@ -936,6 +937,7 @@ mod tests {
             reason: Some("Claude asks whether to trust this folder".into()),
             idle_wait,
             question: false,
+            failed: false,
         }
     }
 
@@ -998,6 +1000,7 @@ mod tests {
             reason: None,
             idle_wait: false,
             question: false,
+            failed: false,
         };
         let mut c = Conv::new(2);
         assert!(!c.can_stop(false));

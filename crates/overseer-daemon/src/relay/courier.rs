@@ -581,6 +581,7 @@ mod tests {
             reason: None,
             idle_wait,
             question: false,
+            failed: false,
         }
     }
 

@@ -49,6 +49,7 @@ fn kind(name: &str) -> Option<HookKind> {
         "SubagentStop" => HookKind::SubagentStop,
         "Interrupt" => HookKind::Interrupt,
         "PermissionDenied" => HookKind::PermissionDenied,
+        "StopFailure" => HookKind::StopFailure,
         _ => return None,
     })
 }
@@ -175,12 +176,39 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         interrupt_source: (event == HookKind::Interrupt)
             .then(|| text("source"))
             .flatten(),
-        reason: (event == HookKind::PermissionDenied)
-            .then(|| text("reason"))
-            .flatten()
-            .map(|r| one_line(&r, REASON_MAX)),
+        reason: match event {
+            HookKind::PermissionDenied => text("reason"),
+            HookKind::StopFailure => Some(failure_text(
+                text("error").as_deref(),
+                text("error_details").as_deref(),
+            )),
+            _ => None,
+        }
+        .map(|r| one_line(&r, REASON_MAX)),
         prompt: prompt_of(event_name, &json),
     })
+}
+
+/// What a `StopFailure`'s `error` means, as a person reads it, with its
+/// details: `API error: usage limit reached (429 Too Many Requests)`.
+pub fn failure_text(error: Option<&str>, details: Option<&str>) -> String {
+    let what = match error.unwrap_or("unknown") {
+        "rate_limit" => "usage limit reached",
+        "authentication_failed" => "not signed in",
+        "oauth_org_not_allowed" => "organization not allowed",
+        "account_on_hold" => "account on hold",
+        "billing_error" => "billing problem",
+        "invalid_request" => "invalid request",
+        "model_not_found" => "model not found",
+        "server_error" => "API server error",
+        "max_output_tokens" => "reply hit the output limit",
+        "cloud_credential_error" => "cloud credentials failed",
+        _ => "unknown",
+    };
+    match details.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => format!("API error: {what} ({d})"),
+        None => format!("API error: {what}"),
+    }
 }
 
 /// The check for a `PreToolUse` event, or `None` when the daemon need not
@@ -932,5 +960,28 @@ mod tests {
         let ev = parse_hook("Stop", "S1", b"").unwrap();
         assert_eq!(ev.event, HookKind::Stop);
         assert_eq!(ev.session_id, None);
+    }
+
+    #[test]
+    fn a_stop_failure_carries_its_error_in_words() {
+        let json = serde_json::json!({
+            "session_id": "sid-1",
+            "error": "rate_limit",
+            "error_details": "429 Too Many Requests",
+            "last_assistant_message": "API Error: Rate limit reached"
+        })
+        .to_string();
+        let ev = parse_hook("StopFailure", "S4", json.as_bytes()).unwrap();
+        assert_eq!(ev.event, HookKind::StopFailure);
+        assert_eq!(
+            ev.reason.as_deref(),
+            Some("API error: usage limit reached (429 Too Many Requests)")
+        );
+        assert_eq!(
+            failure_text(Some("server_error"), Some(" ")),
+            "API error: API server error"
+        );
+        assert_eq!(failure_text(Some("brand_new"), None), "API error: unknown");
+        assert_eq!(failure_text(None, None), "API error: unknown");
     }
 }

@@ -589,6 +589,7 @@ mod tests {
                 reason: reason.map(String::from),
                 idle_wait: false,
                 question: false,
+                failed: false,
             }),
             session_note: None,
             held: false,

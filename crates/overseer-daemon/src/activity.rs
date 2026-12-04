@@ -41,10 +41,30 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
                 reason: Some(reason),
                 idle_wait: false,
                 question: true,
+                failed: false,
             });
         }
     }
     if ev.event == HookKind::Notification && prev.is_some_and(|p| p.question) {
+        return prev.cloned();
+    }
+    // An API error ended the turn (#183): it needs you until the next turn,
+    // and Claude's idle notice a minute later does not hide it.
+    if ev.event == HookKind::StopFailure {
+        return Some(Activity {
+            kind: ActivityKind::NeedsYou,
+            since: match prev {
+                Some(p) if p.failed => p.since,
+                _ => now,
+            },
+            now_doing: None,
+            reason: ev.reason.clone().or_else(|| Some("API error".into())),
+            idle_wait: false,
+            question: false,
+            failed: true,
+        });
+    }
+    if ev.event == HookKind::Notification && prev.is_some_and(|p| p.failed) && is_idle_wait(ev) {
         return prev.cloned();
     }
     // These carry a prompt, a tool about to run or one auto mode refused
@@ -78,6 +98,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         | HookKind::PermissionRequest
         | HookKind::PermissionDenied
         | HookKind::SubagentStop
+        | HookKind::StopFailure
         | HookKind::Other => {
             unreachable!("returned above")
         }
@@ -93,6 +114,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         reason,
         idle_wait,
         question: false,
+        failed: false,
     })
 }
 
@@ -121,6 +143,7 @@ pub fn from_status(prev: Option<&Activity>, status: &Status, now: i64) -> Option
         reason: None,
         idle_wait: false,
         question: false,
+        failed: false,
     };
     match status.state.as_str() {
         "working" => {
@@ -153,6 +176,8 @@ pub fn from_status(prev: Option<&Activity>, status: &Status, now: i64) -> Option
                 ..quiet(ActivityKind::NeedsYou)
             })
         }
+        // Its StopFailure hook may have come first and says which error.
+        "error" if prev.is_some_and(|p| p.failed) => prev.cloned(),
         "done" | "idle" | "error" => Some(quiet(ActivityKind::Idle)),
         _ => prev.cloned(),
     }
@@ -169,7 +194,9 @@ pub fn beside_status(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Optio
     );
     let tool_ran =
         ev.event == HookKind::PostToolUse && prev.is_some_and(|p| p.kind == ActivityKind::Working);
-    if asks || tool_ran {
+    // The state says `error` but not which one.
+    let failed = ev.event == HookKind::StopFailure;
+    if asks || tool_ran || failed {
         apply(prev, ev, now)
     } else {
         prev.cloned()
@@ -190,6 +217,7 @@ pub fn after_turn(prev: Option<&Activity>, now: i64) -> Option<Activity> {
             reason: None,
             idle_wait: false,
             question: false,
+            failed: false,
         }),
         _ => prev.cloned(),
     }
@@ -243,6 +271,7 @@ mod tests {
             reason: None,
             idle_wait: false,
             question: false,
+            failed: false,
         }
     }
 
@@ -548,5 +577,37 @@ mod tests {
         let a = beside_status(Some(&working), &asking(&["Which?"]), 9).unwrap();
         assert!(a.question);
         assert_eq!(a.kind, ActivityKind::NeedsYou);
+    }
+
+    #[test]
+    fn an_api_error_needs_you_until_the_next_turn() {
+        let working = act(ActivityKind::Working, 3);
+        let mut fail = ev(HookKind::StopFailure);
+        fail.reason = Some("API error: usage limit reached".into());
+        let a = apply(Some(&working), &fail, 9).unwrap();
+        assert_eq!(a.kind, ActivityKind::NeedsYou);
+        assert!(a.failed);
+        assert_eq!(a.reason.as_deref(), Some("API error: usage limit reached"));
+        let mut idle = ev(HookKind::Notification);
+        idle.notification_type = Some("idle_prompt".into());
+        assert_eq!(apply(Some(&a), &idle, 70), Some(a.clone()));
+        let next = apply(Some(&a), &ev(HookKind::UserPromptSubmit), 80).unwrap();
+        assert_eq!(next, act(ActivityKind::Working, 80));
+        // Over OSC 7501 the hook still says which error, in either order.
+        assert_eq!(beside_status(Some(&working), &fail, 9), Some(a.clone()));
+        assert_eq!(
+            from_status(Some(&a), &status("error", None, None), 9),
+            Some(a.clone())
+        );
+        let after = from_status(Some(&working), &status("error", None, None), 9).unwrap();
+        assert_eq!(
+            beside_status(Some(&after), &fail, 9).unwrap().reason,
+            a.reason
+        );
+        assert!(
+            !from_status(Some(&a), &status("working", None, None), 9)
+                .unwrap()
+                .failed
+        );
     }
 }
