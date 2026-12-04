@@ -43,6 +43,10 @@ pub struct Config {
     /// Minutes each request may spend waiting out 429 and 529 errors under
     /// the retry watchdog; 0 is no limit.
     pub retry_max_wait_mins: u64,
+    /// Worker slots (S1 to S6) refuse file edits outside their working
+    /// folder, a ticket's worktree (#185). The notes folder stays writable
+    /// while the notes writer is on. Shell commands are not limited.
+    pub workers_stay_in_worktree: bool,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -178,6 +182,7 @@ impl Default for Config {
             keep_transcripts_days: 3650,
             retry_watchdog: true,
             retry_max_wait_mins: 30,
+            workers_stay_in_worktree: false,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,

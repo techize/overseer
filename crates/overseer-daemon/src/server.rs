@@ -348,6 +348,7 @@ pub async fn run_until(
                     keep_transcripts_days: cfg.settings.keep_transcripts_days,
                     retry_watchdog: cfg.settings.retry_watchdog,
                     retry_max_wait_mins: cfg.settings.retry_max_wait_mins,
+                    keep_in_worktree: cfg.settings.workers_stay_in_worktree,
                 },
             },
         );
