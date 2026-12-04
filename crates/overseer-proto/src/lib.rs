@@ -22,14 +22,14 @@ pub use frame::{
 pub use msg::{
     age_text, owned_by_message, owner_in_refusal, running_sessions_count, running_sessions_text,
     slot_name, Activity, ActivityKind, Approvals, AttentionItem, AttentionKind, AttentionView,
-    BashCheck, BoardView, BrainRun, BrainView, BuildState, ChildBead, Claim, ClaimKind, CoordView,
-    DaemonInfo, DayDraft, DayProblem, DayRow, DayStretch, DayView, EnvName, EpicHours, Event,
-    HookEvent, HookKind, ItemDetail, ItemKind, LockView, NotesRemote, Notice, Plan, PlanDecision,
-    PlanRecord, PlanSlot, PlanState, PlanTarget, PlanWorktree, PullRequest, QueueEntry, QueueState,
-    RanCommand, ReentryCard, RefusedBy, RefusedCall, Relay, RelayKind, RelayState, Report,
-    ReportKind, Request, Response, SelfReport, Sender, SideRemark, SlotId, SlotInfo, SlotState,
-    SourceStatus, Span, SpanKind, SprintDay, Stage, Stamped, StartDraft, Summary, TicketMinutes,
-    TokenKind, Wait, WorkItem, WorkView, WriteCheck, CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF,
-    UNKNOWN_STATUS,
+    BashCheck, BoardView, BrainRun, BrainView, BuildState, ChildBead, Claim, ClaimKind, Compaction,
+    CoordView, DaemonInfo, DayDraft, DayProblem, DayRow, DayStretch, DayView, EnvName, EpicHours,
+    Event, HookEvent, HookKind, ItemDetail, ItemKind, LockView, NotesRemote, Notice, Plan,
+    PlanDecision, PlanRecord, PlanSlot, PlanState, PlanTarget, PlanWorktree, PullRequest,
+    QueueEntry, QueueState, RanCommand, ReentryCard, RefusedBy, RefusedCall, Relay, RelayKind,
+    RelayState, Report, ReportKind, Request, Response, SelfReport, Sender, SideRemark, SlotId,
+    SlotInfo, SlotState, SourceStatus, Span, SpanKind, SprintDay, Stage, Stamped, StartDraft,
+    Summary, TicketMinutes, TokenKind, Wait, WorkItem, WorkView, WriteCheck, CHECK_ENV,
+    EVENT_TYPES, JIRA_OFF, PRS_OFF, UNKNOWN_STATUS,
 };
 pub use usage::{Limit, Usage};

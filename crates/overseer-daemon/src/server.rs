@@ -2207,6 +2207,10 @@ fn state_hook_line(ev: &HookEvent) -> Option<String> {
             "PermissionRequest {}",
             ev.tool.as_deref().unwrap_or("unknown")
         )),
+        K::PostCompact => Some(format!(
+            "PostCompact {}",
+            ev.detail.as_deref().unwrap_or("unknown")
+        )),
         K::PreToolUse if ev.tool.as_deref() == Some("AskUserQuestion") => {
             Some("PreToolUse AskUserQuestion".into())
         }

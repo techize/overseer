@@ -106,13 +106,14 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         .filter(|p| notice == Some(Notice::Form) && p.kind == ActivityKind::NeedsYou)
         .and_then(|p| p.reason.clone());
     // These carry a prompt, a tool about to run or one auto mode refused
-    // (the session goes on), not a change of state.
+    // (the session goes on), or a compaction, not a change of state.
     if matches!(
         ev.event,
         HookKind::PreToolUse
             | HookKind::PermissionRequest
             | HookKind::PermissionDenied
             | HookKind::SubagentStop
+            | HookKind::PostCompact
             | HookKind::Other
     ) {
         return prev.cloned();
@@ -149,6 +150,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         | HookKind::SubagentStop
         | HookKind::StopFailure
         | HookKind::ElicitationResult
+        | HookKind::PostCompact
         | HookKind::Other => {
             unreachable!("returned above")
         }

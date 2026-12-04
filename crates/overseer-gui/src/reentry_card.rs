@@ -42,6 +42,9 @@ pub enum CardLine {
     Applied(String),
     /// The calls refused since the look, each with who refused it.
     Refused(String),
+    /// When the conversation was compacted since the look, and how. The
+    /// session holds only a summary of what came before.
+    Compacted(String),
     /// A side agent's last words: its kind and what it said, quoted.
     SideAgent {
         agent: String,
@@ -113,6 +116,11 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
         let refused: Vec<String> = card.refused.iter().map(refused_text).collect();
         lines.push(CardLine::Refused(refused.join(", ")));
     }
+    if !card.compacted.is_empty() {
+        lines.push(CardLine::Compacted(overseer_proto::Compaction::list_text(
+            &card.compacted,
+        )));
+    }
     for r in &card.remarks {
         lines.push(CardLine::SideAgent {
             agent: r.agent.clone(),
@@ -130,6 +138,7 @@ pub fn card_lines(card: &ReentryCard, _now: i64) -> Vec<CardLine> {
                         | CardLine::Touched(_)
                         | CardLine::Applied(_)
                         | CardLine::Refused(_)
+                        | CardLine::Compacted(_)
                         | CardLine::SideAgent { .. }
                 )
             })
@@ -278,6 +287,7 @@ pub(crate) fn render_card(
                 CardLine::Touched(t) => fact("touched", t, wrap),
                 CardLine::Applied(t) => fact("applied", t, wrap),
                 CardLine::Refused(t) => fact("refused", t, wrap),
+                CardLine::Compacted(t) => fact("compacted", t, wrap),
                 CardLine::SideAgent { agent, text } => {
                     fact("side agent", format!("{agent}: \"{text}\""), wrap)
                 }
@@ -528,6 +538,7 @@ mod tests {
             applied: vec![],
             remarks: vec![],
             refused: Vec::new(),
+            compacted: Vec::new(),
             version_note: None,
             self_report: Some(SelfReport {
                 text: "UAT values done, syncing to verify".into(),
@@ -651,6 +662,7 @@ mod tests {
             applied: vec!["git push origin demo-1".into()],
             remarks: vec![],
             refused: Vec::new(),
+            compacted: Vec::new(),
             version_note: None,
             self_report: None,
             haiku: None,
@@ -658,6 +670,50 @@ mod tests {
         let lines = card_lines(&c, 0);
         assert!(matches!(lines[0], CardLine::Since(_)));
         assert_eq!(lines[1], CardLine::Applied("git push origin demo-1".into()));
+    }
+
+    #[test]
+    fn compactions_show_after_refusals_and_before_the_side_agents() {
+        use overseer_proto::Compaction;
+        let mut c = demo();
+        c.compacted = vec![
+            Compaction {
+                at: 100,
+                auto: true,
+            },
+            Compaction {
+                at: 200,
+                auto: false,
+            },
+        ];
+        c.remarks = vec![SideRemark {
+            agent: "reviewer".into(),
+            text: "ok".into(),
+            at: 3,
+        }];
+        let lines = card_lines(&c, 0);
+        let i = lines
+            .iter()
+            .position(|l| matches!(l, CardLine::Compacted(_)))
+            .unwrap();
+        assert_eq!(
+            lines[i],
+            CardLine::Compacted(format!(
+                "{} automatically, {} on /compact",
+                local_hhmm(100),
+                local_hhmm(200)
+            ))
+        );
+        assert!(matches!(lines[i + 1], CardLine::SideAgent { .. }));
+        // A compaction alone still gets the since header.
+        let mut alone = demo();
+        alone.edited.clear();
+        alone.ran.clear();
+        alone.haiku = None;
+        alone.self_report = None;
+        alone.compacted = c.compacted.clone();
+        let lines = card_lines(&alone, 0);
+        assert!(matches!(lines[0], CardLine::Since(_)), "{lines:?}");
     }
 
     #[test]
@@ -763,6 +819,7 @@ mod tests {
             applied: vec![],
             remarks: c.remarks.clone(),
             refused: Vec::new(),
+            compacted: Vec::new(),
             version_note: None,
             self_report: None,
             haiku: None,
@@ -850,6 +907,7 @@ mod tests {
             applied: vec![],
             remarks: vec![],
             refused: Vec::new(),
+            compacted: Vec::new(),
             version_note: None,
             self_report: None,
             haiku: None,

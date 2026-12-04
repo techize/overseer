@@ -497,6 +497,7 @@ mod tests {
             applied: vec![],
             remarks: vec![],
             refused: Vec::new(),
+            compacted: Vec::new(),
             version_note: None,
             self_report: Some(SelfReport {
                 text: "uat values done".into(),

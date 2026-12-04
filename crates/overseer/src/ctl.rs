@@ -432,6 +432,12 @@ pub fn card_text(slot: SlotId, card: Option<&ReentryCard>) -> Vec<String> {
     for a in &c.applied {
         out.push(format!("  applied: {a}"));
     }
+    if !c.compacted.is_empty() {
+        out.push(format!(
+            "  compacted: {}",
+            overseer_proto::Compaction::list_text(&c.compacted)
+        ));
+    }
     for r in &c.remarks {
         out.push(format!(
             "  side agent {} ({}): \"{}\"",
@@ -2545,6 +2551,7 @@ mod tests {
                 at: 1_000_050,
             }],
             refused: Vec::new(),
+            compacted: Vec::new(),
             version_note: None,
             self_report: Some(SelfReport {
                 text: "UAT values done\n".into(),
