@@ -32,6 +32,17 @@ pub struct Config {
     /// in a mode Overseer chose rather than whatever Claude Code defaults
     /// to. Empty passes no flag.
     pub permission_mode: String,
+    /// Days Claude Code keeps session transcripts, written into every slot's
+    /// settings as `cleanupPeriodDays` so ended slots stay resumable (#185).
+    /// Never lower than your own Claude settings' value; 0 leaves it to them.
+    pub keep_transcripts_days: u64,
+    /// Sets `CLAUDE_CODE_RETRY_WATCHDOG` in every slot, so a slot keeps
+    /// retrying rate limit (429) and overload (529) errors only up to
+    /// `retry_max_wait_mins`, then ends the turn with an error you can see.
+    pub retry_watchdog: bool,
+    /// Minutes each request may spend waiting out 429 and 529 errors under
+    /// the retry watchdog; 0 is no limit.
+    pub retry_max_wait_mins: u64,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -164,6 +175,9 @@ impl Default for Config {
             twg: true,
             reentry_haiku: true,
             permission_mode: "default".to_string(),
+            keep_transcripts_days: 3650,
+            retry_watchdog: true,
+            retry_max_wait_mins: 30,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,

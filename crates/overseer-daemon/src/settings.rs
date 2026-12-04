@@ -237,6 +237,30 @@ pub const CATALOGUE: &[Spec] = &[
          own mode keeps it.",
         |c| text(&c.permission_mode),
     ),
+    daemon_note(
+        "keep_transcripts_days",
+        SESSIONS,
+        SettingKind::Int { min: 0, max: 36500 },
+        "Days Claude Code keeps every slot's transcripts, so an ended slot stays resumable. \
+         Never lower than your own Claude settings; 0 leaves it to them.",
+        |c| int(c.keep_transcripts_days),
+    ),
+    daemon_note(
+        "retry_watchdog",
+        SESSIONS,
+        SettingKind::Bool,
+        "Slots retry rate limit and overload errors only up to the wait below, then stop \
+         with an error on the card instead of waiting silently.",
+        |c| SettingValue::Bool(c.retry_watchdog),
+    ),
+    daemon_note(
+        "retry_max_wait_mins",
+        SESSIONS,
+        SettingKind::Int { min: 0, max: 1440 },
+        "Minutes a slot's request may wait out rate limit and overload errors under the \
+         retry watchdog; 0 is no limit.",
+        |c| int(c.retry_max_wait_mins),
+    ),
     daemon(
         "sprint_name",
         SPRINT,
