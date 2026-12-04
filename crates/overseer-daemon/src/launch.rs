@@ -379,6 +379,9 @@ fn settings_json(overseer_bin: &Path, guard: &Guardrails, slot: SlotId) -> Strin
     }
     // A worker's sandbox prompts are its own, not inherited from your
     // settings, so an unattended worker does not ask on every command.
+    if slot != 0 && guard.unattended {
+        settings["permissions"]["denyInsteadOfPrompting"] = true.into();
+    }
     if slot != 0 {
         if guard.sandbox {
             settings["sandbox"]["enabled"] = true.into();
@@ -458,6 +461,8 @@ pub struct Guardrails {
     pub sandbox: bool,
     /// Every worker slot gets `sandbox.autoAllowBashIfSandboxed` set to this.
     pub sandbox_auto_allow: bool,
+    /// Worker slots get `permissions.denyInsteadOfPrompting: true`.
+    pub unattended: bool,
 }
 
 impl Guardrails {
@@ -976,6 +981,32 @@ mod tests {
         // The coordinator keeps your settings.
         let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &on, None).unwrap();
         assert!(json(&f.settings).get("sandbox").is_none());
+    }
+
+    #[test]
+    fn unattended_workers_are_denied_instead_of_asked() {
+        let dir = temp("unattended");
+        let on = RoleDirs {
+            guardrails: Guardrails {
+                unattended: true,
+                ..Guardrails::default()
+            },
+            ..RoleDirs::default()
+        };
+        let deny = |slot| {
+            let f = write_slot_files(&dir, slot, "api", Path::new("/o"), &on, None).unwrap();
+            json(&f.settings)["permissions"]["denyInsteadOfPrompting"] == true
+        };
+        assert!(deny(5));
+        assert!(!deny(0), "the coordinator still asks");
+        let f =
+            write_slot_files(&dir, 5, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        assert!(json(&f.settings)["permissions"]
+            .get("denyInsteadOfPrompting")
+            .is_none());
+        // Overseer's own tools stay allowed beside it.
+        let f = write_slot_files(&dir, 5, "api", Path::new("/o"), &on, None).unwrap();
+        assert!(json(&f.settings)["permissions"]["allow"].is_array());
     }
 
     #[test]
