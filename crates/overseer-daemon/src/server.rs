@@ -349,6 +349,8 @@ pub async fn run_until(
                     retry_watchdog: cfg.settings.retry_watchdog,
                     retry_max_wait_mins: cfg.settings.retry_max_wait_mins,
                     keep_in_worktree: cfg.settings.workers_stay_in_worktree,
+                    sandbox: cfg.settings.workers_sandbox,
+                    sandbox_auto_allow: cfg.settings.workers_sandbox_auto_allow,
                 },
             },
         );

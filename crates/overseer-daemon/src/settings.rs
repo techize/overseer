@@ -270,6 +270,23 @@ pub const CATALOGUE: &[Spec] = &[
          commands are not limited. Needs Claude Code 2.1.314 or later.",
         |c| SettingValue::Bool(c.workers_stay_in_worktree),
     ),
+    daemon_note(
+        "workers_sandbox",
+        SESSIONS,
+        SettingKind::Bool,
+        "Worker slots run Bash in Claude Code's sandbox, which limits where commands write \
+         and what they reach on the network. A command that cannot run sandboxed asks first.",
+        |c| SettingValue::Bool(c.workers_sandbox),
+    ),
+    daemon_note(
+        "workers_sandbox_auto_allow",
+        SESSIONS,
+        SettingKind::Bool,
+        "Worker slots run sandboxed Bash without asking. Off, each sandboxed command asks \
+         first, as Claude Code does by default since 2.1.324. Set for workers whatever \
+         your own Claude settings say.",
+        |c| SettingValue::Bool(c.workers_sandbox_auto_allow),
+    ),
     daemon(
         "sprint_name",
         SPRINT,

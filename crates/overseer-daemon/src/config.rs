@@ -47,6 +47,12 @@ pub struct Config {
     /// folder, a ticket's worktree (#185). The notes folder stays writable
     /// while the notes writer is on. Shell commands are not limited.
     pub workers_stay_in_worktree: bool,
+    /// Turns Claude Code's Bash sandbox on in worker slots (#185).
+    pub workers_sandbox: bool,
+    /// Written to every worker slot as `sandbox.autoAllowBashIfSandboxed`,
+    /// rather than inherited from your own settings: true runs sandboxed
+    /// Bash without asking (#185).
+    pub workers_sandbox_auto_allow: bool,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -183,6 +189,8 @@ impl Default for Config {
             retry_watchdog: true,
             retry_max_wait_mins: 30,
             workers_stay_in_worktree: false,
+            workers_sandbox: false,
+            workers_sandbox_auto_allow: false,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,
