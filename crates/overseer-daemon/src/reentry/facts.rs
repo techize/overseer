@@ -28,6 +28,9 @@ pub enum FactKind {
     Pending { agent: String, path: String },
     /// A tool call that was refused, so never run.
     Refused(Refusal),
+    /// The main conversation was compacted; true when Claude Code did it
+    /// on its own rather than on `/compact`.
+    Compacted { auto: bool },
 }
 
 /// A refused tool call: what it was, who refused it and why.
@@ -71,8 +74,8 @@ impl Facts {
     }
 
     /// Keep a main-conversation `PostToolUse` that edited a file or ran a
-    /// command, and a typed side agent's `SubagentStop` that said something;
-    /// ignore everything else. A side agent with no words yet but a
+    /// command, a typed side agent's `SubagentStop` that said something, an
+    /// auto mode refusal and a compaction; ignore everything else. A side agent with no words yet but a
     /// transcript to read them from is kept as `Pending`. True when a fact
     /// was kept.
     pub fn record(&mut self, slot: SlotId, at: i64, ev: &HookEvent) -> bool {
@@ -102,6 +105,21 @@ impl Facts {
                 id: ev.tool_use_id.clone(),
             };
             return self.refuse(slot, at, refusal).is_some();
+        }
+        // A subagent's own compaction leaves the main conversation whole.
+        if ev.event == HookKind::PostCompact {
+            if ev.agent_id.is_some() {
+                return false;
+            }
+            let auto = ev.detail.as_deref() != Some("manual");
+            self.push(
+                slot,
+                Fact {
+                    at,
+                    kind: FactKind::Compacted { auto },
+                },
+            );
+            return true;
         }
         if ev.event != HookKind::PostToolUse || ev.agent_id.is_some() {
             return false;
@@ -305,6 +323,30 @@ mod tests {
             reason: None,
             prompt: None,
         }
+    }
+
+    #[test]
+    fn records_main_conversation_compactions() {
+        let mut f = Facts::new();
+        let compact = |trigger: &str| {
+            let mut e = ev(HookKind::PostCompact, "", trigger);
+            e.tool = None;
+            e
+        };
+        assert!(f.record(3, 10, &compact("auto")));
+        assert!(f.record(3, 20, &compact("manual")));
+        let mut side = compact("auto");
+        side.agent_id = Some("a1".into());
+        assert!(!f.record(3, 30, &side), "a subagent's own compaction");
+        let kinds: Vec<FactKind> = f.since(3, 0).into_iter().map(|x| x.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                FactKind::Compacted { auto: true },
+                FactKind::Compacted { auto: false }
+            ]
+        );
+        assert!(!FactKind::Compacted { auto: true }.is_work());
     }
 
     #[test]

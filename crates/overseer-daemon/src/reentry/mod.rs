@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use overseer_proto::handback;
 use overseer_proto::{
-    EnvName, Event, HookEvent, RanCommand, ReentryCard, RefusedCall, Report, SelfReport,
-    SideRemark, SlotId, Stamped,
+    Compaction, EnvName, Event, HookEvent, RanCommand, ReentryCard, RefusedCall, Report,
+    SelfReport, SideRemark, SlotId, Stamped,
 };
 use tokio::sync::broadcast;
 
@@ -98,6 +98,12 @@ pub fn build_card(
         })
         .collect();
     let refused_from = refused.len().saturating_sub(REFUSED_SHOWN);
+    let compacted: Vec<Compaction> = new_facts()
+        .filter_map(|f| match f.kind {
+            FactKind::Compacted { auto } => Some(Compaction { at: f.at, auto }),
+            _ => None,
+        })
+        .collect();
     // Every command after `since` counts for what was touched and applied,
     // not only the ones shown.
     let judged: Vec<RanCommand> = ran
@@ -126,6 +132,7 @@ pub fn build_card(
         applied,
         remarks: remarks.into_iter().skip(remarks_from).collect(),
         refused: refused.into_iter().skip(refused_from).collect(),
+        compacted,
         version_note: None,
         self_report: report.map(|r| {
             // Only work makes a report stale; a side agent talking does not.
@@ -473,6 +480,34 @@ mod tests {
                 id: None,
             }),
         }
+    }
+
+    #[test]
+    fn card_shows_compactions_since_the_look() {
+        let compacted = |at, auto| Fact {
+            at,
+            kind: FactKind::Compacted { auto },
+        };
+        let facts = [
+            compacted(5, true),
+            compacted(20, false),
+            compacted(30, true),
+        ];
+        let card = build_card(3, 10, &facts, None, None, &default_patterns()).unwrap();
+        assert_eq!(
+            card.compacted,
+            [
+                Compaction {
+                    at: 20,
+                    auto: false
+                },
+                Compaction { at: 30, auto: true }
+            ]
+        );
+        assert!(card.ran.is_empty() && card.edited.is_empty());
+        // A compaction alone is news: the card exists.
+        assert!(build_card(3, 25, &facts, None, None, &default_patterns()).is_some());
+        assert!(build_card(3, 30, &facts, None, None, &default_patterns()).is_none());
     }
 
     #[test]

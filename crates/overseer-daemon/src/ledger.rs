@@ -1092,16 +1092,21 @@ impl Ledger {
     /// side agent still waiting for its words is not kept; it is once it
     /// has them.
     pub fn put_slot_fact(&self, slot: SlotId, fact: &Fact, cap: usize) -> Result<()> {
-        let refused;
+        // Text built here rather than borrowed from the fact.
+        let owned;
         let (kind, agent, text) = match &fact.kind {
             FactKind::Edited(path) => ("edited", None, path),
             FactKind::Ran(line) => ("ran", None, line),
             FactKind::Remark { agent, text } => ("remark", Some(agent), text),
             FactKind::Pending { .. } => return Ok(()),
+            FactKind::Compacted { auto } => {
+                owned = if *auto { "auto" } else { "manual" }.to_string();
+                ("compacted", None, &owned)
+            }
             // Kept whole as JSON in `text`, so the table needs no new columns.
             FactKind::Refused(r) => {
-                refused = serde_json::to_string(r)?;
-                ("refused", None, &refused)
+                owned = serde_json::to_string(r)?;
+                ("refused", None, &owned)
             }
         };
         let conn = self.conn();
@@ -1143,6 +1148,9 @@ impl Ledger {
                 ("edited", _) => FactKind::Edited(text),
                 ("ran", _) => FactKind::Ran(text),
                 ("remark", Some(agent)) => FactKind::Remark { agent, text },
+                ("compacted", _) => FactKind::Compacted {
+                    auto: text != "manual",
+                },
                 ("refused", _) => match serde_json::from_str(&text) {
                     Ok(r) => FactKind::Refused(r),
                     Err(_) => continue,
@@ -2722,6 +2730,22 @@ mod tests {
         assert_eq!(l.slot_seen(3).unwrap(), Some(250));
         assert_eq!(l.slot_seen(4).unwrap(), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_compaction_is_kept_with_its_trigger() {
+        use crate::reentry::facts::{Fact, FactKind};
+        let l = Ledger::in_memory();
+        let at = |at, auto| Fact {
+            at,
+            kind: FactKind::Compacted { auto },
+        };
+        l.put_slot_fact(2, &at(100, true), 10).unwrap();
+        l.put_slot_fact(2, &at(200, false), 10).unwrap();
+        assert_eq!(
+            l.slot_facts().unwrap(),
+            [(2, at(100, true)), (2, at(200, false))]
+        );
     }
 
     #[test]

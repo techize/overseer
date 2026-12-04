@@ -52,6 +52,7 @@ fn kind(name: &str) -> Option<HookKind> {
         "StopFailure" => HookKind::StopFailure,
         "Elicitation" => HookKind::Elicitation,
         "ElicitationResult" => HookKind::ElicitationResult,
+        "PostCompact" => HookKind::PostCompact,
         _ => return None,
     })
 }
@@ -162,6 +163,7 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         tool: text("tool_name"),
         detail: match event {
             HookKind::Stop => still_running(&json),
+            HookKind::PostCompact => text("trigger"),
             _ => json.get("tool_input").and_then(detail),
         },
         notification: match event {
@@ -1056,6 +1058,14 @@ mod tests {
             elicitation_text(Some(" "), Some("  "), Some("form")),
             "An MCP server asks for input"
         );
+    }
+
+    #[test]
+    fn a_post_compact_carries_its_trigger() {
+        let json = br#"{"session_id":"s","trigger":"auto","compact_summary":"long text"}"#;
+        let ev = parse_hook("PostCompact", "S1", json).unwrap();
+        assert_eq!(ev.event, HookKind::PostCompact);
+        assert_eq!(ev.detail.as_deref(), Some("auto"));
     }
 
     #[test]

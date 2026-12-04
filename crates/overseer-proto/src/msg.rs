@@ -162,6 +162,9 @@ pub enum HookKind {
     Elicitation,
     /// The user answered, declined or dismissed an MCP server's request.
     ElicitationResult,
+    /// Claude Code compacted the conversation; `detail` is its trigger,
+    /// `manual` (`/compact`) or `auto`.
+    PostCompact,
     /// A hook this build does not know, so a newer hook cannot break an
     /// older daemon.
     #[serde(other)]
@@ -416,12 +419,45 @@ pub struct ReentryCard {
     /// never run, so they are not in `ran` or `edited`.
     #[serde(default)]
     pub refused: Vec<RefusedCall>,
+    /// The times the conversation was compacted since `since`, oldest
+    /// first. What came before each was summarised, so the session may
+    /// have lost detail the card still shows.
+    #[serde(default)]
+    pub compacted: Vec<Compaction>,
     /// A warning when the slot's Claude Code is older than the version
     /// Overseer was tested with, or much newer.
     #[serde(default)]
     pub version_note: Option<String>,
     pub self_report: Option<SelfReport>,
     pub haiku: Option<Stamped>,
+}
+
+/// One compaction of a slot's conversation, shown on its re-entry card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    /// When, unix seconds.
+    pub at: i64,
+    /// Claude Code compacted on its own (a full context, or a slot left
+    /// alone), rather than on `/compact`.
+    pub auto: bool,
+}
+
+impl Compaction {
+    /// The compactions as a card says them, oldest first:
+    /// `14:02 automatically, 15:10 on /compact`.
+    pub fn list_text(list: &[Compaction]) -> String {
+        list.iter()
+            .map(|c| {
+                let how = if c.auto {
+                    "automatically"
+                } else {
+                    "on /compact"
+                };
+                format!("{} {how}", crate::build::local_hhmm(c.at))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Who refused a tool call shown on a re-entry card.
@@ -2614,6 +2650,10 @@ mod tests {
                 reason: None,
                 at: 125,
             }],
+            compacted: vec![Compaction {
+                at: 130,
+                auto: true,
+            }],
             version_note: None,
             self_report: Some(SelfReport {
                 text: "synced uat".into(),
@@ -2632,8 +2672,10 @@ mod tests {
     fn a_card_from_an_older_daemon_has_no_refused_calls() {
         let mut v = serde_json::to_value(demo_card()).unwrap();
         v.as_object_mut().unwrap().remove("refused");
+        v.as_object_mut().unwrap().remove("compacted");
         let card: ReentryCard = serde_json::from_value(v).unwrap();
         assert!(card.refused.is_empty());
+        assert!(card.compacted.is_empty());
         let by: RefusedBy = serde_json::from_str(r#""a_new_refuser""#).unwrap();
         assert_eq!(by, RefusedBy::Other);
         assert_eq!(
