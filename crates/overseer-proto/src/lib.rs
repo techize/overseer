@@ -9,6 +9,7 @@ pub mod msg;
 pub mod paths;
 pub mod settings;
 pub mod spool;
+pub mod usage;
 
 pub use build::{
     build_from_plist, build_notice, build_of_exe, compare_builds, current_build, local_hhmm,
@@ -31,3 +32,4 @@ pub use msg::{
     TokenKind, Wait, WorkItem, WorkView, WriteCheck, CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF,
     UNKNOWN_STATUS,
 };
+pub use usage::{Limit, Usage};

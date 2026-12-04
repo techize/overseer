@@ -374,6 +374,7 @@ mod tests {
                 activity: None,
                 session_note: None,
                 held: false,
+                usage: None,
             },
         ));
         assert_eq!(hub.routes.lock().unwrap().dispatch(ev.clone()), Some(ev));

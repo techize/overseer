@@ -2057,6 +2057,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         };
         assert_eq!(format_slot(&s), "S3  resumable  eks");
     }
@@ -2085,6 +2086,7 @@ mod tests {
             }),
             session_note: None,
             held: false,
+            usage: None,
         }
     }
 

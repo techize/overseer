@@ -87,6 +87,10 @@ pub struct SlotInfo {
     /// can outlive the daemon.
     #[serde(default)]
     pub held: bool,
+    /// What the session's status line last reported (#182). `None` until
+    /// its first update, and for commands that are not Claude Code.
+    #[serde(default)]
+    pub usage: Option<crate::usage::Usage>,
 }
 
 /// A deployment environment a command can touch.
@@ -982,6 +986,14 @@ pub enum Request {
     StopAll,
     /// A Claude Code hook event, relayed by `overseer hook`.
     Hook(Box<HookEvent>),
+    /// A status line update from slot `slot`'s session, relayed by
+    /// `overseer statusline`. `run` is the slot's `OVERSEER_RUN`, so an
+    /// update from the run before a restart is dropped.
+    StatusLine {
+        slot: SlotId,
+        run: Option<String>,
+        usage: Box<crate::usage::Usage>,
+    },
     /// The slot's conversation in full, answered `Response::Conversation`.
     Conversation {
         slot: SlotId,
@@ -2161,6 +2173,7 @@ mod tests {
                 activity: None,
                 session_note: None,
                 held: false,
+                usage: None,
             }),
             Event::WorkChanged(view()),
             Event::LocksChanged(lock_view()),
@@ -2369,6 +2382,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         };
         let running = info(SlotState::Running { pid: 1, since: 40 });
         assert_eq!(c.session_start(&running), Some(40));

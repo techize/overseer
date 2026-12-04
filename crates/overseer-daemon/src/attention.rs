@@ -750,6 +750,7 @@ mod tests {
             activity: act,
             session_note: None,
             held: false,
+            usage: None,
         }
     }
 

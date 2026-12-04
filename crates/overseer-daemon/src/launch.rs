@@ -317,6 +317,9 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// How often Claude Code re-runs the status line when nothing changed.
+const STATUS_LINE_EVERY_SECS: u64 = 30;
+
 fn settings_json(overseer_bin: &Path) -> String {
     let bin = shell_quote(&overseer_bin.to_string_lossy());
     let mut hooks = serde_json::Map::new();
@@ -345,6 +348,14 @@ fn settings_json(overseer_bin: &Path) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "hooks": hooks,
         "permissions": { "allow": ALLOWED_TOOLS },
+        // The card's context, cost, model and rate limits (#182). Claude
+        // Code runs it on each change, at most every 300 ms, and the
+        // interval keeps it going while the session waits.
+        "statusLine": {
+            "type": "command",
+            "command": format!("{bin} statusline"),
+            "refreshInterval": STATUS_LINE_EVERY_SECS,
+        },
         // Since Claude Code 2.1.332 a message from another session can be
         // held behind a Deny / Deliver dialog that Overseer cannot see or
         // answer, which stalls the slot. Overseer's slots talk to each other,
@@ -759,6 +770,13 @@ mod tests {
         assert_eq!(hooks.len(), 10);
         assert!(hooks.contains_key("Interrupt"));
         assert!(hooks.contains_key("PermissionDenied"));
+        let line = &v["statusLine"];
+        assert_eq!(line["type"], "command");
+        assert_eq!(
+            line["command"],
+            "'/Applications/My App/overseer' statusline"
+        );
+        assert_eq!(line["refreshInterval"], 30);
         for ev in HOOK_EVENTS {
             let entry = &hooks[ev][0];
             let h = &entry["hooks"][0];

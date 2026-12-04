@@ -24,6 +24,7 @@ fn info(id: SlotId) -> Event {
         activity: None,
         session_note: None,
         held: false,
+        usage: None,
     })
 }
 

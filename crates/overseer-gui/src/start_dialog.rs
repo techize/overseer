@@ -766,6 +766,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         };
         assert_eq!(
             initial_fields(2, Some(&last), home, notes()),
@@ -813,6 +814,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         };
         assert_eq!(
             initial_fields(2, Some(&last), home, Some(Path::new("/srv/demo-notes")))[1],
@@ -1034,6 +1036,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         };
         assert_eq!(
             prefilled_fields(3, Some(&last), home(), Some(&prefill), notes()),
