@@ -1,7 +1,10 @@
-//! What a slot's session is doing, derived from its hook events.
+//! What a slot's session is doing, derived from its hook events, or from
+//! the OSC 7501 states it reports once it has reported one (#181).
 
 use overseer_proto::msg::PromptInfo;
 use overseer_proto::{Activity, ActivityKind, HookEvent, HookKind};
+
+use crate::osc7501::Status;
 
 /// The activity after `ev` arrives at `now` (unix seconds), given the
 /// activity before it. Pure, so the table is testable without a daemon.
@@ -91,6 +94,86 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         idle_wait,
         question: false,
     })
+}
+
+/// The activity after the session reports OSC 7501 `status` at `now`,
+/// given the activity before it. Once a session has reported a state, these
+/// decide its kind and the hooks only add detail (see [`beside_status`]).
+///
+/// - `working` is Working; its `msg` (what it is doing, or "1 shell still
+///   running" after the turn) is the now-doing line, else the one before.
+/// - `blocked` is Needs you, with `msg` as the reason. A question keeps the
+///   reason its `AskUserQuestion` hook already gave.
+/// - `done`, `idle` and `error` are Idle: the turn finished, was cut short
+///   (Esc fires no `Stop`), or failed.
+/// - `clear`, and any state this version does not know, change nothing:
+///   `clear` comes when a background task ends or the session exits, and
+///   either is followed by its own state or the exit.
+pub fn from_status(prev: Option<&Activity>, status: &Status, now: i64) -> Option<Activity> {
+    let since = |kind| match prev {
+        Some(p) if p.kind == kind => p.since,
+        _ => now,
+    };
+    let quiet = |kind| Activity {
+        kind,
+        since: since(kind),
+        now_doing: None,
+        reason: None,
+        idle_wait: false,
+        question: false,
+    };
+    match status.state.as_str() {
+        "working" => {
+            let earlier = prev
+                .filter(|p| p.kind == ActivityKind::Working)
+                .and_then(|p| p.now_doing.clone());
+            Some(Activity {
+                now_doing: status.msg.clone().or(earlier),
+                ..quiet(ActivityKind::Working)
+            })
+        }
+        "blocked" => {
+            let question = status.kind.as_deref() == Some("question");
+            let asked = prev
+                .filter(|p| question && p.question && p.kind == ActivityKind::NeedsYou)
+                .and_then(|p| p.reason.clone());
+            let reason = asked.or_else(|| status.msg.clone()).or_else(|| {
+                Some(
+                    match status.kind.as_deref() {
+                        Some("question") => "asking a question",
+                        Some("auth") => "waiting for you to sign in",
+                        _ => "waiting for your permission",
+                    }
+                    .to_string(),
+                )
+            });
+            Some(Activity {
+                reason,
+                question,
+                ..quiet(ActivityKind::NeedsYou)
+            })
+        }
+        "done" | "idle" | "error" => Some(quiet(ActivityKind::Idle)),
+        _ => prev.cloned(),
+    }
+}
+
+/// The activity after hook `ev` arrives at `now` for a session that reports
+/// its state over OSC 7501. The states decide the kind; a hook only adds
+/// what they do not carry: the tool a working session last ran, and an
+/// `AskUserQuestion`'s question, which comes a moment before its `blocked`.
+pub fn beside_status(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activity> {
+    let asks = matches!(
+        (ev.event, &ev.prompt),
+        (HookKind::PreToolUse, Some(PromptInfo::Question { .. }))
+    );
+    let tool_ran =
+        ev.event == HookKind::PostToolUse && prev.is_some_and(|p| p.kind == ActivityKind::Working);
+    if asks || tool_ran {
+        apply(prev, ev, now)
+    } else {
+        prev.cloned()
+    }
 }
 
 /// The activity after the slot's transcript records the end of a turn or an
@@ -373,5 +456,97 @@ mod tests {
     fn repeating_an_event_changes_nothing() {
         let prev = act(ActivityKind::Idle, 5);
         assert_eq!(apply(Some(&prev), &ev(HookKind::Stop), 99), Some(prev));
+    }
+
+    fn status(state: &str, kind: Option<&str>, msg: Option<&str>) -> Status {
+        Status {
+            state: state.into(),
+            kind: kind.map(Into::into),
+            msg: msg.map(Into::into),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn reported_states_set_the_kind() {
+        let working = from_status(None, &status("working", None, None), 5).unwrap();
+        assert_eq!(working.kind, ActivityKind::Working);
+        assert_eq!(working.since, 5);
+        for end in ["done", "idle", "error"] {
+            let a = from_status(Some(&working), &status(end, None, None), 9).unwrap();
+            assert_eq!(a, act(ActivityKind::Idle, 9), "{end}");
+        }
+        let trust = status("blocked", Some("permission"), Some("trust this folder"));
+        let a = from_status(None, &trust, 2).unwrap();
+        assert_eq!(a.kind, ActivityKind::NeedsYou);
+        assert_eq!(a.reason.as_deref(), Some("trust this folder"));
+        assert!(!a.question && !a.idle_wait);
+    }
+
+    #[test]
+    fn working_keeps_its_since_and_shows_its_message() {
+        let mut prev = act(ActivityKind::Working, 3);
+        prev.now_doing = Some("Bash ls".into());
+        let a = from_status(Some(&prev), &status("working", None, None), 9).unwrap();
+        assert_eq!((a.since, a.now_doing.as_deref()), (3, Some("Bash ls")));
+        let shell = status("working", None, Some("1 shell still running"));
+        let a = from_status(Some(&prev), &shell, 9).unwrap();
+        assert_eq!(a.now_doing.as_deref(), Some("1 shell still running"));
+    }
+
+    #[test]
+    fn a_blocked_question_keeps_the_hooks_question_text() {
+        let asked = apply(None, &asking(&["Keep notes?"]), 4).unwrap();
+        let blocked = status(
+            "blocked",
+            Some("question"),
+            Some("answer: Keep notes? (Keep, Delete)"),
+        );
+        let a = from_status(Some(&asked), &blocked, 5).unwrap();
+        assert_eq!(a, asked);
+        let alone = from_status(None, &blocked, 5).unwrap();
+        assert!(alone.question);
+        assert_eq!(
+            alone.reason.as_deref(),
+            Some("answer: Keep notes? (Keep, Delete)")
+        );
+        let auth = from_status(None, &status("blocked", Some("auth"), None), 5).unwrap();
+        assert_eq!(auth.reason.as_deref(), Some("waiting for you to sign in"));
+    }
+
+    #[test]
+    fn clear_and_unknown_states_change_nothing() {
+        let prev = act(ActivityKind::Working, 3);
+        for state in ["clear", "dreaming"] {
+            let s = status(state, None, None);
+            assert_eq!(from_status(Some(&prev), &s, 9), Some(prev.clone()));
+            assert_eq!(from_status(None, &s, 9), None);
+        }
+    }
+
+    #[test]
+    fn beside_status_hooks_only_add_detail() {
+        let idle = act(ActivityKind::Idle, 3);
+        for kind in [
+            HookKind::UserPromptSubmit,
+            HookKind::Stop,
+            HookKind::Interrupt,
+            HookKind::Notification,
+            HookKind::SessionStart,
+            HookKind::PostToolUse,
+        ] {
+            assert_eq!(beside_status(Some(&idle), &ev(kind), 9), Some(idle.clone()));
+        }
+        let working = act(ActivityKind::Working, 3);
+        let mut ran = ev(HookKind::PostToolUse);
+        ran.tool = Some("Read".into());
+        let a = beside_status(Some(&working), &ran, 9).unwrap();
+        assert_eq!(
+            (a.kind, a.since, a.now_doing.as_deref()),
+            (ActivityKind::Working, 3, Some("Read"))
+        );
+        let a = beside_status(Some(&working), &asking(&["Which?"]), 9).unwrap();
+        assert!(a.question);
+        assert_eq!(a.kind, ActivityKind::NeedsYou);
     }
 }
