@@ -42,6 +42,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
                 idle_wait: false,
                 question: true,
                 failed: false,
+                background: None,
             });
         }
     }
@@ -62,6 +63,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
             idle_wait: false,
             question: false,
             failed: true,
+            background: None,
         });
     }
     if ev.event == HookKind::Notification && prev.is_some_and(|p| p.failed) && is_idle_wait(ev) {
@@ -115,7 +117,20 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
         idle_wait,
         question: false,
         failed: false,
+        background: left_running(prev, ev, kind),
     })
+}
+
+/// What an idle slot still has running or scheduled: what its `Stop` said,
+/// kept while it stays idle (#183).
+fn left_running(prev: Option<&Activity>, ev: &HookEvent, kind: ActivityKind) -> Option<String> {
+    match (ev.event, kind) {
+        (HookKind::Stop, _) => ev.detail.clone(),
+        (_, ActivityKind::Idle) => prev
+            .filter(|p| p.kind == ActivityKind::Idle)
+            .and_then(|p| p.background.clone()),
+        _ => None,
+    }
 }
 
 /// The activity after the session reports OSC 7501 `status` at `now`,
@@ -144,6 +159,7 @@ pub fn from_status(prev: Option<&Activity>, status: &Status, now: i64) -> Option
         idle_wait: false,
         question: false,
         failed: false,
+        background: None,
     };
     match status.state.as_str() {
         "working" => {
@@ -178,7 +194,11 @@ pub fn from_status(prev: Option<&Activity>, status: &Status, now: i64) -> Option
         }
         // Its StopFailure hook may have come first and says which error.
         "error" if prev.is_some_and(|p| p.failed) => prev.cloned(),
-        "done" | "idle" | "error" => Some(quiet(ActivityKind::Idle)),
+        // What the turn's `Stop` left running stays with the idle state.
+        "done" | "idle" | "error" => Some(Activity {
+            background: prev.and_then(|p| p.background.clone()),
+            ..quiet(ActivityKind::Idle)
+        }),
         _ => prev.cloned(),
     }
 }
@@ -198,6 +218,12 @@ pub fn beside_status(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Optio
     let failed = ev.event == HookKind::StopFailure;
     if asks || tool_ran || failed {
         apply(prev, ev, now)
+    } else if ev.event == HookKind::Stop {
+        // Comes just before its `done`, which keeps it (see `from_status`).
+        prev.map(|p| Activity {
+            background: ev.detail.clone(),
+            ..p.clone()
+        })
     } else {
         prev.cloned()
     }
@@ -218,6 +244,7 @@ pub fn after_turn(prev: Option<&Activity>, now: i64) -> Option<Activity> {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         }),
         _ => prev.cloned(),
     }
@@ -272,6 +299,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         }
     }
 
@@ -608,6 +636,45 @@ mod tests {
             !from_status(Some(&a), &status("working", None, None), 9)
                 .unwrap()
                 .failed
+        );
+    }
+
+    #[test]
+    fn an_idle_slot_shows_what_its_turn_left_running() {
+        let working = act(ActivityKind::Working, 3);
+        let mut stop = ev(HookKind::Stop);
+        stop.detail = Some("2 background tasks".into());
+        let idle = apply(Some(&working), &stop, 9).unwrap();
+        assert_eq!(idle.kind, ActivityKind::Idle);
+        assert_eq!(idle.background.as_deref(), Some("2 background tasks"));
+        let mut wait = ev(HookKind::Notification);
+        wait.notification_type = Some("idle_prompt".into());
+        let later = apply(Some(&idle), &wait, 70).unwrap();
+        assert_eq!(later.background.as_deref(), Some("2 background tasks"));
+        let next = apply(Some(&later), &ev(HookKind::UserPromptSubmit), 80).unwrap();
+        assert_eq!(next.background, None);
+        assert_eq!(
+            apply(Some(&working), &ev(HookKind::Stop), 9)
+                .unwrap()
+                .background,
+            None
+        );
+        // Over OSC 7501 the Stop comes just before `done`, or after it.
+        let noted = beside_status(Some(&working), &stop, 9).unwrap();
+        assert_eq!(noted.kind, ActivityKind::Working);
+        let done = from_status(Some(&noted), &status("done", None, None), 9).unwrap();
+        assert_eq!(
+            (done.kind, done.background.as_deref()),
+            (ActivityKind::Idle, Some("2 background tasks"))
+        );
+        let first = from_status(Some(&working), &status("done", None, None), 9).unwrap();
+        let then = beside_status(Some(&first), &stop, 9).unwrap();
+        assert_eq!(then.background.as_deref(), Some("2 background tasks"));
+        assert_eq!(
+            from_status(Some(&done), &status("working", None, None), 9)
+                .unwrap()
+                .background,
+            None
         );
     }
 }

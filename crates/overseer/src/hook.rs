@@ -158,7 +158,10 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         event,
         session_id: text("session_id"),
         tool: text("tool_name"),
-        detail: json.get("tool_input").and_then(detail),
+        detail: match event {
+            HookKind::Stop => still_running(&json),
+            _ => json.get("tool_input").and_then(detail),
+        },
         notification: text("message"),
         tool_use_id: text("tool_use_id"),
         notification_type: text("notification_type"),
@@ -187,6 +190,38 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         .map(|r| one_line(&r, REASON_MAX)),
         prompt: prompt_of(event_name, &json),
     })
+}
+
+/// What a `Stop` leaves running or scheduled (#183), from its
+/// `background_tasks` and `session_crons`: `background monitor: tail logs`
+/// for one task, else `2 background tasks`, then `1 scheduled wake-up`.
+/// `None` when both are empty or missing.
+pub fn still_running(json: &serde_json::Value) -> Option<String> {
+    let list = |k: &str| {
+        json.get(k)
+            .and_then(|v| v.as_array())
+            .map_or(&[][..], |a| a.as_slice())
+    };
+    let (tasks, crons) = (list("background_tasks"), list("session_crons"));
+    let mut parts = Vec::new();
+    match tasks {
+        [] => {}
+        [one] => {
+            let field = |k: &str| one.get(k).and_then(|v| v.as_str()).map(str::trim);
+            let kind = field("type").filter(|t| !t.is_empty()).unwrap_or("task");
+            parts.push(match field("description").filter(|d| !d.is_empty()) {
+                Some(d) => format!("background {kind}: {}", one_line(d, DETAIL_MAX)),
+                None => format!("1 background {kind}"),
+            });
+        }
+        many => parts.push(format!("{} background tasks", many.len())),
+    }
+    match crons.len() {
+        0 => {}
+        1 => parts.push("1 scheduled wake-up".into()),
+        n => parts.push(format!("{n} scheduled wake-ups")),
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// What a `StopFailure`'s `error` means, as a person reads it, with its
@@ -983,5 +1018,38 @@ mod tests {
         );
         assert_eq!(failure_text(Some("brand_new"), None), "API error: unknown");
         assert_eq!(failure_text(None, None), "API error: unknown");
+    }
+
+    #[test]
+    fn a_stop_says_what_it_left_running() {
+        let stop = |v: serde_json::Value| {
+            parse_hook("Stop", "S1", v.to_string().as_bytes())
+                .unwrap()
+                .detail
+        };
+        let task = |kind: &str, d: &str| serde_json::json!({"id": "t", "type": kind, "status": "running", "description": d});
+        let cron = serde_json::json!({"id": "c", "schedule": "0 9 * * 1-5", "recurring": true, "prompt": "check"});
+        assert_eq!(
+            stop(serde_json::json!({"background_tasks": [], "session_crons": []})),
+            None
+        );
+        assert_eq!(stop(serde_json::json!({})), None);
+        assert_eq!(
+            stop(serde_json::json!({"background_tasks": [task("monitor", "tail logs")]}))
+                .as_deref(),
+            Some("background monitor: tail logs")
+        );
+        assert_eq!(
+            stop(serde_json::json!({
+                "background_tasks": [task("shell", "a"), task("subagent", "b")],
+                "session_crons": [cron.clone()]
+            }))
+            .as_deref(),
+            Some("2 background tasks, 1 scheduled wake-up")
+        );
+        assert_eq!(
+            stop(serde_json::json!({"session_crons": [cron.clone(), cron]})).as_deref(),
+            Some("2 scheduled wake-ups")
+        );
     }
 }

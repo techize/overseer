@@ -260,13 +260,13 @@ pub fn activity_state(a: &Activity, now: i64) -> String {
 }
 
 /// The line that says what the session is up to: the tool while working,
-/// the reason while it needs you, nothing while idle (the last tool is
-/// stale by then).
+/// the reason while it needs you, and while idle only what the turn left
+/// running or scheduled (the last tool is stale by then).
 pub fn activity_detail(a: &Activity) -> Option<String> {
     let text = match a.kind {
         ActivityKind::Working => a.now_doing.as_deref(),
         ActivityKind::NeedsYou => a.reason.as_deref(),
-        ActivityKind::Idle => None,
+        ActivityKind::Idle => a.background.as_deref(),
     };
     text.map(str::trim)
         .filter(|t| !t.is_empty())
@@ -1733,6 +1733,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         i
     }
@@ -2538,6 +2539,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         i
     }
@@ -2654,6 +2656,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         };
         assert_eq!(activity_state(&a, 185), "Your turn 3m 05s");
         let failed = Activity {
@@ -2663,6 +2666,15 @@ mod tests {
             ..a.clone()
         };
         assert_eq!(activity_state(&failed, 185), "Error 3m 05s");
+        assert_eq!(activity_detail(&a), None);
+        let busy = Activity {
+            background: Some("2 background tasks".into()),
+            ..a.clone()
+        };
+        assert_eq!(
+            activity_detail(&busy).as_deref(),
+            Some("2 background tasks")
+        );
         assert_eq!(
             activity_detail(&failed).as_deref(),
             Some("API error: usage limit reached")

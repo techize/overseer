@@ -128,6 +128,11 @@ pub struct Activity {
     /// The last turn ended in an API error; `reason` says which (#183).
     #[serde(default)]
     pub failed: bool,
+    /// While idle: what the turn left running or scheduled, from its
+    /// `Stop` (`2 background tasks, 1 scheduled wake-up`), so a slot with
+    /// work still live is not taken for finished (#183).
+    #[serde(default)]
+    pub background: Option<String>,
 }
 
 /// Which Claude Code hook fired.
@@ -166,7 +171,8 @@ pub struct HookEvent {
     pub event: HookKind,
     pub session_id: Option<String>,
     pub tool: Option<String>,
-    /// One line, at most 80 chars, summarising the tool input.
+    /// One line, at most 80 chars, summarising the tool input. On `Stop`,
+    /// what the turn left running or scheduled, if anything.
     pub detail: Option<String>,
     pub notification: Option<String>,
     /// The tool call this event belongs to, for `PostToolUse`.

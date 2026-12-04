@@ -763,6 +763,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         })
     }
 

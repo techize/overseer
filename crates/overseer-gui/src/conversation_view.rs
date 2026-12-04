@@ -714,6 +714,7 @@ mod tests {
                 idle_wait: false,
                 question: false,
                 failed: false,
+                background: None,
             }),
             session_note: None,
             held: false,
@@ -938,6 +939,7 @@ mod tests {
             idle_wait,
             question: false,
             failed: false,
+            background: None,
         }
     }
 
@@ -1001,6 +1003,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         };
         let mut c = Conv::new(2);
         assert!(!c.can_stop(false));

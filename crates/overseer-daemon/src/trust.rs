@@ -81,6 +81,7 @@ pub fn activity(now: i64) -> Activity {
         idle_wait: false,
         question: false,
         failed: false,
+        background: None,
     }
 }
 

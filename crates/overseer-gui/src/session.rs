@@ -2023,6 +2023,7 @@ mod tests {
                 idle_wait: false,
                 question: false,
                 failed: false,
+                background: None,
             }),
             ..info(state)
         };
@@ -2090,6 +2091,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         let m = panel_model(&i, 165, None, false, clock);
         assert_eq!(m.rows[3], ("State", "Running".to_string()));
@@ -2105,6 +2107,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         let m = panel_model(&i, 165, None, false, clock);
         assert_eq!(m.rows[5], ("Activity", "Working 5s".to_string()));
@@ -2118,6 +2121,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         let m = panel_model(&i, 165, None, false, clock);
         assert_eq!(m.rows[5], ("Activity", "Your turn 5s".to_string()));
@@ -2361,6 +2365,7 @@ mod tests {
                 idle_wait: false,
                 question: false,
                 failed: false,
+                background: None,
             });
             assert_eq!(can_kickoff(&i), ok);
         }
@@ -2380,6 +2385,7 @@ mod tests {
             idle_wait: false,
             question: false,
             failed: false,
+            background: None,
         });
         assert!(kickoff_enabled(&i, false));
         assert!(!kickoff_enabled(&i, true));
