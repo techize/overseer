@@ -251,6 +251,8 @@ pub fn format_elapsed(secs: i64) -> String {
 pub fn activity_state(a: &Activity, now: i64) -> String {
     let word = match a.kind {
         ActivityKind::Working => "Working",
+        // An API error ended the turn; the detail line says which.
+        ActivityKind::NeedsYou if a.failed => "Error",
         ActivityKind::NeedsYou => "Needs you",
         ActivityKind::Idle => "Your turn",
     };
@@ -1730,6 +1732,7 @@ mod tests {
             reason: None,
             idle_wait: false,
             question: false,
+            failed: false,
         });
         i
     }
@@ -2534,6 +2537,7 @@ mod tests {
             reason: reason.map(String::from),
             idle_wait: false,
             question: false,
+            failed: false,
         });
         i
     }
@@ -2649,8 +2653,20 @@ mod tests {
             reason: None,
             idle_wait: false,
             question: false,
+            failed: false,
         };
         assert_eq!(activity_state(&a, 185), "Your turn 3m 05s");
+        let failed = Activity {
+            kind: ActivityKind::NeedsYou,
+            reason: Some("API error: usage limit reached".into()),
+            failed: true,
+            ..a.clone()
+        };
+        assert_eq!(activity_state(&failed, 185), "Error 3m 05s");
+        assert_eq!(
+            activity_detail(&failed).as_deref(),
+            Some("API error: usage limit reached")
+        );
         let slots = vec![
             with_activity(ActivityKind::Idle, None, None),
             with_activity(ActivityKind::Idle, None, None),

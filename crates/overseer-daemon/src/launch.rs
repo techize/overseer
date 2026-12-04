@@ -186,7 +186,7 @@ pub fn first_prompt(
 }
 
 /// The hook events Overseer listens to.
-const HOOK_EVENTS: [&str; 10] = [
+const HOOK_EVENTS: [&str; 11] = [
     "SessionStart",
     "UserPromptSubmit",
     "Notification",
@@ -197,6 +197,7 @@ const HOOK_EVENTS: [&str; 10] = [
     "SubagentStop",
     "Interrupt",
     "PermissionDenied",
+    "StopFailure",
 ];
 
 /// One matcher entry of a hook event in a slot's settings.
@@ -761,13 +762,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_file_has_ten_hooks() {
+    fn settings_file_has_eleven_hooks() {
         let dir = temp("settings");
         let bin = Path::new("/Applications/My App/overseer");
         let f = write_slot_files(&dir, 3, "api", bin, &RoleDirs::default(), None).unwrap();
         let v = json(&f.settings);
         let hooks = v["hooks"].as_object().unwrap();
-        assert_eq!(hooks.len(), 10);
+        assert_eq!(hooks.len(), 11);
+        assert!(hooks.contains_key("StopFailure"));
         assert!(hooks.contains_key("Interrupt"));
         assert!(hooks.contains_key("PermissionDenied"));
         let line = &v["statusLine"];

@@ -2083,6 +2083,7 @@ mod tests {
                 reason: None,
                 idle_wait: false,
                 question: false,
+                failed: false,
             }),
             session_note: None,
             held: false,

@@ -125,6 +125,9 @@ pub struct Activity {
     /// The session is asking an `AskUserQuestion`; `reason` is its text.
     #[serde(default)]
     pub question: bool,
+    /// The last turn ended in an API error; `reason` says which (#183).
+    #[serde(default)]
+    pub failed: bool,
 }
 
 /// Which Claude Code hook fired.
@@ -146,6 +149,9 @@ pub enum HookKind {
     Interrupt,
     /// Auto mode's classifier refused a tool call; carries its reason.
     PermissionDenied,
+    /// The turn ended in an API error (a usage limit, sign-in, billing or
+    /// server error) instead of a `Stop`; `reason` says which.
+    StopFailure,
     /// A hook this build does not know, so a newer hook cannot break an
     /// older daemon.
     #[serde(other)]

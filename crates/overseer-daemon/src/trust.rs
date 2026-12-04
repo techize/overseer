@@ -80,6 +80,7 @@ pub fn activity(now: i64) -> Activity {
         reason: Some(REASON.into()),
         idle_wait: false,
         question: false,
+        failed: false,
     }
 }
 
