@@ -20,7 +20,7 @@ use gpui::{div, prelude::*, px, rgb, Context, FontWeight, Window};
 use overseer_proto::{
     slot_name, Activity, ActivityKind, BrainView, BuildState, ClaimKind, CoordView, ItemKind,
     LockView, PlanState, QueueEntry, QueueState, RelayState, Sender, SlotId, SlotInfo, SlotState,
-    SourceStatus, WorkItem, WorkView, PRS_OFF,
+    SourceStatus, Usage, WorkItem, WorkView, PRS_OFF,
 };
 
 use crate::app::{colors, open_external, OverseerApp};
@@ -326,18 +326,24 @@ pub struct HeaderLine {
     pub ticket: Option<(String, String)>,
     pub branch: Option<String>,
     pub prs: Vec<HeaderPr>,
-    /// Tokens of context the session's last request used.
+    /// How full the session's context is, 0 to 100.
     pub context: Option<u64>,
+    /// Model, effort and cost, from the status line (#182).
+    pub usage: Option<String>,
+    /// A rate-limit window close to full, and its colour.
+    pub limit: Option<(String, u32)>,
 }
 
 /// The header line for slot `id`, given the repo and branch its checkout
 /// is on (from `slot_branches`, so only for a Running or Resumable slot)
-/// and the context its transcript last gave.
+/// and how full its context is (see [`context_pct`]). `usage` is what its
+/// status line last reported.
 pub fn header_line(
     work: &WorkView,
     id: SlotId,
     on: Option<&(String, String)>,
     context: Option<u64>,
+    usage: Option<&Usage>,
 ) -> Option<HeaderLine> {
     let ticket = owned_by(work, id)
         .into_iter()
@@ -357,11 +363,20 @@ pub fn header_line(
         })
         .unwrap_or_default();
     let branch = on.map(|(_, b)| b.clone());
-    (ticket.is_some() || branch.is_some() || context.is_some()).then_some(HeaderLine {
+    let limit = usage.and_then(limit_chip);
+    let usage = usage.and_then(usage_text);
+    (ticket.is_some()
+        || branch.is_some()
+        || context.is_some()
+        || usage.is_some()
+        || limit.is_some())
+    .then_some(HeaderLine {
         ticket,
         branch,
         prs,
         context,
+        usage,
+        limit,
     })
 }
 
@@ -370,22 +385,66 @@ pub fn header_line(
 const WINDOW: u64 = 200_000;
 const LARGE_WINDOW: u64 = 1_000_000;
 
+/// How full a session's context is, 0 to 100: what its status line
+/// reported, measured against the window Claude Code compacts at (#182).
+/// Without one, it is estimated from `tokens`, the transcript's last
+/// request, taking the window to be 200K tokens until the context passes
+/// that, then 1M.
+pub fn context_pct(usage: Option<&Usage>, tokens: Option<u64>) -> Option<u64> {
+    let reported = usage
+        .and_then(|u| u.context_pct)
+        .map(|p| p.round().clamp(0.0, 100.0) as u64);
+    reported.or_else(|| {
+        tokens.map(|t| {
+            let window = if t > WINDOW { LARGE_WINDOW } else { WINDOW };
+            (t.saturating_mul(100) / window).min(100)
+        })
+    })
+}
+
 /// `ctx 42%` and its colour: orange from 80%, red from 90%, where Claude
-/// Code is close to compacting. The window is taken to be 200K tokens until
-/// the context passes that, then 1M.
-pub fn context_chip(tokens: u64) -> (String, u32) {
-    let window = if tokens > WINDOW {
-        LARGE_WINDOW
-    } else {
-        WINDOW
-    };
-    let pct = (tokens.saturating_mul(100) / window).min(100);
+/// Code is close to compacting.
+pub fn context_chip(pct: u64) -> (String, u32) {
     let color = match pct {
         90.. => colors::RED,
         80.. => colors::ORANGE,
         _ => colors::MUTED,
     };
     (format!("ctx {pct}%"), color)
+}
+
+/// A rate-limit window is shown on the card from this full: orange, then
+/// red from `LIMIT_RED`.
+const LIMIT_SHOWN: f64 = 80.0;
+const LIMIT_RED: f64 = 90.0;
+
+/// `Opus high $1.23`: the model, effort and cost the status line gave.
+pub fn usage_text(u: &Usage) -> Option<String> {
+    let parts: Vec<String> = [u.model.clone(), u.effort.clone()]
+        .into_iter()
+        .flatten()
+        .chain(u.cost_usd.map(|c| format!("${c:.2}")))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// `7d limit 85%` and its colour, for the fullest rate-limit window once it
+/// is `LIMIT_SHOWN` full, so a slot about to stall shows it first.
+pub fn limit_chip(u: &Usage) -> Option<(String, u32)> {
+    let l = u.tightest_limit().filter(|l| l.used_pct >= LIMIT_SHOWN)?;
+    let color = if l.used_pct >= LIMIT_RED {
+        colors::RED
+    } else {
+        colors::ORANGE
+    };
+    Some((
+        format!(
+            "{} limit {}%",
+            overseer_proto::usage::limit_label(&l.name),
+            l.used_pct.round() as u64
+        ),
+        color,
+    ))
 }
 
 /// A PR's CI mark and its colour: none while the build is unknown.
@@ -1020,14 +1079,26 @@ fn render_header_line(id: SlotId, l: HeaderLine, cx: &mut Context<OverseerApp>) 
                         }))
                 })
         }))
-        .children(l.context.map(|t| {
-            let (text, color) = context_chip(t);
+        // Pushed right together: the first of them takes the space.
+        .child(
             div()
+                .flex()
                 .flex_none()
                 .ml_auto()
-                .text_color(rgb(color))
-                .child(text)
-        }))
+                .gap_2()
+                .children(
+                    l.limit
+                        .map(|(text, color)| div().text_color(rgb(color)).child(text)),
+                )
+                .children(
+                    l.usage
+                        .map(|text| div().text_color(rgb(colors::MUTED)).child(text)),
+                )
+                .children(l.context.map(|pct| {
+                    let (text, color) = context_chip(pct);
+                    div().text_color(rgb(color)).child(text)
+                })),
+        )
 }
 
 impl OverseerApp {
@@ -1045,7 +1116,14 @@ impl OverseerApp {
         )
         .then(|| self.convs.get(id as usize).and_then(|c| c.view.context))
         .flatten();
-        let line = header_line(&self.work, id, on.first().map(|(_, on)| on), context);
+        let context = context_pct(info.usage.as_ref(), context);
+        let line = header_line(
+            &self.work,
+            id,
+            on.first().map(|(_, on)| on),
+            context,
+            info.usage.as_ref(),
+        );
         let drop_free = drop_takes(id, &info.state);
         div()
             .id(("card", id as usize))
@@ -1565,6 +1643,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         }
     }
 
@@ -2093,16 +2172,58 @@ mod tests {
 
     #[test]
     fn context_chip_is_a_share_of_the_window_and_warns_near_full() {
-        assert_eq!(context_chip(0), ("ctx 0%".into(), colors::MUTED));
-        assert_eq!(context_chip(84_000), ("ctx 42%".into(), colors::MUTED));
-        assert_eq!(context_chip(160_000), ("ctx 80%".into(), colors::ORANGE));
-        assert_eq!(context_chip(179_999), ("ctx 89%".into(), colors::ORANGE));
-        assert_eq!(context_chip(180_000), ("ctx 90%".into(), colors::RED));
-        assert_eq!(context_chip(200_000), ("ctx 100%".into(), colors::RED));
+        let est = |t| context_chip(context_pct(None, Some(t)).unwrap());
+        assert_eq!(est(0), ("ctx 0%".into(), colors::MUTED));
+        assert_eq!(est(84_000), ("ctx 42%".into(), colors::MUTED));
+        assert_eq!(est(160_000), ("ctx 80%".into(), colors::ORANGE));
+        assert_eq!(est(179_999), ("ctx 89%".into(), colors::ORANGE));
+        assert_eq!(est(180_000), ("ctx 90%".into(), colors::RED));
+        assert_eq!(est(200_000), ("ctx 100%".into(), colors::RED));
         // Past 200K the session has the 1M window.
-        assert_eq!(context_chip(200_001), ("ctx 20%".into(), colors::MUTED));
-        assert_eq!(context_chip(950_000), ("ctx 95%".into(), colors::RED));
-        assert_eq!(context_chip(2_000_000).0, "ctx 100%");
+        assert_eq!(est(200_001), ("ctx 20%".into(), colors::MUTED));
+        assert_eq!(est(950_000), ("ctx 95%".into(), colors::RED));
+        assert_eq!(est(2_000_000).0, "ctx 100%");
+    }
+
+    #[test]
+    fn the_status_lines_context_wins_over_the_estimate() {
+        let u = Usage {
+            context_pct: Some(61.6),
+            ..Default::default()
+        };
+        assert_eq!(context_pct(Some(&u), Some(10_000)), Some(62));
+        assert_eq!(context_pct(Some(&Usage::default()), Some(10_000)), Some(5));
+        assert_eq!(context_pct(None, None), None);
+    }
+
+    #[test]
+    fn usage_and_limit_chips() {
+        let mut u = Usage {
+            model: Some("Opus".into()),
+            effort: Some("high".into()),
+            cost_usd: Some(1.234),
+            ..Default::default()
+        };
+        assert_eq!(usage_text(&u).as_deref(), Some("Opus high $1.23"));
+        assert_eq!(usage_text(&Usage::default()), None);
+        assert_eq!(limit_chip(&u), None);
+        let limit = |name: &str, used_pct| overseer_proto::Limit {
+            name: name.into(),
+            used_pct,
+            resets_at: None,
+        };
+        u.limits = vec![limit("five_hour", 79.0)];
+        assert_eq!(limit_chip(&u), None);
+        u.limits.push(limit("seven_day", 84.6));
+        assert_eq!(
+            limit_chip(&u),
+            Some(("7d limit 85%".into(), colors::ORANGE))
+        );
+        u.limits.push(limit("five_hour", 95.0));
+        assert_eq!(limit_chip(&u), Some(("5h limit 95%".into(), colors::RED)));
+        let line = header_line(&no_work(), 3, None, None, Some(&u)).unwrap();
+        assert_eq!(line.usage.as_deref(), Some("Opus high $1.23"));
+        assert_eq!(line.limit.map(|l| l.0).as_deref(), Some("5h limit 95%"));
     }
 
     #[test]
@@ -2131,7 +2252,7 @@ mod tests {
             pr(8, "main", None),
         ];
         let on = ("demo-api".to_string(), "feature/DEMO-12".to_string());
-        let line = header_line(&v, 2, Some(&on), None).unwrap();
+        let line = header_line(&v, 2, Some(&on), None, None).unwrap();
         let title = v.items[1].title.clone();
         assert_eq!(line.ticket, Some(("DEMO-12".to_string(), title)));
         assert_eq!(line.branch.as_deref(), Some("feature/DEMO-12"));
@@ -2145,19 +2266,19 @@ mod tests {
             }]
         );
         // No checkout read: the ticket alone, and no PRs.
-        let line = header_line(&v, 2, None, None).unwrap();
+        let line = header_line(&v, 2, None, None, None).unwrap();
         assert!(line.branch.is_none() && line.prs.is_empty() && line.ticket.is_some());
         // A branch with no ticket and no PR.
         let main = ("demo-api".to_string(), "demo-ws".to_string());
-        let line = header_line(&v, 3, Some(&main), None).unwrap();
+        let line = header_line(&v, 3, Some(&main), None, None).unwrap();
         assert_eq!((line.ticket, line.prs.len()), (None, 0));
         // Nothing known: no line at all.
-        assert_eq!(header_line(&v, 3, None, None), None);
+        assert_eq!(header_line(&v, 3, None, None, None), None);
         // The context alone is a line too.
-        let line = header_line(&v, 3, None, Some(50_000)).unwrap();
+        let line = header_line(&v, 3, None, Some(25), None).unwrap();
         assert_eq!(
             (line.ticket, line.branch, line.context),
-            (None, None, Some(50_000))
+            (None, None, Some(25))
         );
     }
 

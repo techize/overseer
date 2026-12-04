@@ -20,6 +20,7 @@ fn sample_info() -> SlotInfo {
         activity: None,
         session_note: None,
         held: false,
+        usage: None,
     }
 }
 

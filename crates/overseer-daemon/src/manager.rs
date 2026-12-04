@@ -62,6 +62,8 @@ struct Entry {
     /// The session has reported an OSC 7501 state: from then on those
     /// states decide its activity and hooks only add detail (#181).
     reports_status: bool,
+    /// What the session's status line last reported; cleared on exit.
+    usage: Option<overseer_proto::Usage>,
 }
 
 impl Entry {
@@ -74,6 +76,7 @@ impl Entry {
             session_note: None,
             activity_file: None,
             reports_status: false,
+            usage: None,
         }
     }
 
@@ -107,6 +110,7 @@ impl Entry {
     fn info(&self) -> SlotInfo {
         SlotInfo {
             activity: self.activity.clone(),
+            usage: self.usage.clone(),
             command: Some(self.command.clone()),
             session_note: self.session_note.clone(),
             ..self.slot.info()
@@ -388,6 +392,7 @@ impl SlotManager {
                 activity: None,
                 session_note: launch.ledger.session_note(row.slot).ok().flatten(),
                 held: false,
+                usage: None,
             };
             let session_id = if resumable {
                 row.session_id
@@ -436,6 +441,7 @@ impl SlotManager {
                 activity: None,
                 session_note: launch.ledger.session_note(id).ok().flatten(),
                 held: false,
+                usage: None,
             };
             self.restored[id as usize] = Some(Restored {
                 info,
@@ -607,6 +613,7 @@ impl SlotManager {
             activity: None,
             session_note: session.note.clone(),
             held: true,
+            usage: None,
         };
         let watch = Watch {
             pids: pids.clone(),
@@ -1023,6 +1030,26 @@ impl SlotManager {
         }
     }
 
+    /// Keeps a status line update from slot `slot`'s session and announces
+    /// the slot when it changed. Dropped for a slot that is not running and
+    /// for an update from an earlier run, as a hook is.
+    pub fn status_line(&self, slot: SlotId, run: Option<&str>, usage: overseer_proto::Usage) {
+        let mut slots = self.slots.lock().unwrap();
+        let Some(entry) = slots
+            .get_mut(slot as usize)
+            .and_then(Option::as_mut)
+            .filter(|e| matches!(e.slot.info().state, SlotState::Running { .. }))
+            .filter(|e| run.is_none_or(|run| run == e.slot.run()))
+        else {
+            return;
+        };
+        if entry.usage.as_ref() == Some(&usage) {
+            return;
+        }
+        entry.usage = Some(usage);
+        let _ = self.events.send(Event::SlotChanged(entry.info()));
+    }
+
     /// The slot's transcript recorded the end of a turn or an interrupt: a
     /// running slot still marked Needs you was answered (see
     /// [`after_turn`]).
@@ -1222,6 +1249,7 @@ impl SlotManager {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         }
     }
 
@@ -1936,6 +1964,7 @@ async fn monitor_exit(
         .filter(|e| Arc::ptr_eq(&e.slot, &slot))
         .map(|e| {
             e.set_activity(None);
+            e.usage = None;
             e.info()
         });
     if let Some(info) = current {

@@ -1950,6 +1950,7 @@ mod tests {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         }
     }
 

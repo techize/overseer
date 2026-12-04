@@ -1157,6 +1157,41 @@ p state=idle; exec cat"#;
     );
 }
 
+/// #182: a status line update shows on the slot's info; one from another
+/// run is dropped, and an exit clears it.
+#[tokio::test]
+async fn status_line_updates_show_on_the_slot() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(2).await, Response::Ok);
+    assert_eq!(c.next_change(2).await.usage, None);
+    let usage = overseer_proto::Usage {
+        model: Some("Opus".into()),
+        context_pct: Some(42.0),
+        cost_usd: Some(0.5),
+        ..Default::default()
+    };
+    let update = |run: Option<&str>, usage: &overseer_proto::Usage| Request::StatusLine {
+        slot: 2,
+        run: run.map(Into::into),
+        usage: Box::new(usage.clone()),
+    };
+    assert_eq!(
+        c.request(update(Some("not-this-run"), &usage)).await,
+        Response::Ok
+    );
+    assert_eq!(
+        c.list().await[2].usage,
+        None,
+        "another run's update applied"
+    );
+    assert_eq!(c.request(update(None, &usage)).await, Response::Ok);
+    assert_eq!(c.next_change(2).await.usage.as_ref(), Some(&usage));
+    assert_eq!(c.list().await[2].usage.as_ref(), Some(&usage));
+    assert_eq!(c.request(Request::StopSlot { id: 2 }).await, Response::Ok);
+    assert_eq!(c.exited_event(2).await.usage, None, "exit keeps the usage");
+}
+
 /// L1: a hook from the run before a restart of the same slot is dropped; one
 /// from this run, or with no run at all, is applied.
 #[tokio::test]

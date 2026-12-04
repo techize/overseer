@@ -596,6 +596,7 @@ impl Slot {
             activity: None,
             session_note: None,
             held: self.is_held(),
+            usage: None,
         }
     }
 

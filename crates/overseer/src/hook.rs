@@ -273,7 +273,7 @@ pub fn decision_json(answer: &Response, input: Option<&serde_json::Value>) -> Op
     }
 }
 
-fn read_stdin() -> Vec<u8> {
+pub(crate) fn read_stdin() -> Vec<u8> {
     let mut stdin = Vec::new();
     // A terminal would block forever waiting for EOF.
     if !std::io::stdin().is_terminal() {
@@ -282,7 +282,7 @@ fn read_stdin() -> Vec<u8> {
     stdin
 }
 
-fn runtime() -> Option<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Option<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -716,6 +716,7 @@ mod tests {
             }),
             session_note: None,
             held: false,
+            usage: None,
         }
     }
 

@@ -5,6 +5,7 @@ mod ctl;
 mod hook;
 mod mcp;
 mod outer;
+mod statusline;
 
 use clap::{Parser, Subcommand};
 use overseer_daemon::DaemonConfig;
@@ -43,6 +44,8 @@ enum Cmd {
     Attach { n: overseer_proto::SlotId },
     /// Relay a Claude Code hook event to the daemon (run by Claude, not by hand).
     Hook { event: String },
+    /// Send a slot's status line update to the daemon and print a short line (run by Claude, not by hand).
+    Statusline,
     /// Serve the lock and relay tools to a Claude session over MCP (run by Claude, not by hand).
     Mcp,
     /// Install the LaunchAgent that keeps the daemon running.
@@ -123,7 +126,10 @@ fn default_command() -> Vec<String> {
 fn main() {
     // Exit 2 blocks a Claude hook, and clap prints usage errors, so on the
     // hook path a parse failure is swallowed: silent, exit 0.
-    let cli = if std::env::args_os().nth(1).is_some_and(|a| a == "hook") {
+    let cli = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "hook" || a == "statusline")
+    {
         match Cli::try_parse() {
             Ok(cli) => cli,
             Err(_) => return,
@@ -154,6 +160,11 @@ fn main() {
         // No logger and no stderr: a hook must be silent and always exit 0.
         Cmd::Hook { event } => {
             hook::run(&event);
+            return;
+        }
+        // As a hook: no logger, and nothing on stdout but the line.
+        Cmd::Statusline => {
+            statusline::run();
             return;
         }
         // No logger: stdout carries the protocol, nothing else may use it.

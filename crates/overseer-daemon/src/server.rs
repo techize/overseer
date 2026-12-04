@@ -2177,6 +2177,14 @@ fn handle_request(
             );
             Response::Ok
         }
+        // Always Ok, as a hook.
+        Request::StatusLine { slot, run, usage } => {
+            manager
+                .lock()
+                .unwrap()
+                .status_line(slot, run.as_deref(), *usage);
+            Response::Ok
+        }
     }
 }
 

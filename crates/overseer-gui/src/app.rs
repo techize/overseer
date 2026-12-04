@@ -475,6 +475,7 @@ pub(crate) fn empty_slots() -> Vec<SlotInfo> {
             activity: None,
             session_note: None,
             held: false,
+            usage: None,
         })
         .collect()
 }
