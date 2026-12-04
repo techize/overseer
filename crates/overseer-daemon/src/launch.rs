@@ -272,6 +272,9 @@ pub struct LaunchFiles {
     pub role: PathBuf,
     /// The MCP config naming `overseer mcp` for this slot.
     pub mcp: PathBuf,
+    /// Folders outside the working folder the session may still edit,
+    /// passed as `--add-dir` (#185).
+    pub add_dirs: Vec<PathBuf>,
 }
 
 /// How the session id is given to claude.
@@ -324,7 +327,12 @@ fn shell_quote(s: &str) -> String {
 /// How often Claude Code re-runs the status line when nothing changed.
 const STATUS_LINE_EVERY_SECS: u64 = 30;
 
-fn settings_json(overseer_bin: &Path, guard: &Guardrails) -> String {
+/// True when `slot` is a worker held to its working folder.
+fn kept_in_worktree(slot: SlotId, guard: &Guardrails) -> bool {
+    slot != 0 && guard.keep_in_worktree
+}
+
+fn settings_json(overseer_bin: &Path, guard: &Guardrails, slot: SlotId) -> String {
     let bin = shell_quote(&overseer_bin.to_string_lossy());
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
@@ -366,6 +374,9 @@ fn settings_json(overseer_bin: &Path, guard: &Guardrails) -> String {
         // so they take those messages.
         "crossSessionInbound": "accept",
     });
+    if kept_in_worktree(slot, guard) {
+        settings["permissions"]["blockWritesOutsideWorkingDirectories"] = true.into();
+    }
     if guard.keep_transcripts_days > 0 {
         settings["cleanupPeriodDays"] = guard.keep_transcripts_days.into();
     }
@@ -433,6 +444,8 @@ pub struct Guardrails {
     pub retry_watchdog: bool,
     /// `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS`, in minutes; 0 writes none.
     pub retry_max_wait_mins: u64,
+    /// Worker slots get `permissions.blockWritesOutsideWorkingDirectories`.
+    pub keep_in_worktree: bool,
 }
 
 impl Guardrails {
@@ -590,10 +603,17 @@ pub fn write_slot_files(
         settings: dir.join("settings.json"),
         role: dir.join("role.md"),
         mcp: dir.join("mcp.json"),
+        // A worker held to its worktree still writes its session note and
+        // ticket folders in the notes folder with its file tools.
+        add_dirs: if kept_in_worktree(slot, &dirs.guardrails) && dirs.brain_writer {
+            vec![dirs.brain.clone()]
+        } else {
+            Vec::new()
+        },
     };
     std::fs::write(
         &files.settings,
-        settings_json(overseer_bin, &dirs.guardrails),
+        settings_json(overseer_bin, &dirs.guardrails, slot),
     )?;
     std::fs::write(&files.mcp, mcp_json(overseer_bin, slot))?;
     std::fs::write(&files.role, role_text)?;
@@ -642,6 +662,9 @@ pub fn claude_argv(
         "--append-system-prompt-file".into(),
         files.role.to_string_lossy().into_owned(),
     ]);
+    for dir in &files.add_dirs {
+        argv.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+    }
     if !permission_mode.is_empty() && !chooses_mode(base) {
         argv.extend(["--permission-mode".into(), permission_mode.to_string()]);
     }
@@ -693,6 +716,7 @@ mod tests {
             settings: "/st/slots/S2/settings.json".into(),
             role: "/st/slots/S2/role.md".into(),
             mcp: "/st/slots/S2/mcp.json".into(),
+            add_dirs: Vec::new(),
         }
     }
 
@@ -832,6 +856,7 @@ mod tests {
                 keep_transcripts_days: 3650,
                 retry_watchdog: true,
                 retry_max_wait_mins: 30,
+                keep_in_worktree: false,
             },
             ..RoleDirs::default()
         };
@@ -863,6 +888,55 @@ mod tests {
         let v = json(&f.settings);
         assert!(v.get("cleanupPeriodDays").is_none());
         assert!(v.get("env").is_none());
+    }
+
+    #[test]
+    fn workers_kept_in_their_worktree_may_still_edit_the_notes_folder() {
+        let dir = temp("keep-in-worktree");
+        let dirs = RoleDirs {
+            brain: PathBuf::from("/notes"),
+            brain_writer: true,
+            guardrails: Guardrails {
+                keep_in_worktree: true,
+                ..Guardrails::default()
+            },
+            ..RoleDirs::default()
+        };
+        let block = |v: &serde_json::Value| {
+            v["permissions"]["blockWritesOutsideWorkingDirectories"] == true
+        };
+        let f = write_slot_files(&dir, 3, "api", Path::new("/o"), &dirs, None).unwrap();
+        assert!(block(&json(&f.settings)));
+        assert_eq!(f.add_dirs, [PathBuf::from("/notes")]);
+        let argv = claude_argv(
+            &["claude".into()],
+            3,
+            "api",
+            &f,
+            Start::New("sid".into()),
+            "",
+            Some("go"),
+        );
+        let at = argv.iter().position(|a| a == "--add-dir").unwrap();
+        assert_eq!(argv[at + 1], "/notes");
+        assert!(at < argv.iter().position(|a| a == "--").unwrap());
+        // The coordinator is never held.
+        let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &dirs, None).unwrap();
+        assert!(!block(&json(&f.settings)));
+        assert!(f.add_dirs.is_empty());
+        // No notes writer: nothing to let through.
+        let quiet = RoleDirs {
+            brain_writer: false,
+            ..dirs.clone()
+        };
+        let f = write_slot_files(&dir, 3, "api", Path::new("/o"), &quiet, None).unwrap();
+        assert!(block(&json(&f.settings)));
+        assert!(f.add_dirs.is_empty());
+        // Off: no block and no extra folders.
+        let f =
+            write_slot_files(&dir, 3, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        assert!(!block(&json(&f.settings)));
+        assert!(f.add_dirs.is_empty());
     }
 
     #[test]

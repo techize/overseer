@@ -261,6 +261,15 @@ pub const CATALOGUE: &[Spec] = &[
          retry watchdog; 0 is no limit.",
         |c| int(c.retry_max_wait_mins),
     ),
+    daemon_note(
+        "workers_stay_in_worktree",
+        SESSIONS,
+        SettingKind::Bool,
+        "Worker slots refuse file edits outside their working folder, the ticket's \
+         worktree; the notes folder stays writable while the notes writer is on. Shell \
+         commands are not limited. Needs Claude Code 2.1.314 or later.",
+        |c| SettingValue::Bool(c.workers_stay_in_worktree),
+    ),
     daemon(
         "sprint_name",
         SPRINT,
