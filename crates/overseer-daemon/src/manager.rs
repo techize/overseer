@@ -12,7 +12,7 @@ use overseer_proto::{
 };
 use tokio::sync::broadcast;
 
-use crate::activity::{after_turn, apply};
+use crate::activity::{after_turn, apply, beside_status, from_status};
 use crate::env::BaseEnv;
 use crate::holder::{
     activity_path, client, end_by_pid, exit_path, holder_gone, holder_state, pid_path, socket_path,
@@ -23,7 +23,7 @@ use crate::launch::{
     write_slot_files, RoleDirs, Start,
 };
 use crate::ledger::{Ledger, SessionRow};
-use crate::slot::{spawn_spec, Attached, Slot};
+use crate::slot::{spawn_spec, Attached, Slot, StatusTx};
 
 pub const SLOT_COUNT: usize = 7;
 const DEFAULT_COLS: u16 = 80;
@@ -59,6 +59,9 @@ struct Entry {
     /// is written there at once, so the next daemon starts with it even
     /// after a crash or SIGKILL.
     activity_file: Option<PathBuf>,
+    /// The session has reported an OSC 7501 state: from then on those
+    /// states decide its activity and hooks only add detail (#181).
+    reports_status: bool,
 }
 
 impl Entry {
@@ -70,6 +73,7 @@ impl Entry {
             command,
             session_note: None,
             activity_file: None,
+            reports_status: false,
         }
     }
 
@@ -121,6 +125,36 @@ fn applies(entry: &Entry, ev: &HookEvent) -> bool {
 
 type Slots = Arc<Mutex<[Option<Entry>; SLOT_COUNT]>>;
 
+/// Applies each OSC 7501 state a slot reports to its activity (see
+/// [`from_status`]), until the manager is gone. A state from a run the
+/// slot no longer holds, or from a slot that is not running, is dropped,
+/// as a late hook is.
+fn apply_statuses(
+    rx: std::sync::mpsc::Receiver<(SlotId, String, crate::osc7501::Status)>,
+    slots: std::sync::Weak<Mutex<[Option<Entry>; SLOT_COUNT]>>,
+    events: broadcast::Sender<Event>,
+) {
+    for (id, run, status) in rx {
+        let Some(slots) = slots.upgrade() else {
+            return;
+        };
+        let mut slots = slots.lock().unwrap();
+        let Some(entry) = slots
+            .get_mut(id as usize)
+            .and_then(Option::as_mut)
+            .filter(|e| e.slot.run() == run)
+            .filter(|e| matches!(e.slot.info().state, SlotState::Running { .. }))
+        else {
+            continue;
+        };
+        entry.reports_status = true;
+        let next = from_status(entry.activity.as_ref(), &status, unix_now());
+        if entry.set_activity(next) {
+            let _ = events.send(Event::SlotChanged(entry.info()));
+        }
+    }
+}
+
 pub struct SlotManager {
     /// Where applied hook events go for the stretch tracker, once set.
     stretch_feed: Option<tokio::sync::mpsc::UnboundedSender<crate::stretches::Seen>>,
@@ -152,6 +186,9 @@ pub struct SlotManager {
     /// One per slot, held for the whole of any typing into it (a relay, an
     /// answer, a reply, an interrupt), so two senders never interleave.
     key_locks: Mutex<HashMap<SlotId, KeyLock>>,
+    /// Every slot's OSC 7501 states go here, to be applied by the thread
+    /// [`SlotManager::new`] starts.
+    status_tx: StatusTx,
 }
 
 /// Held while typing into one slot.
@@ -259,9 +296,16 @@ pub struct Attachment {
 
 impl SlotManager {
     pub fn new(default_command: Vec<String>, events: broadcast::Sender<Event>) -> Self {
+        let slots: Slots = Default::default();
+        let (status_tx, status_rx) = std::sync::mpsc::channel();
+        let (weak, tx) = (Arc::downgrade(&slots), events.clone());
+        std::thread::Builder::new()
+            .name("slot-status".into())
+            .spawn(move || apply_statuses(status_rx, weak, tx))
+            .expect("slot status thread");
         SlotManager {
             stretch_feed: None,
-            slots: Default::default(),
+            slots,
             default_command,
             events,
             env: BaseEnv::ready(crate::env::own_env()),
@@ -272,6 +316,7 @@ impl SlotManager {
             permission_mode: String::new(),
             holder: None,
             key_locks: Default::default(),
+            status_tx,
         }
     }
 
@@ -418,6 +463,7 @@ impl SlotManager {
             ledger: launch.ledger.clone(),
             shutting_down: self.shutting_down.clone(),
             runtime,
+            status_tx: self.status_tx.clone(),
         };
         let session = Session {
             command: row.map(|r| r.command.clone()).filter(|c| !c.is_empty()),
@@ -860,6 +906,7 @@ impl SlotManager {
         if let Some(old) = slots[id as usize].replace(entry) {
             old.slot.kill();
         }
+        slot.report_status(self.status_tx.clone());
         // Ledger writes are single-row SQLite statements done synchronously
         // here: the start path already forks a process synchronously, so a
         // spawn_blocking hop would buy nothing. The base command is recorded
@@ -905,6 +952,7 @@ impl SlotManager {
                 ledger: launch.ledger.clone(),
                 shutting_down: self.shutting_down.clone(),
                 runtime: tokio::runtime::Handle::current(),
+                status_tx: self.status_tx.clone(),
             };
             tokio::spawn(watch_lost(slot.clone(), ctx));
         }
@@ -965,7 +1013,11 @@ impl SlotManager {
                 at: unix_now(),
             });
         }
-        let next = apply(entry.activity.as_ref(), ev, unix_now());
+        let next = if entry.reports_status {
+            beside_status(entry.activity.as_ref(), ev, unix_now())
+        } else {
+            apply(entry.activity.as_ref(), ev, unix_now())
+        };
         if entry.set_activity(next) {
             let _ = self.events.send(Event::SlotChanged(entry.info()));
         }
@@ -979,7 +1031,8 @@ impl SlotManager {
         let Some(entry) = slots.get_mut(id as usize).and_then(Option::as_mut) else {
             return;
         };
-        if !matches!(entry.slot.info().state, SlotState::Running { .. }) {
+        // A session that reports its state said so already.
+        if entry.reports_status || !matches!(entry.slot.info().state, SlotState::Running { .. }) {
             return;
         }
         let next = after_turn(entry.activity.as_ref(), unix_now());
@@ -1381,6 +1434,7 @@ struct Reattach {
     ledger: Arc<Ledger>,
     shutting_down: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
+    status_tx: StatusTx,
 }
 
 /// The slot's session as the ledger and the last daemon left it.
@@ -1463,6 +1517,7 @@ fn install(
     }
     let info = entry.info();
     slots[id as usize] = Some(entry);
+    slot.report_status(ctx.status_tx.clone());
     slot.nudge_redraw();
     if is_claude(&command) {
         ctx.runtime.spawn(watch_trust(

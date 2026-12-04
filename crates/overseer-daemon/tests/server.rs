@@ -978,6 +978,16 @@ impl Client {
         }
     }
 
+    /// The next SlotChanged for `id` whose activity is of `kind`.
+    async fn next_kind(&mut self, id: u8, kind: ActivityKind) -> SlotInfo {
+        loop {
+            let info = self.next_change(id).await;
+            if info.activity.as_ref().is_some_and(|a| a.kind == kind) {
+                return info;
+            }
+        }
+    }
+
     async fn hook(&mut self, ev: HookEvent) {
         assert_eq!(
             self.request(Request::Hook(Box::new(ev))).await,
@@ -1095,6 +1105,56 @@ async fn hooks_for_slots_that_are_not_running_are_ignored() {
         }
     }
     assert_eq!(c.list().await[4].activity, None);
+}
+
+/// #181: a session that reports its state over OSC 7501 is shown by those
+/// states, and its hooks no longer change the kind: a `Stop` does not end a
+/// turn the session still reports as working.
+#[tokio::test]
+async fn reported_states_drive_activity_and_hooks_only_add_detail() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    let script = r#"stty raw -echo
+p() { printf '\033]7501;%s\033\\' "$1"; }
+p state=working; head -c1 >/dev/null
+p 'state=blocked:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI='; head -c1 >/dev/null
+p state=idle; exec cat"#;
+    let start = Request::StartSlot {
+        id: 2,
+        label: "t2".into(),
+        cwd: PathBuf::from("/tmp"),
+        command: Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
+        prompt: None,
+    };
+    assert_eq!(c.request(start).await, Response::Ok);
+    c.next_kind(2, ActivityKind::Working).await;
+
+    c.hook(hook(2, HookKind::Stop)).await;
+    let mut tool = hook(2, HookKind::PostToolUse);
+    tool.tool = Some("Read".into());
+    c.hook(tool).await;
+    let a = c.list().await[2].activity.clone().expect("activity set");
+    assert_eq!(a.kind, ActivityKind::Working, "a Stop hook ended the turn");
+    assert_eq!(a.now_doing.as_deref(), Some("Read"));
+
+    let key = Frame::Input {
+        id: 2,
+        data: Bytes::from_static(b"x"),
+    };
+    c.send(key.clone()).await;
+    let info = c.next_kind(2, ActivityKind::NeedsYou).await;
+    assert_eq!(
+        activity_of(&info).reason.as_deref(),
+        Some("trust this folder")
+    );
+    c.send(key).await;
+    c.next_kind(2, ActivityKind::Idle).await;
+    c.hook(hook(2, HookKind::UserPromptSubmit)).await;
+    assert_eq!(
+        c.list().await[2].activity.as_ref().map(|a| a.kind),
+        Some(ActivityKind::Idle),
+        "a hook changed the kind"
+    );
 }
 
 /// L1: a hook from the run before a restart of the same slot is dropped; one

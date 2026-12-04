@@ -113,8 +113,8 @@ impl Backend {
 
 /// The output callback every backend gets: each chunk goes to the ring, the
 /// broadcast and the screen, and its arrival is noted in `last_output`.
-/// Each OSC 7501 state the program reports is logged when it changes.
-/// Dropping it (when the stream ends) drops `out`, which closes the
+/// Each OSC 7501 state the program reports is logged when it changes and
+/// handed to `status` (see [`Slot::report_status`]). Dropping it (when the stream ends) drops `out`, which closes the
 /// broadcast.
 fn feeder(
     id: SlotId,
@@ -122,8 +122,9 @@ fn feeder(
     screen: Arc<Mutex<TermBridge>>,
     out: broadcast::Sender<Bytes>,
     last_output: Arc<Mutex<Option<Instant>>>,
+    status: Arc<Mutex<StatusCell>>,
 ) -> OnOutput {
-    let mut status = StatusLog::new(id);
+    let mut status = StatusLog::new(id, status);
     Box::new(move |chunk| {
         *last_output.lock().unwrap() = Some(Instant::now());
         status.feed(chunk);
@@ -143,25 +144,47 @@ fn feeder(
     })
 }
 
+/// Where a slot's OSC 7501 states go: `(slot, run, status)`.
+pub type StatusTx = std::sync::mpsc::Sender<(SlotId, String, osc7501::Status)>;
+
+/// The latest OSC 7501 state a slot's program reported, and where to send
+/// the next ones once someone asks (see [`Slot::report_status`]).
+#[derive(Default)]
+pub struct StatusCell {
+    last: Option<osc7501::Status>,
+    to: Option<(StatusTx, String)>,
+}
+
+impl StatusCell {
+    fn set(&mut self, slot: SlotId, status: osc7501::Status) {
+        if let Some((tx, run)) = &self.to {
+            let _ = tx.send((slot, run.clone(), status.clone()));
+        }
+        self.last = Some(status);
+    }
+}
+
 /// Logs the OSC 7501 states a slot's program reports, each only when it
-/// differs from the one before.
+/// differs from the one before, and keeps each readable one in `cell`.
 struct StatusLog {
     slot: SlotId,
     scanner: osc7501::Scanner,
     last: Option<String>,
+    cell: Arc<Mutex<StatusCell>>,
 }
 
 impl StatusLog {
-    fn new(slot: SlotId) -> Self {
+    fn new(slot: SlotId, cell: Arc<Mutex<StatusCell>>) -> Self {
         StatusLog {
             slot,
             scanner: osc7501::Scanner::default(),
             last: None,
+            cell,
         }
     }
 
     fn feed(&mut self, chunk: &[u8]) {
-        let (slot, last) = (self.slot, &mut self.last);
+        let (slot, last, cell) = (self.slot, &mut self.last, &self.cell);
         self.scanner.feed(chunk, |seen| {
             let osc7501::Seen::Status(data) = seen else {
                 return;
@@ -170,7 +193,10 @@ impl StatusLog {
                 return;
             }
             match osc7501::parse(&data) {
-                Some(s) => tracing::info!("{} status {s}", slot_name(slot)),
+                Some(s) => {
+                    tracing::info!("{} status {s}", slot_name(slot));
+                    cell.lock().unwrap().set(slot, s);
+                }
                 None => tracing::info!("{} status unreadable: {data:?}", slot_name(slot)),
             }
             *last = Some(data);
@@ -224,6 +250,8 @@ pub struct Slot {
     last_output: Arc<Mutex<Option<Instant>>>,
     /// When [`Slot::nudge_redraw`] asked for a redraw that is not over yet.
     nudged: Mutex<Option<Instant>>,
+    /// The program's OSC 7501 state reports.
+    status: Arc<Mutex<StatusCell>>,
 }
 
 /// A token no other spawn in any daemon run shares: the daemon's pid and a
@@ -269,11 +297,19 @@ impl Slot {
         let screen = Arc::new(Mutex::new(TermBridge::new(cols as usize, rows as usize, 0)));
         let out_weak = out.downgrade();
         let last_output = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(StatusCell::default()));
         // The pty drops the feeder, and with it `out`, when the output
         // stream ends, which closes the broadcast.
         let pty = LocalPty::spawn(
             &spec,
-            feeder(id, ring.clone(), screen.clone(), out, last_output.clone()),
+            feeder(
+                id,
+                ring.clone(),
+                screen.clone(),
+                out,
+                last_output.clone(),
+                status.clone(),
+            ),
         )?;
 
         Ok(Slot {
@@ -291,6 +327,7 @@ impl Slot {
             run: spec.run,
             last_output,
             nudged: Mutex::new(None),
+            status,
         })
     }
 
@@ -338,12 +375,14 @@ impl Slot {
         )));
         let out_weak = out.downgrade();
         let last_output = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(StatusCell::default()));
         let pty = greeting.serve(feeder(
             hello.slot,
             ring.clone(),
             screen.clone(),
             out,
             last_output.clone(),
+            status.clone(),
         ))?;
         Ok(Slot {
             id: hello.slot,
@@ -360,6 +399,7 @@ impl Slot {
             run: hello.run,
             last_output,
             nudged: Mutex::new(None),
+            status,
         })
     }
 
@@ -387,6 +427,17 @@ impl Slot {
     /// This spawn's `OVERSEER_RUN`.
     pub fn run(&self) -> &str {
         &self.run
+    }
+
+    /// Sends the program's OSC 7501 states to `tx` from now on, tagged with
+    /// this slot's id and run, starting with the latest one already seen
+    /// (a reattached slot's replay may hold one).
+    pub fn report_status(&self, tx: StatusTx) {
+        let mut cell = self.status.lock().unwrap();
+        if let Some(last) = &cell.last {
+            let _ = tx.send((self.id, self.run.clone(), last.clone()));
+        }
+        cell.to = Some((tx, self.run.clone()));
     }
 
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
