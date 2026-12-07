@@ -808,6 +808,7 @@ mod tests {
             prs,
             sprint_day: None,
             notes_off: None,
+            usage: Vec::new(),
         }
     }
 

@@ -339,6 +339,7 @@ mod tests {
     fn view(items: Vec<WorkItem>) -> WorkView {
         WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items,
             sources: vec![],
             notices: vec![],

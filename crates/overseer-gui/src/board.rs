@@ -1654,6 +1654,7 @@ mod tests {
     fn no_work() -> WorkView {
         WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![],
             sources: vec![],
             notices: vec![],

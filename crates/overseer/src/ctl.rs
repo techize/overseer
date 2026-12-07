@@ -2012,6 +2012,7 @@ mod tests {
         use overseer_proto::SourceStatus;
         WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![WorkItem {
                 key: "ov-3".into(),
                 kind: ItemKind::Bead,

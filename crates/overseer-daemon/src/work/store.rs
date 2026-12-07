@@ -35,7 +35,7 @@ use super::detail::{
 use super::jira_api::{run_blocking, run_blocking_for, ActiveSprint, JiraApi};
 use super::ownership::{decide, promotions, Decision};
 use super::sprint::{
-    newest_sprint_folder, parse_ymd, sprint_day, sprint_folder_name, sprint_label,
+    newest_sprint_folder, parse_ymd, sprint_day, sprint_folder_name, sprint_label, to_days,
     weekdays_between, Ymd,
 };
 use super::stages::Stages;
@@ -842,6 +842,32 @@ impl WorkStore {
                 .sprint_dates(&cache)
                 .and_then(|(start, days)| sprint_day(start, days, today())),
             notes_off: self.notes_off.clone(),
+            usage: self
+                .sprint_dates(&cache)
+                .map(|(start, _)| self.usage_since(start, unix_now()))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Claude cost and active time per ticket from the local midnight of
+    /// `start` to `now`.
+    fn usage_since(&self, start: Ymd, now: i64) -> Vec<overseer_proto::TicketUsage> {
+        let today = local_date(now);
+        let days_back = to_days(Ymd {
+            y: today.year,
+            m: today.month,
+            d: today.day,
+        }) - to_days(start);
+        // Noon of the start day, then its midnight: a clock change on the
+        // way back moves noon by an hour, never into another day.
+        let noon = crate::session_logs::local_day_start(now) - days_back * 86_400 + 43_200;
+        let since = crate::session_logs::local_day_start(noon);
+        match self.ledger.usage_since(since) {
+            Ok(rows) => crate::otel::ticket_usage(&rows),
+            Err(e) => {
+                tracing::warn!("cannot read the sprint's usage: {e:#}");
+                Vec::new()
+            }
         }
     }
 
@@ -2243,6 +2269,37 @@ mod tests {
             events,
             BaseEnv::ready(vec![]),
         )
+    }
+
+    #[test]
+    fn usage_counts_from_the_sprint_start_day() {
+        let s = store(r"DEMO-\d+");
+        let now = 1_795_000_000; // a fixed moment in November 2026
+        let day = |back: i64| crate::session_logs::local_day_start(now - back * 86_400);
+        let start = local_date(now - 2 * 86_400);
+        let start = Ymd {
+            y: start.year,
+            m: start.month,
+            d: start.day,
+        };
+        let adds = |cost| crate::otel::Totals {
+            cost,
+            input: 100,
+            output: 50,
+            active_secs: 120.0,
+            ..Default::default()
+        };
+        s.ledger.add_usage(2, "a", day(3), &adds(9.0)).unwrap();
+        s.ledger.add_usage(2, "a", day(2), &adds(1.0)).unwrap();
+        s.ledger.add_usage(2, "a", day(0), &adds(0.5)).unwrap();
+        let u = s.usage_since(start, now);
+        assert_eq!(u.len(), 1, "{u:?}");
+        assert_eq!(u[0].ticket, "S2");
+        assert_eq!(u[0].cost, 1.5, "the day before the sprint is left out");
+        assert_eq!(u[0].active_minutes, 4.0);
+        assert_eq!(u[0].tokens, 300);
+        // No sprint start: the board gets no figures.
+        assert!(s.view().usage.is_empty());
     }
 
     #[test]

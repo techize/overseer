@@ -683,6 +683,7 @@ mod tests {
     fn view() -> WorkView {
         WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![
                 item("DEMO-12", "Login page", None, None),
                 item("ov-3", "Fix the redirect", Some("DEMO-12"), Some(2)),

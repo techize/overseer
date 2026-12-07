@@ -703,6 +703,7 @@ mod tests {
                 slots: (0..7).map(empty_slot).collect(),
                 work: WorkView {
                     notes_off: None,
+                    usage: Vec::new(),
                     items: vec![
                         item("DEMO-12", ItemKind::Ticket, None, None),
                         item("DEMO-13", ItemKind::Ticket, None, None),
