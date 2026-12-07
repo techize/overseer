@@ -1279,6 +1279,20 @@ pub enum Request {
         from: Option<SlotId>,
         text: String,
     },
+    /// A slot asks Jonathan to approve an outward-facing `draft` (a ticket
+    /// comment, a chat message, a merge). `kind` defaults to `write`.
+    RequestApproval {
+        slot: SlotId,
+        title: String,
+        #[serde(default)]
+        kind: String,
+        draft: String,
+    },
+    /// Jonathan answers approval `id`; the answer is relayed to its slot.
+    DecideApproval {
+        id: i64,
+        decision: ApprovalDecision,
+    },
     /// Ask the daemon which build it runs.
     DaemonInfo,
     /// `Response::Text`: a slot's live screen as text, and what the relay
@@ -1471,6 +1485,33 @@ pub struct CoordView {
     pub reports: Vec<Report>,
     /// Slots with an unanswered status request, and when it was asked.
     pub status_asked: Vec<(SlotId, i64)>,
+    /// Drafts waiting for Jonathan's approval, oldest first.
+    #[serde(default)]
+    pub approvals: Vec<Approval>,
+}
+
+/// A slot's draft waiting for Jonathan's approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: i64,
+    pub slot: SlotId,
+    pub title: String,
+    /// What the draft is: `write` by default, or `comment`, `merge`.
+    pub kind: String,
+    pub draft: String,
+    /// When it was asked (unix seconds).
+    pub at: i64,
+}
+
+/// Jonathan's answer to an approval request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    Approve,
+    /// Approve, with `text` used instead of the draft.
+    Edit {
+        text: String,
+    },
+    Skip,
 }
 
 impl CoordView {
@@ -2437,6 +2478,14 @@ mod tests {
             ],
             reports: vec![rep(3, 30, 3), rep(2, 20, 4), rep(1, 10, 3)],
             status_asked: vec![(3, 40)],
+            approvals: vec![Approval {
+                id: 7,
+                slot: 3,
+                title: "comment on DEMO-12".into(),
+                kind: "comment".into(),
+                draft: "Fixed in demo-api.".into(),
+                at: 50,
+            }],
         }
     }
 
@@ -2546,11 +2595,40 @@ mod tests {
                 from: None,
                 text: "all quiet".into(),
             },
+            Request::RequestApproval {
+                slot: 3,
+                title: "comment on DEMO-12".into(),
+                kind: "comment".into(),
+                draft: "Fixed.".into(),
+            },
+            Request::DecideApproval {
+                id: 7,
+                decision: ApprovalDecision::Approve,
+            },
+            Request::DecideApproval {
+                id: 7,
+                decision: ApprovalDecision::Edit {
+                    text: "Fixed in demo-api.".into(),
+                },
+            },
+            Request::DecideApproval {
+                id: 7,
+                decision: ApprovalDecision::Skip,
+            },
         ];
         for r in reqs {
             let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
             assert_eq!(back, r);
         }
+        let ask: Request =
+            serde_json::from_str(r#"{"type":"RequestApproval","slot":2,"title":"t","draft":"d"}"#)
+                .unwrap();
+        assert!(matches!(ask, Request::RequestApproval { kind, .. } if kind.is_empty()));
+        // A view from an older daemon has no approvals.
+        let mut old = serde_json::to_value(coord()).unwrap();
+        old.as_object_mut().unwrap().remove("approvals");
+        let old: CoordView = serde_json::from_value(old).unwrap();
+        assert!(old.approvals.is_empty());
         let reject: PlanDecision = serde_json::from_str(r#"{"Reject":{}}"#).unwrap();
         assert_eq!(
             reject,

@@ -1,6 +1,7 @@
 //! GPUI front end for Overseer.
 
 pub mod app;
+pub mod approval_view;
 pub mod attention_view;
 pub mod board;
 pub mod conversation_pane;

@@ -7,10 +7,10 @@ use bytes::Bytes;
 use overseer_daemon::locks::targets::{default_patterns, load_patterns, Pattern};
 use overseer_daemon::{run, DaemonConfig};
 use overseer_proto::{
-    read_frame, write_frame, Activity, ActivityKind, BashCheck, BoardView, ClaimKind, CoordView,
-    Event, Frame, HookEvent, HookKind, ItemKind, LockView, Plan, PlanDecision, PlanSlot, PlanState,
-    PlanTarget, PlanWorktree, RelayKind, RelayState, ReportKind, Request, Response, Sender,
-    SlotInfo, SlotState, SourceStatus, WorkItem, WorkView,
+    read_frame, write_frame, Activity, ActivityKind, ApprovalDecision, BashCheck, BoardView,
+    ClaimKind, CoordView, Event, Frame, HookEvent, HookKind, ItemKind, LockView, Plan,
+    PlanDecision, PlanSlot, PlanState, PlanTarget, PlanWorktree, RelayKind, RelayState, ReportKind,
+    Request, Response, Sender, SlotInfo, SlotState, SourceStatus, WorkItem, WorkView,
 };
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
@@ -4827,6 +4827,133 @@ async fn a_status_request_goes_when_the_session_ends() {
         sleep(Duration::from_millis(50)).await;
     }
     assert!(cleared, "status asked still shown after S3 exited");
+}
+
+impl Client {
+    async fn ask_approval(&mut self, slot: u8, title: &str, draft: &str) -> Response {
+        self.request(Request::RequestApproval {
+            slot,
+            title: title.into(),
+            kind: String::new(),
+            draft: draft.into(),
+        })
+        .await
+    }
+
+    async fn decide(&mut self, id: i64, decision: ApprovalDecision) -> Response {
+        self.request(Request::DecideApproval { id, decision }).await
+    }
+}
+
+#[tokio::test]
+async fn approvals_show_on_the_board_and_each_answer_reaches_its_slot() {
+    let (s2, s3) = (box_stub("approve-s2"), box_stub("approve-s3"));
+    let d = start_daemon_with(temp_socket(), s2.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(2, &s2).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(2, HookKind::SessionStart)).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    let resp = c
+        .ask_approval(3, "comment on DEMO-12", "Fixed in demo-api.")
+        .await;
+    assert_eq!(
+        resp,
+        Response::Text {
+            text: "approval #1 is on the board; wait for the answer".into()
+        }
+    );
+    assert!(matches!(
+        c.ask_approval(2, "merge demo-api", "Merge PR 4.").await,
+        Response::Text { .. }
+    ));
+    assert!(matches!(
+        c.ask_approval(3, "deploy demo-api", "Deploy to example.test.")
+            .await,
+        Response::Text { .. }
+    ));
+    let pending = c.coord().await.approvals;
+    let ids: Vec<i64> = pending.iter().map(|a| a.id).collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+    assert_eq!(pending[0].kind, "write");
+    assert_eq!(pending[0].slot, 3);
+
+    assert_eq!(c.decide(1, ApprovalDecision::Approve).await, Response::Ok);
+    let go = "Overseer: Approved: comment on DEMO-12 (#1). Go ahead.";
+    assert_eq!(s3.read_until(&pasted(go)).await, pasted(go));
+    assert_eq!(c.decide(2, ApprovalDecision::Skip).await, Response::Ok);
+    let skip = "Overseer: Skipped: merge demo-api (#2). Do not do it.";
+    assert_eq!(s2.read_until(&pasted(skip)).await, pasted(skip));
+    let edit = ApprovalDecision::Edit {
+        text: "Deploy to staging.example.test.".into(),
+    };
+    assert_eq!(c.decide(3, edit).await, Response::Ok);
+    let to_s3: Vec<String> = c
+        .locks()
+        .await
+        .relays
+        .into_iter()
+        .filter(|r| r.to == 3)
+        .map(|r| r.text)
+        .collect();
+    assert!(
+        to_s3.iter().any(|t| t
+            == "Approved with changes: deploy demo-api (#3). Use this text instead:\nDeploy to staging.example.test."),
+        "{to_s3:?}"
+    );
+    assert!(c.coord().await.approvals.is_empty());
+    // Once only, and only known ids.
+    let resp = c.decide(1, ApprovalDecision::Skip).await;
+    assert!(is_error(&resp, "no approval #1 is waiting"), "{resp:?}");
+    let resp = c.decide(42, ApprovalDecision::Approve).await;
+    assert!(is_error(&resp, "no approval #42 is waiting"), "{resp:?}");
+}
+
+#[tokio::test]
+async fn approval_limits() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    let resp = c.ask_approval(9, "t", "d").await;
+    assert!(is_error(&resp, "invalid slot id 9"), "{resp:?}");
+    let resp = c.ask_approval(3, " ", "d").await;
+    assert!(is_error(&resp, "the title is empty"), "{resp:?}");
+    let resp = c.ask_approval(3, &"x".repeat(201), "d").await;
+    assert!(
+        is_error(&resp, "the title is longer than 200 characters"),
+        "{resp:?}"
+    );
+    let resp = c.ask_approval(3, "t", &"x".repeat(4001)).await;
+    assert!(
+        is_error(&resp, "the draft is longer than 4000 characters"),
+        "{resp:?}"
+    );
+    assert!(c.coord().await.approvals.is_empty());
+}
+
+#[tokio::test]
+async fn approvals_go_when_the_session_ends() {
+    let s3 = box_stub("approve-gone-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    assert!(matches!(
+        c.ask_approval(3, "comment on DEMO-12", "Done.").await,
+        Response::Text { .. }
+    ));
+    assert_eq!(c.coord().await.approvals.len(), 1);
+    assert_eq!(c.request(Request::StopSlot { id: 3 }).await, Response::Ok);
+    c.exited_event(3).await;
+    let mut cleared = false;
+    for _ in 0..40 {
+        if c.coord().await.approvals.is_empty() {
+            cleared = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(cleared, "approval still shown after S3 exited");
+    let resp = c.decide(1, ApprovalDecision::Approve).await;
+    assert!(is_error(&resp, "no approval #1 is waiting"), "{resp:?}");
 }
 
 #[tokio::test]

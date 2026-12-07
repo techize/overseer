@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use overseer_proto::msg::{
-    BuildState, LockView, Notice, Plan, PlanRecord, PlanState, PullRequest, QueueEntry, QueueState,
-    Report, ReportKind, Sender, SlotId, Stage, Stamped, Summary,
+    Approval, BuildState, LockView, Notice, Plan, PlanRecord, PlanState, PullRequest, QueueEntry,
+    QueueState, Report, ReportKind, Sender, SlotId, Stage, Stamped, Summary,
 };
 use rusqlite::Connection;
 
@@ -272,7 +272,15 @@ const V17_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage (
     PRIMARY KEY (slot, session_id, day));
 CREATE INDEX IF NOT EXISTS usage_day ON usage (day)";
 
-const VERSION: i64 = 17;
+/// What version 18 adds: drafts a slot asks Jonathan to approve (#224).
+/// `state` is `pending`, `approved`, `edited`, `skipped` or `dropped`.
+const V18_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, title TEXT NOT NULL,
+    kind TEXT NOT NULL, draft TEXT NOT NULL, at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', decided_at INTEGER);
+CREATE INDEX IF NOT EXISTS approvals_state ON approvals (state, at)";
+
+const VERSION: i64 = 18;
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -286,7 +294,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 17] = [
+    let steps: [(i64, &str); 18] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -304,6 +312,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (15, V15_SCHEMA),
         (16, V16_SCHEMA),
         (17, V17_SCHEMA),
+        (18, V18_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1578,6 +1587,97 @@ impl Ledger {
         let mut stmt = conn.prepare("SELECT slot, at FROM status_requests ORDER BY slot")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Records a pending approval request; returns its id.
+    pub fn add_approval(
+        &self,
+        slot: SlotId,
+        title: &str,
+        kind: &str,
+        draft: &str,
+        now: i64,
+    ) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO approvals (slot, title, kind, draft, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![slot, title, kind, draft, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Pending approval requests, oldest first.
+    pub fn pending_approvals(&self) -> Result<Vec<Approval>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, slot, title, kind, draft, at FROM approvals
+             WHERE state = 'pending' ORDER BY at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Approval {
+                id: r.get(0)?,
+                slot: r.get(1)?,
+                title: r.get(2)?,
+                kind: r.get(3)?,
+                draft: r.get(4)?,
+                at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Sets pending approval `id` to `state`. `None` when no pending one has
+    /// that id, else the request as it was.
+    pub fn decide_approval(&self, id: i64, state: &str, now: i64) -> Result<Option<Approval>> {
+        self.transaction(|c| {
+            let found = c
+                .query_row(
+                    "SELECT id, slot, title, kind, draft, at FROM approvals
+                     WHERE id = ?1 AND state = 'pending'",
+                    rusqlite::params![id],
+                    |r| {
+                        Ok(Approval {
+                            id: r.get(0)?,
+                            slot: r.get(1)?,
+                            title: r.get(2)?,
+                            kind: r.get(3)?,
+                            draft: r.get(4)?,
+                            at: r.get(5)?,
+                        })
+                    },
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(e),
+                })?;
+            if found.is_some() {
+                c.execute(
+                    "UPDATE approvals SET state = ?2, decided_at = ?3 WHERE id = ?1",
+                    rusqlite::params![id, state, now],
+                )?;
+            }
+            Ok(found)
+        })
+    }
+
+    /// Puts decided approval `id` back to pending.
+    pub fn reopen_approval(&self, id: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE approvals SET state = 'pending', decided_at = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Marks `slot`'s pending approvals `dropped`; returns how many.
+    pub fn drop_approvals(&self, slot: SlotId, now: i64) -> Result<usize> {
+        let n = self.conn().execute(
+            "UPDATE approvals SET state = 'dropped', decided_at = ?2
+             WHERE slot = ?1 AND state = 'pending'",
+            rusqlite::params![slot, now],
+        )?;
+        Ok(n)
     }
 
     /// Records the last `backup` or `sync` run as `(at, ok, detail)`.
@@ -2919,6 +3019,61 @@ mod tests {
         assert!(l.slot_facts().unwrap().is_empty());
         assert!(l.slot_haikus().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_v17_ledger_keeps_its_rows_and_gains_approvals() {
+        let path = temp_db("migrate-v18");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\n{V6_SCHEMA};\n{V7_SCHEMA};\n{V8_SCHEMA};\n{V9_SCHEMA};\n{V10_SCHEMA};\n{V11_SCHEMA};\n{V12_SCHEMA};\n{V13_SCHEMA};\n{V14_SCHEMA};\n{V15_SCHEMA};\n{V16_SCHEMA};\n{V17_SCHEMA};\nINSERT INTO slot_seen (slot, at) VALUES (3, 100);\nPRAGMA user_version = 17;"
+            ))
+            .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), VERSION);
+        assert_eq!(l.slot_seen(3).unwrap(), Some(100));
+        assert!(l.pending_approvals().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn approvals_are_listed_decided_and_dropped() {
+        let l = Ledger::in_memory();
+        let a = l
+            .add_approval(3, "comment on DEMO-12", "comment", "Fixed.", 200)
+            .unwrap();
+        let b = l
+            .add_approval(4, "merge demo-api", "merge", "Merge it.", 100)
+            .unwrap();
+        let c = l
+            .add_approval(3, "deploy", "write", "Deploy.", 300)
+            .unwrap();
+        let ids: Vec<i64> = l
+            .pending_approvals()
+            .unwrap()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec![b, a, c], "oldest first");
+        let decided = l.decide_approval(a, "approved", 400).unwrap().unwrap();
+        assert_eq!(decided.title, "comment on DEMO-12");
+        assert!(
+            l.decide_approval(a, "skipped", 410).unwrap().is_none(),
+            "once only"
+        );
+        assert!(l.decide_approval(99, "skipped", 410).unwrap().is_none());
+        assert_eq!(l.drop_approvals(3, 500).unwrap(), 1);
+        assert_eq!(l.drop_approvals(3, 500).unwrap(), 0);
+        let ids: Vec<i64> = l
+            .pending_approvals()
+            .unwrap()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec![b]);
     }
 
     #[test]

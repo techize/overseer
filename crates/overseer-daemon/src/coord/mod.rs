@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use overseer_proto::msg::{
-    slot_name, ActivityKind, CoordView, Event, RelayKind, ReportKind, Response, Sender, SlotId,
-    SlotInfo, SlotState,
+    slot_name, ActivityKind, ApprovalDecision, CoordView, Event, RelayKind, ReportKind, Response,
+    Sender, SlotId, SlotInfo, SlotState,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -29,6 +29,10 @@ pub const MAX_TEXT: usize = 2000;
 const VIEW_REPORTS: usize = 100;
 /// Plans in `CoordView.plans`.
 const VIEW_PLANS: usize = 20;
+/// The longest approval title, in characters.
+pub const MAX_APPROVAL_TITLE: usize = 200;
+/// The longest approval draft, in characters.
+pub const MAX_APPROVAL_DRAFT: usize = 4000;
 
 pub struct CoordService {
     ledger: Arc<Ledger>,
@@ -51,15 +55,31 @@ fn error(message: impl Into<String>) -> Response {
 /// `text` trimmed, em dashes turned into hyphens, and checked to be 1 to
 /// 2000 characters. `what` names it in the refusal (`summary`, `report`).
 pub fn clean_text(text: &str, what: &str) -> Result<String, String> {
+    clean_text_up_to(text, what, MAX_TEXT)
+}
+
+/// `clean_text` with a limit of `max` characters.
+pub fn clean_text_up_to(text: &str, what: &str, max: usize) -> Result<String, String> {
     let text = text.replace('\u{2014}', "-");
     let text = text.trim();
     if text.is_empty() {
         return Err(format!("the {what} is empty"));
     }
-    if text.chars().count() > MAX_TEXT {
-        return Err(format!("the {what} is longer than {MAX_TEXT} characters"));
+    if text.chars().count() > max {
+        return Err(format!("the {what} is longer than {max} characters"));
     }
     Ok(text.to_string())
+}
+
+/// The relay that tells a slot Jonathan's answer to approval `id`.
+pub fn approval_relay(id: i64, title: &str, decision: &ApprovalDecision) -> String {
+    match decision {
+        ApprovalDecision::Approve => format!("Approved: {title} (#{id}). Go ahead."),
+        ApprovalDecision::Edit { text } => {
+            format!("Approved with changes: {title} (#{id}). Use this text instead:\n{text}")
+        }
+        ApprovalDecision::Skip => format!("Skipped: {title} (#{id}). Do not do it."),
+    }
 }
 
 /// Refuses anyone but S0 and the user (`from` of `None`, through `ctl`).
@@ -94,6 +114,7 @@ impl CoordService {
             plans: or_default("plans", self.ledger.plans(VIEW_PLANS)),
             reports: or_default("reports", self.ledger.reports(VIEW_REPORTS)),
             status_asked: or_default("status requests", self.ledger.status_asked()),
+            approvals: or_default("approvals", self.ledger.pending_approvals()),
         }
     }
 
@@ -109,6 +130,7 @@ impl CoordService {
                 Vec::new()
             }),
             status_asked: Vec::new(),
+            approvals: Vec::new(),
         }
     }
 
@@ -119,11 +141,22 @@ impl CoordService {
     /// A slot's session ended or was replaced: a status request it never
     /// answered goes, so the board does not show it against a session
     /// that is gone and a fresh session does not inherit it.
+    /// Its pending approval requests are dropped the same way.
     pub fn session_ended(&self, slot: SlotId) {
-        match self.ledger.answer_status(slot) {
-            Ok(true) => self.announce(),
-            Ok(false) => {}
-            Err(e) => tracing::warn!("dropping {}'s status request: {e:#}", slot_name(slot)),
+        let mut changed = match self.ledger.answer_status(slot) {
+            Ok(answered) => answered,
+            Err(e) => {
+                tracing::warn!("dropping {}'s status request: {e:#}", slot_name(slot));
+                false
+            }
+        };
+        let now = crate::work::store::unix_now();
+        match self.ledger.drop_approvals(slot, now) {
+            Ok(n) => changed |= n > 0,
+            Err(e) => tracing::warn!("dropping {}'s approvals: {e:#}", slot_name(slot)),
+        }
+        if changed {
+            self.announce();
         }
     }
 
@@ -192,6 +225,79 @@ impl CoordService {
             if let Err(e) = self.tell(locks, 0, &relay, now) {
                 return error(format!("ledger: {e:#}"));
             }
+        }
+        self.announce();
+        Response::Ok
+    }
+
+    /// `request_approval`: records `slot`'s draft for Jonathan to approve.
+    pub fn request_approval(
+        &self,
+        slot: SlotId,
+        title: &str,
+        kind: &str,
+        draft: &str,
+        now: i64,
+    ) -> Response {
+        if !valid_id(slot) {
+            return error(format!("invalid slot id {slot}"));
+        }
+        let title = match clean_text_up_to(title, "title", MAX_APPROVAL_TITLE) {
+            Ok(t) => t,
+            Err(message) => return error(message),
+        };
+        let draft = match clean_text_up_to(draft, "draft", MAX_APPROVAL_DRAFT) {
+            Ok(t) => t,
+            Err(message) => return error(message),
+        };
+        let kind = match kind.trim() {
+            "" => "write".to_string(),
+            k => k.chars().take(40).collect(),
+        };
+        let id = match self.ledger.add_approval(slot, &title, &kind, &draft, now) {
+            Ok(id) => id,
+            Err(e) => return error(format!("ledger: {e:#}")),
+        };
+        self.announce();
+        Response::Text {
+            text: format!("approval #{id} is on the board; wait for the answer"),
+        }
+    }
+
+    /// `decide_approval`: relays Jonathan's answer to approval `id` to its
+    /// slot and takes it off the board.
+    pub fn decide_approval(
+        &self,
+        id: i64,
+        decision: &ApprovalDecision,
+        locks: &LockService,
+        now: i64,
+    ) -> Response {
+        let state = match decision {
+            ApprovalDecision::Approve => "approved",
+            ApprovalDecision::Edit { .. } => "edited",
+            ApprovalDecision::Skip => "skipped",
+        };
+        let decision = match decision {
+            ApprovalDecision::Edit { text } => {
+                match clean_text_up_to(text, "edited draft", MAX_APPROVAL_DRAFT) {
+                    Ok(text) => ApprovalDecision::Edit { text },
+                    Err(message) => return error(message),
+                }
+            }
+            d => d.clone(),
+        };
+        // Marked first, so two answers to one request cannot both relay.
+        let approval = match self.ledger.decide_approval(id, state, now) {
+            Ok(Some(a)) => a,
+            Ok(None) => return error(format!("no approval #{id} is waiting")),
+            Err(e) => return error(format!("ledger: {e:#}")),
+        };
+        let relay = approval_relay(id, &approval.title, &decision);
+        if let Err(e) = self.tell(locks, approval.slot, &relay, now) {
+            // Nothing was sent: leave it on the board.
+            let _ = self.ledger.reopen_approval(id);
+            return error(format!("ledger: {e:#}"));
         }
         self.announce();
         Response::Ok

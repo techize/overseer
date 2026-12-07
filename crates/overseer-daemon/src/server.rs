@@ -1701,6 +1701,7 @@ fn handle_frame(
                     | Request::RequestStatus { .. }
                     | Request::ProposePlan { .. }
                     | Request::ReportProgress { .. }
+                    | Request::DecideApproval { .. }
                     | Request::Hook(_)
             );
             let mut pending_attach = None;
@@ -2187,6 +2188,17 @@ fn handle_request(
                 SlotState::Running { .. }
             );
             ctx.coord.report(slot, &text, live_s0, locks, unix_now())
+        }
+        Request::RequestApproval {
+            slot,
+            title,
+            kind,
+            draft,
+        } => ctx
+            .coord
+            .request_approval(slot, &title, &kind, &draft, unix_now()),
+        Request::DecideApproval { id, decision } => {
+            ctx.coord.decide_approval(id, &decision, locks, unix_now())
         }
         Request::ProposePlan { from, plan } => {
             let owned = ctx.coord.gather(ctx.plans);

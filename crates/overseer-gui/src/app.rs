@@ -153,6 +153,9 @@ pub(crate) fn locks_return(from: Screen) -> Option<SlotId> {
 const NAV: &str = "Overseer && !StartDialog && !Picker && !Palette && !StartCard && !PlanView \
      && !Settings && !EodView";
 
+/// The board's plain keys, which the approval Edit box keeps for typing.
+const BOARD: &str = "Board && !ApprovalEdit";
+
 pub fn key_bindings() -> Vec<KeyBinding> {
     let nav = Some(NAV);
     vec![
@@ -184,19 +187,27 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         // opens the session note too.
         KeyBinding::new("cmd-shift-n", OpenNote, Some("Session")),
         KeyBinding::new("n", OpenNote, Some("Session && !Terminal && !PanelEntry")),
-        KeyBinding::new("left", SelectLeft, Some("Board")),
-        KeyBinding::new("right", SelectRight, Some("Board")),
-        KeyBinding::new("up", SelectUp, Some("Board")),
-        KeyBinding::new("down", SelectDown, Some("Board")),
-        KeyBinding::new("enter", OpenSelected, Some("Board")),
-        KeyBinding::new("r", ResumeSelected, Some("Board")),
-        KeyBinding::new("a", AssignSelected, Some("Board")),
-        KeyBinding::new("p", OpenPlan, Some("Board")),
-        KeyBinding::new("l", GoLocks, Some("Board")),
+        KeyBinding::new("left", SelectLeft, Some(BOARD)),
+        KeyBinding::new("right", SelectRight, Some(BOARD)),
+        KeyBinding::new("up", SelectUp, Some(BOARD)),
+        KeyBinding::new("down", SelectDown, Some(BOARD)),
+        KeyBinding::new("enter", OpenSelected, Some(BOARD)),
+        KeyBinding::new("r", ResumeSelected, Some(BOARD)),
+        KeyBinding::new("a", AssignSelected, Some(BOARD)),
+        KeyBinding::new("p", OpenPlan, Some(BOARD)),
+        KeyBinding::new("l", GoLocks, Some(BOARD)),
         // The pane is beside the board, not in it, so its reply box gets
         // none of the board's plain keys; Tab is the one it shares.
-        KeyBinding::new("tab", NextWaiting, Some("Board || ConvReply")),
-        KeyBinding::new("cmd-\\", TogglePane, Some("Board || Conversation")),
+        KeyBinding::new(
+            "tab",
+            NextWaiting,
+            Some("(Board && !ApprovalEdit) || ConvReply"),
+        ),
+        KeyBinding::new(
+            "cmd-\\",
+            TogglePane,
+            Some("(Board && !ApprovalEdit) || Conversation"),
+        ),
         KeyBinding::new("cmd-q", Quit, None),
     ]
 }
@@ -419,6 +430,7 @@ pub fn empty_coord() -> CoordView {
         plans: Vec::new(),
         reports: Vec::new(),
         status_asked: Vec::new(),
+        approvals: Vec::new(),
     }
 }
 
@@ -554,6 +566,11 @@ pub struct OverseerApp {
     /// The daemon's last answer to an entry: (slot, is for Holds, text).
     pub(crate) entry_note: Option<(SlotId, bool, String)>,
     pub(crate) entry_focus: FocusHandle,
+    /// The open Edit box of the approval list.
+    pub(crate) approval_edit: Option<crate::approval_view::ApprovalEdit>,
+    /// Approvals whose whole draft is shown.
+    pub(crate) approval_open: HashSet<i64>,
+    pub(crate) approval_focus: FocusHandle,
     /// The last detail request number, so a late reply can be told apart.
     detail_req: u64,
     /// The owned item whose detail the session panel shows instead of its
@@ -677,6 +694,9 @@ impl OverseerApp {
             entry: None,
             entry_note: None,
             entry_focus: cx.focus_handle(),
+            approval_edit: None,
+            approval_open: HashSet::new(),
+            approval_focus: cx.focus_handle(),
             detail_req: 0,
             terminals: HashMap::new(),
             dialog: None,
@@ -2360,6 +2380,15 @@ impl OverseerApp {
         if let Some((p, _)) = &self.plan_view {
             p.update(cx, |p, cx| p.coord_changed(&view, cx));
         }
+        self.approval_open
+            .retain(|id| view.approvals.iter().any(|a| a.id == *id));
+        if self
+            .approval_edit
+            .as_ref()
+            .is_some_and(|e| !crate::approval_view::edit_still_pending(e, &view))
+        {
+            self.approval_edit = None;
+        }
         self.coord = view;
         cx.notify();
     }
@@ -2452,7 +2481,7 @@ impl OverseerApp {
         cx.notify();
     }
 
-    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.screen {
             Screen::Board => window.focus(&self.board_focus),
             Screen::Session(id) => match self.terminals.get(&id) {

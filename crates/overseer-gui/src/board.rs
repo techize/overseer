@@ -1323,6 +1323,7 @@ impl OverseerApp {
         let bottom = row([4, 5, 6], self, cx);
         let pr_panel = self.render_pr_panel(now, cx);
         let attention = self.render_attention(now, cx);
+        let approvals = self.render_approvals(now, cx);
         let timeline = self.render_timeline(now, cx);
         let kanban = self.render_kanban(now, cx);
         div()
@@ -1443,6 +1444,7 @@ impl OverseerApp {
                     .child(text)
             }))
             .child(attention)
+            .children(approvals)
             .children(timeline)
             // The coordinator panel with the open PRs to its right; the
             // PR panel wraps below in a window too narrow for both.

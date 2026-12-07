@@ -552,6 +552,14 @@ trimming):
   Dock count, until it changes: a new occurrence or a new text brings it
   back. `overseer ctl attention` prints the same list (`--json` for scripts,
   `--all` to list dismissed rows too).
+- The `WAITING FOR YOUR APPROVAL` list under it shows the drafts slots
+  asked you to approve with the `request_approval` tool before an
+  outward-facing write (a ticket comment, a chat message, a merge, a deploy
+  step): slot, age, title and the draft (click a long one to see it all).
+  Approve, Skip, or Edit to change the text and Send it; the answer is typed
+  into that slot as a relay. A slot whose session ends drops its requests.
+  `overseer ctl approvals` lists them, `overseer ctl approve <id>` (with
+  `--edit <text>`) and `overseer ctl skip <id>` answer them.
 - The `Today` panel sits below it and folds to one line, `Today: no gaps`
   or `Today: 2 gaps`. Click the line to open one bar per session on a shared
   time axis: green is covered by a session log, red is a stretch of more
