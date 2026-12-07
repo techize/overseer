@@ -296,6 +296,15 @@ pub const CATALOGUE: &[Spec] = &[
          Claude Code 2.1.319 or later.",
         |c| SettingValue::Bool(c.workers_unattended),
     ),
+    daemon_note(
+        "slot_telemetry",
+        SESSIONS,
+        SettingKind::Bool,
+        "Slots report their cost, tokens and active time to Overseer, which keeps them per \
+         ticket by day; see overseer ctl usage. Nothing leaves this Mac. Skipped when your \
+         own environment or Claude settings already set up telemetry.",
+        |c| SettingValue::Bool(c.slot_telemetry),
+    ),
     daemon(
         "sprint_name",
         SPRINT,

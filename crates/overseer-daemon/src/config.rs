@@ -56,6 +56,10 @@ pub struct Config {
     /// Unattended: a worker slot's call that would ask for permission is
     /// denied and the turn goes on, rather than waiting for you (#185).
     pub workers_unattended: bool,
+    /// Claude slots send their cost, token and active time figures to the
+    /// daemon over OpenTelemetry, kept per ticket by day (#184). Left off
+    /// for a slot when you already set up telemetry of your own.
+    pub slot_telemetry: bool,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -195,6 +199,7 @@ impl Default for Config {
             workers_sandbox: false,
             workers_sandbox_auto_allow: false,
             workers_unattended: false,
+            slot_telemetry: true,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,

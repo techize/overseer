@@ -329,8 +329,15 @@ pub async fn run_until(
     let log_events = events.subscribe();
     let state_dir = cfg.state_dir.clone();
     let holder_program = cfg.holder_program;
+    // Before the slots restore, so a resumed slot reports too.
+    let telemetry = if cfg.settings.slot_telemetry {
+        crate::otel::start(ledger.clone()).await
+    } else {
+        None
+    };
     let mut mgr = SlotManager::new(cfg.default_command, events.clone())
         .with_env(env.clone())
+        .with_telemetry(telemetry)
         .with_session_note(cfg.settings.session_note.clone())
         .with_permission_mode(cfg.settings.permission_mode.clone())
         .with_launch(
@@ -611,6 +618,7 @@ pub async fn run_until(
                             announcer: announcer.clone(),
                             haiku: haiku.clone(),
                             eod: eod.clone(),
+                            ledger: ledger.clone(),
                         },
                         shutdown.clone(),
                         env.clone(),
@@ -1224,6 +1232,7 @@ struct Services {
     announcer: Arc<Announcer>,
     haiku: Arc<HaikuService>,
     eod: Arc<EndOfDay>,
+    ledger: Arc<Ledger>,
 }
 
 async fn handle_conn(
@@ -1250,6 +1259,7 @@ async fn handle_conn(
         announcer,
         haiku,
         eod,
+        ledger,
     } = services;
     let (mut rd, mut wr) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(OUTBOUND_QUEUE);
@@ -1363,6 +1373,7 @@ async fn handle_conn(
                         announcer: &announcer,
                         haiku: &haiku,
                         eod: &eod,
+                        ledger: &ledger,
                     };
                     handle_frame(f, &ctx, &outbox, &shutdown, &mut streams)
                 }
@@ -1414,6 +1425,7 @@ struct Ctx<'a> {
     announcer: &'a Arc<Announcer>,
     haiku: &'a Arc<HaikuService>,
     eod: &'a Arc<EndOfDay>,
+    ledger: &'a Arc<Ledger>,
 }
 
 fn handle_frame(
@@ -1854,6 +1866,19 @@ fn handle_request(
             }
         }
         Request::Timeline => Response::Timeline(ctx.timeline.current()),
+        Request::Usage { days } => {
+            let days = days.clamp(1, 3660);
+            let today = crate::session_logs::local_day_start(unix_now());
+            // Back whole days from noon, so a clock change cannot skip one.
+            let from =
+                crate::session_logs::local_day_start(today + 43_200 - (days as i64 - 1) * 86_400);
+            match ctx.ledger.usage_since(from) {
+                Ok(rows) => Response::Text {
+                    text: crate::otel::usage_report(&rows, days),
+                },
+                Err(e) => err(format!("cannot read usage: {e:#}")),
+            }
+        }
         Request::Conversation { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),
         Request::Conversation { slot } => Response::Conversation(ctx.conversation.current(slot)),
         Request::Reentry { slot } if !valid_id(slot) => err(format!("invalid slot id {slot}")),

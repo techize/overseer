@@ -18,6 +18,18 @@ use rusqlite::Connection;
 use crate::locks::table;
 use crate::reentry::facts::{Fact, FactKind};
 
+/// One slot session's cost, tokens and active time on one day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRow {
+    pub slot: SlotId,
+    pub session_id: String,
+    /// Unix seconds of the day's local midnight.
+    pub day: i64,
+    /// The slot's label when the figures first came in.
+    pub label: Option<String>,
+    pub totals: crate::otel::Totals,
+}
+
 /// What the ledger remembers about the session in a slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
@@ -248,7 +260,19 @@ CREATE INDEX IF NOT EXISTS slot_facts_slot ON slot_facts (slot, at);
 CREATE TABLE IF NOT EXISTS slot_haiku (
     slot INTEGER PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL)";
 
-const VERSION: i64 = 16;
+/// What version 17 adds: each slot session's cost, tokens and active time
+/// per day, from Claude Code's telemetry (#184). `label` is the slot's label
+/// when the session's first figures came in, so the ticket outlives the slot.
+const V17_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage (
+    slot INTEGER NOT NULL, session_id TEXT NOT NULL, day INTEGER NOT NULL,
+    label TEXT, cost REAL NOT NULL DEFAULT 0,
+    input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+    cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0,
+    active REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (slot, session_id, day));
+CREATE INDEX IF NOT EXISTS usage_day ON usage (day)";
+
+const VERSION: i64 = 17;
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -262,7 +286,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 16] = [
+    let steps: [(i64, &str); 17] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -279,6 +303,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (14, V14_SCHEMA),
         (15, V15_SCHEMA),
         (16, V16_SCHEMA),
+        (17, V17_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1160,6 +1185,70 @@ impl Ledger {
             out.push((slot, Fact { at, kind }));
         }
         Ok(out)
+    }
+
+    /// Adds `adds` to the slot session's totals for `day` (unix seconds of
+    /// its local midnight).
+    pub fn add_usage(
+        &self,
+        slot: SlotId,
+        session_id: &str,
+        day: i64,
+        adds: &crate::otel::Totals,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO usage (slot, session_id, day, label, cost, input, output,
+                 cache_read, cache_write, active)
+             VALUES (?1, ?2, ?3,
+                 (SELECT label FROM sessions WHERE slot = ?1 AND session_id = ?2),
+                 ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(slot, session_id, day) DO UPDATE SET
+                 cost = cost + excluded.cost, input = input + excluded.input,
+                 output = output + excluded.output,
+                 cache_read = cache_read + excluded.cache_read,
+                 cache_write = cache_write + excluded.cache_write,
+                 active = active + excluded.active,
+                 label = COALESCE(label, excluded.label)",
+            rusqlite::params![
+                slot,
+                session_id,
+                day,
+                adds.cost,
+                adds.input as i64,
+                adds.output as i64,
+                adds.cache_read as i64,
+                adds.cache_write as i64,
+                adds.active_secs
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every slot session's totals for `day` and after, oldest day first.
+    pub fn usage_since(&self, day: i64) -> Result<Vec<UsageRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT slot, session_id, day, label, cost, input, output, cache_read,
+                 cache_write, active
+             FROM usage WHERE day >= ?1 ORDER BY day, slot, session_id",
+        )?;
+        let rows = stmt.query_map([day], |r| {
+            Ok(UsageRow {
+                slot: r.get(0)?,
+                session_id: r.get(1)?,
+                day: r.get(2)?,
+                label: r.get(3)?,
+                totals: crate::otel::Totals {
+                    cost: r.get(4)?,
+                    input: r.get::<_, i64>(5)? as u64,
+                    output: r.get::<_, i64>(6)? as u64,
+                    cache_read: r.get::<_, i64>(7)? as u64,
+                    cache_write: r.get::<_, i64>(8)? as u64,
+                    active_secs: r.get(9)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Keeps `slot`'s latest Haiku summary, replacing the one before.
