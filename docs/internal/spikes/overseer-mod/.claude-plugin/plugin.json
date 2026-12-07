@@ -1,0 +1,1 @@
+{ "name": "overseer-mod", "version": "0.1.0", "description": "Spike for #187: posts a slot's session state, turn ends and cache warmth to the Overseer daemon" }
