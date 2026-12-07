@@ -916,8 +916,11 @@ async fn watch_session_logs(
 ) {
     let mut t = Tracker::default();
     t.reconcile(&c, unix_now());
+    let mut recheck = tokio::time::interval(NOTICE_RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = recheck.tick() => recheck_notices(&c).await,
             s = seen.recv() => {
                 let Some(s) = s else { return };
                 t.seen(&c, &s).await;
@@ -972,9 +975,32 @@ async fn check_run(
     if let Some(text) = logs::notice(&run, &found, record) {
         // S0 follows up; its own logs are only flagged on its card.
         let relay_to = (run.slot != 0).then_some(0);
-        c.store.notify(run.slot, relay_to, &text, unix_now());
+        c.store.notify_run(&run, relay_to, &text, unix_now());
     }
     found
+}
+
+/// How often session-log notices are checked again.
+const NOTICE_RECHECK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Checks each session-log notice's run again and removes the notices
+/// whose logs now cover it, so a log written late clears its row (#230).
+async fn recheck_notices(c: &LogCheck) {
+    if c.patterns.is_empty() {
+        return;
+    }
+    let (ledger, brain_dir, home, patterns) = (
+        c.ledger.clone(),
+        c.brain_dir.clone(),
+        c.home.clone(),
+        c.patterns.clone(),
+    );
+    let ids = tokio::task::spawn_blocking(move || {
+        crate::session_logs::covered_notices(&ledger, &brain_dir, &home, &patterns)
+    })
+    .await
+    .unwrap_or_default();
+    c.store.drop_notices(&ids);
 }
 
 /// The runs file to record in, when the notes writer is on.
@@ -1749,8 +1775,10 @@ fn handle_frame(
                 Some(slot) => {
                     // The PTY write is a short blocking call; the kernel
                     // buffer absorbs keystroke-sized input.
-                    if let Err(e) = slot.write(&data) {
-                        tracing::debug!("input to {} failed: {e}", slot_name(id));
+                    match slot.write(&data) {
+                        // A key that answers a permission prompt ends the wait.
+                        Ok(()) => manager.lock().unwrap().keys_typed(id, &data),
+                        Err(e) => tracing::debug!("input to {} failed: {e}", slot_name(id)),
                     }
                 }
                 None => tracing::debug!("ignoring input for empty slot {}", slot_name(id)),
@@ -2113,9 +2141,19 @@ fn handle_request(
                 locks.on_session_ended(id, unix_now());
                 ctx.coord.session_ended(id);
             }
-            match m.start(id, label, &cwd, command, prompt) {
+            let started = m.start(id, label, &cwd, command, prompt);
+            drop(m);
+            match started {
                 // CURRENT_SESSION.md was cleared before this (`handle_conn`).
-                Ok(()) => Response::Ok,
+                Ok(()) => {
+                    // The old session's notices are done with, except the
+                    // session-log ones, which clear when the logs are
+                    // written (#230).
+                    if !running {
+                        store.clear_notices_for_new_session(id);
+                    }
+                    Response::Ok
+                }
                 Err(e) => err(e),
             }
         }

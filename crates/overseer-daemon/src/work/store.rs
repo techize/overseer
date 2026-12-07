@@ -1857,8 +1857,35 @@ impl WorkStore {
     /// Leaves `text` on `slot`'s card and, with `relay_to`, also sends it
     /// to that slot as a relay from Overseer.
     pub fn notify(&self, slot: SlotId, relay_to: Option<SlotId>, text: &str, now: i64) {
+        self.notify_with(slot, None, relay_to, text, now);
+    }
+
+    /// As [`notify`](Self::notify), for a session-log check's notice: it
+    /// remembers `run`, so it can be checked again and cleared once the
+    /// logs cover the run.
+    pub fn notify_run(
+        &self,
+        run: &crate::session_logs::Run,
+        relay_to: Option<SlotId>,
+        text: &str,
+        now: i64,
+    ) {
+        self.notify_with(run.slot, Some(run), relay_to, text, now);
+    }
+
+    fn notify_with(
+        &self,
+        slot: SlotId,
+        run: Option<&crate::session_logs::Run>,
+        relay_to: Option<SlotId>,
+        text: &str,
+        now: i64,
+    ) {
         let done = self.ledger.transaction(|conn| {
-            ledger::add_notice_on(conn, slot, now, text)?;
+            match run {
+                Some(run) => ledger::add_run_notice_on(conn, run, now, text)?,
+                None => ledger::add_notice_on(conn, slot, now, text)?,
+            }
             if let Some(to) = relay_to {
                 crate::locks::table::queue_relay_on(conn, &Sender::Overseer, to, text, None, now)?;
             }
@@ -1901,6 +1928,33 @@ impl WorkStore {
             Err(e) => Response::Error {
                 message: format!("ledger: {e:#}"),
             },
+        }
+    }
+
+    /// A fresh session started on `slot`: its notices go, except the
+    /// session-log notices that remember a run, which clear once the logs
+    /// cover it (#230).
+    pub fn clear_notices_for_new_session(&self, slot: SlotId) {
+        match self.ledger.clear_plain_notices(slot) {
+            Ok(0) => {}
+            Ok(_) => self.announce(),
+            Err(e) => tracing::warn!("notices for {} not cleared: {e:#}", slot_name(slot)),
+        }
+    }
+
+    /// Removes the notices with these ids (session-log notices whose logs
+    /// now cover their run) and tells clients when any went.
+    pub fn drop_notices(&self, ids: &[i64]) {
+        let mut gone = false;
+        for id in ids {
+            match self.ledger.delete_notice(*id) {
+                Ok(true) => gone = true,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("notice {id} not removed: {e:#}"),
+            }
+        }
+        if gone {
+            self.announce();
         }
     }
 

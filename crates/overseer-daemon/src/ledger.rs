@@ -280,7 +280,14 @@ const V18_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS approvals (
     state TEXT NOT NULL DEFAULT 'pending', decided_at INTEGER);
 CREATE INDEX IF NOT EXISTS approvals_state ON approvals (state, at)";
 
-const VERSION: i64 = 18;
+/// What version 19 adds: the run a session-log notice was about, so it
+/// can be checked again and cleared once the logs cover the run (#230).
+/// Other notices leave these empty.
+const V19_SCHEMA: &str = "ALTER TABLE notices ADD COLUMN run_started INTEGER;
+ALTER TABLE notices ADD COLUMN run_ended INTEGER;
+ALTER TABLE notices ADD COLUMN run_worked INTEGER";
+
+const VERSION: i64 = 19;
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -294,7 +301,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 18] = [
+    let steps: [(i64, &str); 19] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -313,6 +320,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (16, V16_SCHEMA),
         (17, V17_SCHEMA),
         (18, V18_SCHEMA),
+        (19, V19_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -914,6 +922,22 @@ pub(crate) fn add_notice_on(conn: &Connection, slot: SlotId, at: i64, text: &str
     Ok(())
 }
 
+/// Leaves a session-log notice for `run`'s slot that remembers the run, so
+/// it can be checked again later.
+pub(crate) fn add_run_notice_on(
+    conn: &Connection,
+    run: &crate::session_logs::Run,
+    at: i64,
+    text: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO notices (slot, at, text, run_started, run_ended, run_worked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![run.slot, at, text, run.started, run.ended, run.worked_until],
+    )?;
+    Ok(())
+}
+
 /// All notices, oldest first.
 pub(crate) fn notices_on(conn: &Connection) -> Result<Vec<Notice>> {
     let mut stmt = conn.prepare("SELECT slot, at, text FROM notices ORDER BY id")?;
@@ -1370,6 +1394,46 @@ impl Ledger {
             rusqlite::params![slot],
         )?;
         Ok(())
+    }
+
+    /// Removes a slot's notices except the session-log notices that
+    /// remember their run: those clear once the logs cover it. Returns
+    /// how many went.
+    pub fn clear_plain_notices(&self, slot: SlotId) -> Result<usize> {
+        Ok(self.conn().execute(
+            "DELETE FROM notices WHERE slot = ?1 AND run_started IS NULL",
+            rusqlite::params![slot],
+        )?)
+    }
+
+    /// The session-log notices that remember their run, oldest first:
+    /// each notice's id and run.
+    pub fn run_notices(&self) -> Result<Vec<(i64, crate::session_logs::Run)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, slot, run_started, run_ended, run_worked FROM notices
+             WHERE run_started IS NOT NULL AND run_ended IS NOT NULL ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                crate::session_logs::Run {
+                    slot: r.get(1)?,
+                    started: r.get(2)?,
+                    ended: r.get(3)?,
+                    worked_until: r.get(4)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Removes one notice by id. Returns whether it was there.
+    pub fn delete_notice(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM notices WHERE id = ?1", rusqlite::params![id])?
+            > 0)
     }
 
     /// Marks relays delivered at `now`.
@@ -3365,6 +3429,50 @@ mod tests {
                 ("waiting", RelayState::Pending, RelayKind::Note, None),
             ]
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn v19_notices_remember_their_run() {
+        use crate::session_logs::Run;
+        let path = temp_db("migrate-v19");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\nPRAGMA user_version = 18;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notices (slot, at, text) VALUES (4, 100, 'old check')",
+                [],
+            )
+            .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), VERSION);
+        // The old notice is kept and has no run, so it is never checked again.
+        assert_eq!(l.notices().unwrap()[0].text, "old check");
+        assert!(l.run_notices().unwrap().is_empty());
+        let run = Run {
+            slot: 4,
+            started: 1000,
+            ended: 2000,
+            worked_until: Some(1800),
+        };
+        l.transaction(|c| add_run_notice_on(c, &run, 2001, "new check"))
+            .unwrap();
+        l.add_notice(4, 2002, "plain").unwrap();
+        let runs = l.run_notices().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1, run);
+        // A fresh start clears the plain notices and the old one, not the run's.
+        assert_eq!(l.clear_plain_notices(4).unwrap(), 2);
+        let left: Vec<_> = l.notices().unwrap().into_iter().map(|n| n.text).collect();
+        assert_eq!(left, ["new check"]);
+        assert!(l.delete_notice(runs[0].0).unwrap());
+        assert!(!l.delete_notice(runs[0].0).unwrap());
+        assert!(l.notices().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
