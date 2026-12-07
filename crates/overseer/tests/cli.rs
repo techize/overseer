@@ -417,6 +417,14 @@ fn ctl_start_send_status() {
 }
 
 #[test]
+fn ctl_resume_all_with_nothing_to_resume() {
+    let env = Env::new();
+    env.ctl(&["start", "2", "--cwd", "/tmp"]).assert().success();
+    let out = stdout_of(&mut env.ctl(&["resume-all"]));
+    assert_eq!(out, "Nothing to resume.\n");
+}
+
+#[test]
 fn ctl_unreachable_message() {
     use std::os::unix::fs::PermissionsExt;
     let env = Env::new();

@@ -1051,6 +1051,21 @@ fn session_over_rest(coord: &CoordService, store: &Arc<WorkStore>, slot: SlotId,
     store.release_slot(slot, now);
 }
 
+/// The reply to `ResumeAll`: one line per slot tried.
+fn resume_all_text(tried: &[(SlotId, Result<(), String>)]) -> String {
+    if tried.is_empty() {
+        return "Nothing to resume.".into();
+    }
+    tried
+        .iter()
+        .map(|(id, r)| match r {
+            Ok(()) => format!("{}: resumed", slot_name(*id)),
+            Err(e) => format!("{}: not resumed: {e}", slot_name(*id)),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A slot's session ended (it exited, or a resumable one was declined):
 /// its locks, items and status request go. Nothing once the daemon is
 /// stopping.
@@ -1331,7 +1346,9 @@ async fn handle_conn(
                     if matches!(
                         &f,
                         Frame::Request {
-                            req: Request::StartSlot { .. } | Request::ResumeSlot { .. },
+                            req: Request::StartSlot { .. }
+                                | Request::ResumeSlot { .. }
+                                | Request::ResumeAll,
                             ..
                         }
                     ) {
@@ -2121,6 +2138,9 @@ fn handle_request(
         Request::ResumeSlot { id } => match manager.lock().unwrap().resume(id) {
             Ok(()) => Response::Ok,
             Err(m) => err(m),
+        },
+        Request::ResumeAll => Response::Text {
+            text: resume_all_text(&manager.lock().unwrap().resume_all()),
         },
         Request::ResumeSession { session_id } => {
             match manager.lock().unwrap().resume_session(&session_id) {

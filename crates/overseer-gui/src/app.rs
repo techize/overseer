@@ -1406,6 +1406,26 @@ impl OverseerApp {
         self.go_session(id, window, cx);
     }
 
+    /// Resumes every resumable slot (the header's Resume all). The reply
+    /// names each slot and how it went, in the status line.
+    pub(crate) fn resume_all(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = client.request(Request::ResumeAll).await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = Some(match reply {
+                    Ok(Response::Text { text }) => text.lines().collect::<Vec<_>>().join("; "),
+                    Ok(Response::Error { message }) => message,
+                    Ok(other) => format!("unexpected reply to resume all: {other:?}"),
+                    Err(e) => format!("{} ({e:#})", crate::terminal_view::LOST_DAEMON),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Gives up the slot's hold on a work item. The new state comes back as
     /// a `WorkChanged` event.
     pub(crate) fn release_item(&mut self, key: String, cx: &mut Context<Self>) {

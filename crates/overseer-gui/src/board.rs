@@ -314,6 +314,23 @@ fn refresh_button(busy: bool, cx: &mut Context<OverseerApp>) -> impl IntoElement
         .child(if busy { "Refreshing..." } else { "Refresh" })
 }
 
+/// Resumes every resumable slot; shown only while there is one.
+fn resume_all_button(cx: &mut Context<OverseerApp>) -> impl IntoElement {
+    div()
+        .id("resume-all")
+        .px_2()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(colors::BUTTON_BORDER))
+        .bg(rgb(colors::BUTTON))
+        .text_xs()
+        .text_color(rgb(colors::TEXT))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(colors::CARD_HOVER)))
+        .on_click(cx.listener(|this, _, _, cx| this.resume_all(cx)))
+        .child("Resume all")
+}
+
 /// Opens the end-of-day overlay; the palette's End of day does the same.
 fn eod_button(cx: &mut Context<OverseerApp>) -> impl IntoElement {
     div()
@@ -989,6 +1006,14 @@ pub fn running_count(slots: &[SlotInfo]) -> usize {
         .count()
 }
 
+/// Slots offered for resume; the header's Resume all shows when any are.
+pub fn resumable_count(slots: &[SlotInfo]) -> usize {
+    slots
+        .iter()
+        .filter(|s| matches!(s.state, SlotState::Resumable { .. }))
+        .count()
+}
+
 /// The header's right-hand text.
 pub fn header_count(running: usize) -> String {
     match running {
@@ -1648,6 +1673,9 @@ impl OverseerApp {
                                     }))
                                     .child(source_line(&self.work, local_hhmm)),
                             )
+                            .when(resumable_count(&self.slots) > 0, |d| {
+                                d.child(resume_all_button(cx))
+                            })
                             .child(eod_button(cx))
                             .child(palette_button(cx))
                             .child(refresh_button(self.refreshing_work, cx)),
@@ -3069,6 +3097,27 @@ mod tests {
         assert!(long.ends_with('…'));
         i.command = Some(vec![]);
         assert_eq!(cm(&i, 1000, None).now_doing, None);
+    }
+
+    #[test]
+    fn resume_all_shows_only_with_a_resumable_slot() {
+        let mut slots = vec![
+            info(0, "", SlotState::Empty),
+            info(1, "", SlotState::Exited { code: None, at: 1 }),
+            info(2, "", SlotState::Running { pid: 1, since: 0 }),
+        ];
+        assert_eq!(resumable_count(&slots), 0);
+        for id in [3, 4] {
+            slots.push(info(
+                id,
+                "demo",
+                SlotState::Resumable {
+                    session_id: "s".into(),
+                    at: 1,
+                },
+            ));
+        }
+        assert_eq!(resumable_count(&slots), 2);
     }
 
     #[test]
