@@ -497,6 +497,31 @@ pub fn read_logs(paths: &[PathBuf]) -> Vec<Log> {
         .collect()
 }
 
+/// The ids of the session-log notices in `ledger` whose logs now cover
+/// their run: the same check, run again, finds nothing wrong (#230).
+/// Notices with no run stored are never checked again.
+pub fn covered_notices(
+    ledger: &crate::ledger::Ledger,
+    brain: &Path,
+    home: &Path,
+    patterns: &[String],
+) -> Vec<i64> {
+    let runs = match ledger.run_notices() {
+        Ok(runs) => runs,
+        Err(e) => {
+            tracing::warn!("session-log notices not read: {e:#}");
+            return Vec::new();
+        }
+    };
+    runs.into_iter()
+        .filter(|(_, run)| {
+            let logs = read_logs(&find_logs(brain, home, patterns, run));
+            notice(run, &logs, None).is_none()
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +717,45 @@ mod tests {
             assert!(next > start);
             start = next;
         }
+    }
+
+    #[test]
+    fn notices_clear_once_the_logs_cover_the_run() {
+        use crate::ledger::{add_run_notice_on, Ledger};
+        let brain = tempfile::tempdir().unwrap();
+        let dir = brain.path().join("Sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let patterns = ["Sessions/{yyyy}-{mm}-{dd}-{slot}-*.md".to_string()];
+        let day = local_day_start(1_795_000_000);
+        let at = |h: i64| day + h * 3600;
+        let run = |slot| Run {
+            slot,
+            started: at(8),
+            ended: at(10),
+            worked_until: None,
+        };
+        let l = Ledger::in_memory();
+        for slot in [1, 2] {
+            let text = notice(&run(slot), &[], None).unwrap();
+            l.transaction(|c| add_run_notice_on(c, &run(slot), at(10), &text))
+                .unwrap();
+        }
+        // An old notice with no run stored is left alone.
+        l.add_notice(3, at(10), "Session log check for S3: old")
+            .unwrap();
+        assert!(covered_notices(&l, brain.path(), brain.path(), &patterns).is_empty());
+        // S1 writes its log late; S2 still has none.
+        let name = format!("{}-s1-demo.md", ymd(&local_date(at(8))));
+        std::fs::write(
+            dir.join(name),
+            "---\noutcome: shipped\nhighlights: [x]\n---\n**Time**: 08:00 - 10:00\n",
+        )
+        .unwrap();
+        let ids = covered_notices(&l, brain.path(), brain.path(), &patterns);
+        assert_eq!(ids.len(), 1);
+        assert!(l.delete_notice(ids[0]).unwrap());
+        let slots: Vec<_> = l.notices().unwrap().iter().map(|n| n.slot).collect();
+        assert_eq!(slots, [2, 3]);
     }
 
     #[test]

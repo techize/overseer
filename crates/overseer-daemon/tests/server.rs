@@ -1048,6 +1048,39 @@ async fn hook_requests_change_slot_activity() {
     assert_eq!(c.list().await[2].activity, None);
 }
 
+/// With no OSC 7501 states the hook after a permission prompt is the
+/// tool's `PostToolUse`; the key that answers the prompt ends the wait at
+/// once (#230). A form waits on until its own hook.
+#[tokio::test]
+async fn a_key_that_answers_a_permission_prompt_ends_the_wait() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(2).await, Response::Ok);
+    let mut note = hook(2, HookKind::Notification);
+    note.notification = Some("Claude needs your permission to use Bash".into());
+    note.notification_type = Some("permission_prompt".into());
+    c.hook(note).await;
+    c.next_kind(2, ActivityKind::NeedsYou).await;
+    let input = |data: &'static [u8]| Frame::Input {
+        id: 2,
+        data: Bytes::from_static(data),
+    };
+    // Moving the choice answers nothing.
+    c.send(input(b"\x1b[B")).await;
+    let a = c.list().await[2].activity.clone().unwrap();
+    assert_eq!(a.kind, ActivityKind::NeedsYou);
+    c.send(input(b"\r")).await;
+    c.next_kind(2, ActivityKind::Working).await;
+
+    let mut form = hook(2, HookKind::Elicitation);
+    form.notification = Some("demo-api asks for a token".into());
+    c.hook(form).await;
+    c.next_kind(2, ActivityKind::NeedsYou).await;
+    c.send(input(b"\r")).await;
+    let a = c.list().await[2].activity.clone().unwrap();
+    assert_eq!(a.kind, ActivityKind::NeedsYou, "{a:?}");
+}
+
 /// A background subagent keeps calling tools after the main turn's `Stop`.
 /// Its events say nothing about the main conversation, which is idle and
 /// ready for a relay (#58).
@@ -2269,6 +2302,35 @@ async fn move_releases_old_owner_and_adds_a_notice() {
         Response::Ok
     );
     assert_eq!(item(&c.work().await, "DEMO-40").owner, None);
+}
+
+#[tokio::test]
+async fn a_fresh_start_clears_the_slots_notices() {
+    let s = stub_sources("fresh-notices", false);
+    let d = s.daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    c.refresh().await;
+    assert_eq!(c.assign("DEMO-40", 1, false, false).await, Response::Ok);
+    assert_eq!(c.assign("DEMO-40", 2, false, true).await, Response::Ok);
+    assert_eq!(c.assign("DEMO-12", 2, false, false).await, Response::Ok);
+    assert_eq!(c.assign("DEMO-12", 3, false, true).await, Response::Ok);
+    let v = c.work().await;
+    assert!(v.notices.iter().any(|n| n.slot == 1), "{:?}", v.notices);
+    assert!(v.notices.iter().any(|n| n.slot == 2), "{:?}", v.notices);
+    // A new session on S1 takes its notices away; S2 keeps its own.
+    assert_eq!(c.start(1).await, Response::Ok);
+    let v = c.work().await;
+    assert!(v.notices.iter().all(|n| n.slot != 1), "{:?}", v.notices);
+    assert!(v.notices.iter().any(|n| n.slot == 2), "{:?}", v.notices);
+    // Clients hear about it: before the start, a view with S2's notice
+    // also had S1's.
+    loop {
+        if let Frame::Event(Event::WorkChanged(v)) = c.recv().await.unwrap() {
+            if v.notices.iter().any(|n| n.slot == 2) && v.notices.iter().all(|n| n.slot != 1) {
+                break;
+            }
+        }
+    }
 }
 
 #[tokio::test]

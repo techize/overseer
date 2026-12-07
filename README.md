@@ -195,6 +195,8 @@ Overseer keeps journals, session notes and sprint files in a notes folder
   to `slot_runs` (default `Sessions/Runs/<date>-runs.jsonl`) and committed, so
   a session index can fill in missing or short times. Set `session_logs` to
   `[]` to turn the check off, or `slot_runs` to `""` to stop the record.
+  The check runs again every 5 minutes, and the notice goes once the logs
+  cover the run.
 - A `/clear` starts a new stretch of work in the same session. When the slot
   had worked at least `session_log_min_mins` before it, Overseer checks that
   stretch's logs as above and tells the slot to write a part log for what
@@ -568,7 +570,10 @@ trimming):
   request with no push, comment or build change for `pr_quiet_hours` (24),
   and a slot whose branch is more than `behind_main_commits` (20) commits
   behind the remote's main branch as last fetched (Overseer never fetches).
-  Each is off at `0` and clears when its condition does. The Dock icon shows
+  Each is off at `0` and clears when its condition does. A new session in a
+  slot (not a resume) clears its notices, except session-log ones, and a
+  key that answers a permission prompt in the terminal or the pane ends that
+  slot's wait at once. The Dock icon shows
   the count. Click a session row to open
   it; a pull request row opens the PR and marks it seen, as clicking it in the
   Open PRs panel does. The x on a hovered row dismisses it, also from the

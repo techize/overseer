@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use overseer_proto::{
-    slot_name, Activity, Event, HookEvent, HookKind, SlotId, SlotInfo, SlotState,
+    slot_name, Activity, ActivityKind, Event, HookEvent, HookKind, SlotId, SlotInfo, SlotState,
 };
 use tokio::sync::broadcast;
 
-use crate::activity::{after_turn, apply, beside_status, from_status};
+use crate::activity::{
+    after_input, after_turn, answers_prompt, apply, asks_permission, beside_status, from_status,
+};
 use crate::env::BaseEnv;
 use crate::holder::{
     activity_path, client, end_by_pid, exit_path, holder_gone, holder_state, pid_path, socket_path,
@@ -68,6 +70,10 @@ struct Entry {
     /// Cleared when a session starts in the slot, after a compaction too,
     /// and on exit, so each compaction cycle gets one warning.
     compact_warned: bool,
+    /// The slot's Needs you came from a permission prompt's hook, which a
+    /// key answers (see [`after_input`]). Not for a form, a question or the
+    /// folder-trust question; cleared whenever the slot stops needing you.
+    permission_wait: bool,
 }
 
 impl Entry {
@@ -82,12 +88,19 @@ impl Entry {
             reports_status: false,
             usage: None,
             compact_warned: false,
+            permission_wait: false,
         }
     }
 
     /// Sets the activity, writing it to the activity file if there is one
     /// (removing the file for `None`). Returns whether it changed.
     fn set_activity(&mut self, next: Option<Activity>) -> bool {
+        if !next
+            .as_ref()
+            .is_some_and(|a| a.kind == ActivityKind::NeedsYou)
+        {
+            self.permission_wait = false;
+        }
         if next == self.activity {
             return false;
         }
@@ -1144,6 +1157,11 @@ impl SlotManager {
         } else {
             apply(entry.activity.as_ref(), ev, unix_now())
         };
+        // Another notice or a form while the prompt waits leaves the keys
+        // to that, not to the prompt.
+        entry.permission_wait = asks_permission(ev)
+            || (entry.permission_wait
+                && !matches!(ev.event, HookKind::Notification | HookKind::Elicitation));
         if entry.set_activity(next) {
             let _ = self.events.send(Event::SlotChanged(entry.info()));
         }
@@ -1197,6 +1215,32 @@ impl SlotManager {
         }
         let next = after_turn(entry.activity.as_ref(), unix_now());
         if entry.set_activity(next) {
+            let _ = self.events.send(Event::SlotChanged(entry.info()));
+        }
+    }
+
+    /// The user typed `keys` into slot `id`. A running slot that reports no
+    /// state and waits on a permission prompt is Working once a key answers
+    /// it (see [`after_input`]): no hook says so until the tool ends (#230).
+    /// Most input is not such a key and returns before the lock.
+    pub fn keys_typed(&self, id: SlotId, keys: &[u8]) {
+        if !answers_prompt(keys) {
+            return;
+        }
+        let mut slots = self.slots.lock().unwrap();
+        let Some(entry) = slots.get_mut(id as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        if entry.reports_status
+            || !entry.permission_wait
+            || !matches!(entry.slot.info().state, SlotState::Running { .. })
+        {
+            return;
+        }
+        let Some(next) = after_input(entry.activity.as_ref(), keys, unix_now()) else {
+            return;
+        };
+        if entry.set_activity(Some(next)) {
             let _ = self.events.send(Event::SlotChanged(entry.info()));
         }
     }

@@ -308,6 +308,66 @@ pub fn after_turn(prev: Option<&Activity>, now: i64) -> Option<Activity> {
     }
 }
 
+/// The activity after the user types `keys` into a slot that waits on a
+/// permission prompt, or `None` when they change nothing. With no OSC 7501
+/// states the next hook after the prompt is the tool's `PostToolUse`, so a
+/// long tool would keep Needs you for its whole run (#230). Return or a
+/// digit answers the prompt, so the slot is Working from `now`; other keys
+/// (arrows, Esc, text) do not. A question or a failed turn is left alone:
+/// the caller also leaves out an MCP server's form, which keys fill in
+/// without ending it.
+pub fn after_input(prev: Option<&Activity>, keys: &[u8], now: i64) -> Option<Activity> {
+    let p = prev?;
+    if p.kind != ActivityKind::NeedsYou || p.question || p.failed || !answers_prompt(keys) {
+        return None;
+    }
+    Some(Activity {
+        kind: ActivityKind::Working,
+        since: now,
+        now_doing: None,
+        reason: None,
+        idle_wait: false,
+        question: false,
+        failed: false,
+        background: None,
+    })
+}
+
+/// Whether `keys` hold a Return or a digit outside an escape sequence (an
+/// arrow with a modifier, `ESC [1;5A`, carries digits but answers nothing).
+pub fn answers_prompt(keys: &[u8]) -> bool {
+    let mut i = 0;
+    while i < keys.len() {
+        match keys[i] {
+            0x1b => {
+                i += 1;
+                match keys.get(i) {
+                    // CSI: parameters, then a final byte from `@` to `~`.
+                    Some(b'[') => {
+                        i += 1;
+                        while i < keys.len() && !(0x40..=0x7e).contains(&keys[i]) {
+                            i += 1;
+                        }
+                    }
+                    // SS3 (`ESC O A`): one more byte.
+                    Some(b'O') => i += 1,
+                    _ => {}
+                }
+            }
+            b'\r' | b'0'..=b'9' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether hook `ev` opens a permission prompt: a `Notification` that waits
+/// on you and is neither an idle wait nor an MCP server's form.
+pub fn asks_permission(ev: &HookEvent) -> bool {
+    ev.event == HookKind::Notification && notice_kind(ev) == Notice::Waits && !is_idle_wait(ev)
+}
+
 /// What a `Notification` means for the slot, by its type (#183).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Notice {
@@ -384,6 +444,55 @@ mod tests {
             failed: false,
             background: None,
         }
+    }
+
+    #[test]
+    fn a_key_that_answers_a_permission_prompt_means_working() {
+        let mut waits = act(ActivityKind::NeedsYou, 5);
+        waits.reason = Some("Claude needs your permission to use Bash".into());
+        for keys in [&b"\r"[..], b"1", b"2", b"\x1b[B\r"] {
+            let next = after_input(Some(&waits), keys, 9).unwrap();
+            assert_eq!(next, act(ActivityKind::Working, 9), "{keys:?}");
+        }
+        // Moving the choice answers nothing, nor does a modified arrow.
+        for keys in [
+            &b"\x1b[A"[..],
+            b"\x1b[B",
+            b"\x1bOB",
+            b"\x1b[1;5A",
+            b"x",
+            b"\x1b",
+        ] {
+            assert_eq!(after_input(Some(&waits), keys, 9), None, "{keys:?}");
+        }
+        // A question, a failed turn, or a slot not waiting is left alone.
+        let mut asked = waits.clone();
+        asked.question = true;
+        let mut failed = waits.clone();
+        failed.failed = true;
+        for prev in [
+            asked,
+            failed,
+            act(ActivityKind::Idle, 5),
+            act(ActivityKind::Working, 5),
+        ] {
+            assert_eq!(after_input(Some(&prev), b"\r", 9), None, "{prev:?}");
+        }
+        assert_eq!(after_input(None, b"\r", 9), None);
+    }
+
+    #[test]
+    fn only_a_waiting_notice_asks_permission() {
+        let mut e = ev(HookKind::Notification);
+        e.notification = Some("Claude needs your permission to use Bash".into());
+        e.notification_type = Some("permission_prompt".into());
+        assert!(asks_permission(&e));
+        for t in ["idle_prompt", "elicitation_dialog", "auth_success"] {
+            e.notification_type = Some(t.into());
+            assert!(!asks_permission(&e), "{t}");
+        }
+        assert!(!asks_permission(&ev(HookKind::Elicitation)));
+        assert!(!asks_permission(&ev(HookKind::PostToolUse)));
     }
 
     #[test]

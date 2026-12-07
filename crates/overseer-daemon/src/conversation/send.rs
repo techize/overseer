@@ -58,6 +58,9 @@ const TIMING: Timing = Timing {
 /// The key chunks that answer a prompt, typed `step` apart.
 type Keys = Vec<Vec<u8>>;
 
+/// Told the keys a session took.
+type OnKeys = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 /// A slot's screen and modes, when it can be read.
 type Screen = Option<(Snapshot, TermModes)>;
 
@@ -85,6 +88,9 @@ pub struct Typist {
     now: Box<dyn Fn() -> SlotNow + Send + Sync>,
     /// Drops the open prompt of this id, when the screen shows it is gone.
     forget: Box<dyn Fn(&str) + Send + Sync>,
+    /// Told the keys of an answer the session took, so a permission answer
+    /// ends the slot's wait as keys typed in its terminal do.
+    answered: OnKeys,
     timing: Timing,
 }
 
@@ -106,6 +112,8 @@ pub fn typist(
     let (manager, conversation, ours) = (manager.clone(), conversation.clone(), keys.clone());
     let forgets = conversation.clone();
     let forget = Box::new(move |id: &str| forgets.forget_prompt(slot, id));
+    let typed_to = manager.clone();
+    let answered = Box::new(move |keys: &[u8]| typed_to.lock().unwrap().keys_typed(slot, keys));
     let now = Box::new(move || {
         let (info, same, running_session) = {
             let m = manager.lock().unwrap();
@@ -136,6 +144,7 @@ pub fn typist(
         lock,
         now,
         forget,
+        answered,
         timing: TIMING,
     })
 }
@@ -236,6 +245,7 @@ impl Typist {
         if matches!(answer, Answer::Permission { .. }) {
             (self.forget)(id);
         }
+        (self.answered)(&keys.concat());
         Ok(())
     }
 
@@ -599,6 +609,7 @@ mod tests {
                 }
             }),
             forget,
+            answered: Box::new(|_: &[u8]| {}),
             timing: FAST,
         }
     }
