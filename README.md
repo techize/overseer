@@ -528,6 +528,14 @@ trimming):
   context is, from the token counts in its transcript. It turns orange at 80%
   and red at 90%, near where Claude Code compacts. The window is taken to be
   200K tokens until a session uses more, then 1M.
+- A session that waits says why on its card, the first that applies:
+  `Waiting on your yes` (a question or permission prompt is open),
+  `Waiting on lock deploy:prod (S3 holds it, 12m)` (queued for a target
+  another session holds, with how long it has waited), or
+  `Waiting on review: demo-api #7` (a PR for a ticket it owns is open and
+  not approved, or its approvals are not known). The line goes when the
+  session works again. The header counts them: `waiting: 1 on your yes, 2
+  on a lock`.
 - The conversation pane on the right of the board shows the selected slot's
   conversation and the prompt it waits on as buttons (a plan is approved in
   the session). With the pane shown, a click selects a card and a double click
