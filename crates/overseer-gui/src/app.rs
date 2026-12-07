@@ -370,6 +370,7 @@ const KICKOFF_RETURN_DELAY: Duration = Duration::from_millis(100);
 pub fn empty_work() -> WorkView {
     WorkView {
         notes_off: None,
+        usage: Vec::new(),
         items: Vec::new(),
         sources: Vec::new(),
         notices: Vec::new(),

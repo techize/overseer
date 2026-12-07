@@ -8,8 +8,8 @@ use gpui::{
     FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Window,
 };
 use overseer_proto::{
-    slot_name, ItemKind, PullRequest, SlotId, SlotInfo, SlotState, Stage, WorkItem, WorkView,
-    PRS_OFF,
+    slot_name, ItemKind, PullRequest, SlotId, SlotInfo, SlotState, Stage, TicketUsage, WorkItem,
+    WorkView, PRS_OFF,
 };
 
 use crate::app::{colors, open_external, ticket_click, OverseerApp, TicketClick};
@@ -106,6 +106,8 @@ pub struct TicketCard {
     pub stage: Stage,
     /// The oldest linked PR, the one the chip shows.
     pub linked_pr: Option<PullRequest>,
+    /// Claude cost and active time on the ticket this sprint.
+    pub usage: Option<TicketUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,7 +156,22 @@ fn card(view: &WorkView, t: &WorkItem, stage: Stage, now: i64) -> TicketCard {
         priority: t.priority.clone(),
         stage,
         linked_pr: linked.first().map(|p| (*p).clone()),
+        usage: view.usage.iter().find(|u| u.ticket == t.key).cloned(),
     }
+}
+
+/// The card's cost chip, `$1.20`, when the ticket has cost at least a cent
+/// this sprint.
+pub fn cost_chip(u: &TicketUsage) -> Option<String> {
+    (u.cost >= 0.005).then(|| format!("${:.2}", u.cost))
+}
+
+/// The hover card's Claude row: cost, active minutes and tokens this sprint.
+pub fn usage_text(u: &TicketUsage) -> String {
+    format!(
+        "${:.2} · {:.0} min active · {} tokens this sprint",
+        u.cost, u.active_minutes, u.tokens
+    )
 }
 
 /// What the hover card on a ticket shows: label and value rows, the key,
@@ -245,6 +262,9 @@ pub fn hover_model(c: &TicketCard, slots: &[SlotInfo], work: &WorkView, now: i64
     }
     if c.beads > 0 {
         lines.push(("Beads".to_string(), c.beads.to_string()));
+    }
+    if let Some(u) = &c.usage {
+        lines.push(("Claude".to_string(), usage_text(u)));
     }
     HoverModel {
         lines,
@@ -747,6 +767,7 @@ fn ticket_card(
     cx: &mut Context<OverseerApp>,
 ) -> impl IntoElement {
     let (prio, bg, fg) = prio_chip(c.prio);
+    let cost = c.usage.as_ref().and_then(cost_chip);
     let pr_key = c.key.clone();
     let click_key = c.key.clone();
     let owner = c.slot;
@@ -828,6 +849,9 @@ fn ticket_card(
                         .text_color(rgb(colors::MUTED))
                         .child(s)
                 }))
+                .children(
+                    cost.map(|text| div().flex_none().text_color(rgb(colors::MUTED)).child(text)),
+                )
                 .children(c.age.map(|a| {
                     div()
                         .flex_none()
@@ -1452,6 +1476,43 @@ mod tests {
         assert_eq!(row(&m, "PR"), Some("demo-api #12 Add the demo endpoint 3d"));
         assert_eq!(row(&m, "Beads"), None);
         assert_eq!(m.hint, "Click: open S2 · Cmd+click: folder");
+    }
+
+    #[test]
+    fn a_card_shows_the_tickets_cost_this_sprint() {
+        let mut v = view(vec![
+            ticket("DEMO-1", Stage::ToDo, None),
+            ticket("DEMO-2", Stage::ToDo, None),
+            ticket("DEMO-3", Stage::ToDo, None),
+        ]);
+        let u = |ticket: &str, cost| TicketUsage {
+            ticket: ticket.into(),
+            cost,
+            active_minutes: 34.4,
+            tokens: 1200,
+        };
+        v.usage = vec![u("DEMO-1", 1.204), u("DEMO-2", 0.004), u("S3", 9.0)];
+        let slots = crate::app::empty_slots();
+        let cards = &columns(&v, 100)[0].cards;
+        let by_key = |k: &str| cards.iter().find(|c| c.key == k).unwrap();
+        let one = by_key("DEMO-1");
+        assert_eq!(
+            one.usage.as_ref().and_then(cost_chip).as_deref(),
+            Some("$1.20")
+        );
+        let m = hover_model(one, &slots, &v, 100);
+        assert_eq!(
+            row(&m, "Claude"),
+            Some("$1.20 · 34 min active · 1200 tokens this sprint")
+        );
+        // Under a cent: no chip, but the hover card still has the row.
+        let two = by_key("DEMO-2");
+        assert_eq!(two.usage.as_ref().and_then(cost_chip), None);
+        assert!(row(&hover_model(two, &slots, &v, 100), "Claude").is_some());
+        // No usage: no row.
+        let three = by_key("DEMO-3");
+        assert_eq!(three.usage, None);
+        assert_eq!(row(&hover_model(three, &slots, &v, 100), "Claude"), None);
     }
 
     #[test]

@@ -563,7 +563,10 @@ trimming):
   long day, `--json` for scripts).
 - Claude slots report their cost, tokens and active time to the daemon over
   OpenTelemetry, on a local port only. `overseer ctl usage` prints them per
-  day and per ticket (`--days <n>`, default 7). If your own environment or
+  day and per ticket (`--days <n>`, default 7). The end-of-day draft lists
+  today's cost per ticket, and once the sprint start is known each sprint
+  card shows the ticket's cost since then, with active minutes and tokens in
+  its hover card. If your own environment or
   Claude settings already set up telemetry, Overseer leaves it alone; the
   Settings switch `slot_telemetry` turns it off.
 - When a slot's session ends (it exits, is stopped, or you decline to resume

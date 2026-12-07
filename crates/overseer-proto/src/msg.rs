@@ -750,6 +750,10 @@ pub struct WorkView {
     /// the board shows it as a banner.
     #[serde(default)]
     pub notes_off: Option<String>,
+    /// Claude cost and active time per ticket since the sprint's first day,
+    /// from slot telemetry; empty when the sprint start is unknown.
+    #[serde(default)]
+    pub usage: Vec<TicketUsage>,
 }
 
 /// The Jira source's message while `jira_command` is empty. Jira is then
@@ -2568,6 +2572,7 @@ mod tests {
             slots: vec![],
             work: WorkView {
                 notes_off: None,
+                usage: Vec::new(),
                 items: vec![],
                 sources: vec![],
                 notices: vec![],
@@ -2889,6 +2894,7 @@ mod tests {
     fn view() -> WorkView {
         WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![
                 WorkItem {
                     key: "DEMO-1".into(),

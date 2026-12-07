@@ -2227,6 +2227,7 @@ mod tests {
         };
         let view = WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![
                 item("ov-3", ItemKind::Bead, Some(2), true),
                 item("DEMO-12", ItemKind::Ticket, Some(2), false),
@@ -2292,6 +2293,7 @@ mod tests {
         };
         let view = WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![
                 item("ov-3", ItemKind::Bead, Some(2)),
                 item("DEMO-12", ItemKind::Ticket, Some(2)),
@@ -2318,6 +2320,7 @@ mod tests {
         use overseer_proto::{ItemKind, SourceStatus, WorkItem};
         let view = WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![WorkItem {
                 key: "ov-3".into(),
                 kind: ItemKind::Bead,
@@ -2818,6 +2821,7 @@ mod tests {
     fn demo_view(items: Vec<overseer_proto::WorkItem>) -> WorkView {
         WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items,
             sources: vec![],
             notices: vec![],

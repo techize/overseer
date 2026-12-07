@@ -717,6 +717,7 @@ mod tests {
         ];
         let work = WorkView {
             notes_off: None,
+            usage: Vec::new(),
             items: vec![ticket("DEMO-12", 2, Some("/vault/DEMO-12"))],
             sources: vec![],
             notices: vec![],
