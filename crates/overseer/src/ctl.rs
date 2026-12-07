@@ -1090,6 +1090,15 @@ pub fn format_draft(d: &DayDraft) -> Vec<String> {
             out.push(format!("  {}  {:.0} min{epic}", t.ticket, t.minutes));
         }
     }
+    if !d.usage.is_empty() {
+        out.push("Claude cost per ticket".into());
+        for u in &d.usage {
+            out.push(format!(
+                "  {}  ${:.2}  {:.0} min active  {} tokens",
+                u.ticket, u.cost, u.active_minutes, u.tokens
+            ));
+        }
+    }
     if !d.split_ok {
         out.push("No hours: the split did not run.".into());
         return out;
@@ -2504,6 +2513,12 @@ mod tests {
             ],
             fit: Some("Close to the logs".into()),
             target_fixed: false,
+            usage: vec![overseer_proto::TicketUsage {
+                ticket: "DEMO-2".into(),
+                cost: 1.5,
+                active_minutes: 41.6,
+                tokens: 12_000,
+            }],
         };
         let text = format_draft(&d).join("\n");
         assert!(text.contains("Problems"), "{text}");
@@ -2516,6 +2531,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Total 7.50 of 7.50 h"), "{text}");
+        assert!(
+            text.contains("Claude cost per ticket\n  DEMO-2  $1.50  42 min active  12000 tokens"),
+            "{text}"
+        );
         assert!(text.contains("Close to the logs"), "{text}");
         d.split_ok = false;
         let text = format_draft(&d).join("\n");

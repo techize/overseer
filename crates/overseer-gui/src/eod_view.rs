@@ -526,6 +526,37 @@ impl EodView {
         )
     }
 
+    fn render_usage(d: &DayDraft) -> Option<gpui::Div> {
+        if d.usage.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(heading("Claude cost per ticket"))
+                .children(d.usage.iter().map(|u| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().w(px(110.)).flex_none().child(u.ticket.clone()))
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .flex_none()
+                                .text_color(rgb(colors::TEXT_DIM))
+                                .child(format!("${:.2}", u.cost)),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(colors::MUTED))
+                                .child(format!("{:.0} min active", u.active_minutes)),
+                        )
+                })),
+        )
+    }
+
     fn render_hours(&self, d: &DayDraft, h: &Hours, cx: &mut Context<Self>) -> gpui::Div {
         let idle = self.busy == Busy::Idle;
         let target_on = idle && !d.target_fixed && d.split_ok;
@@ -736,6 +767,7 @@ impl Render for EodView {
             body = body
                 .child(self.render_problems(&d, cx))
                 .children(Self::render_tickets(&d))
+                .children(Self::render_usage(&d))
                 .child(self.render_hours(&d, &h, cx));
         }
         let title = match &self.draft {

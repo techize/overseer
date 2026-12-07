@@ -232,6 +232,44 @@ fn usage_line(name: &str, t: &Totals) -> String {
     )
 }
 
+/// The ticket a usage row counts for: the first ticket key in the slot's
+/// label (`DEMO-12`), else the whole label, else the slot.
+pub fn ticket_of(r: &crate::ledger::UsageRow) -> String {
+    static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| regex::Regex::new(r"\b[A-Z][A-Z0-9]+-[0-9]+\b").unwrap());
+    match r.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) => key.find(l).map_or(l, |m| m.as_str()).to_string(),
+        None => format!("S{}", r.slot),
+    }
+}
+
+/// `rows` added up per ticket (see [`ticket_of`]), most costly first.
+pub fn by_ticket(rows: &[crate::ledger::UsageRow]) -> Vec<(String, Totals)> {
+    let mut out: Vec<(String, Totals)> = Vec::new();
+    for r in rows {
+        let ticket = ticket_of(r);
+        match out.iter_mut().find(|(t, _)| *t == ticket) {
+            Some((_, t)) => t.add(&r.totals),
+            None => out.push((ticket, r.totals)),
+        }
+    }
+    out.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost));
+    out
+}
+
+/// The end-of-day draft's usage list: `rows` per ticket.
+pub fn ticket_usage(rows: &[crate::ledger::UsageRow]) -> Vec<overseer_proto::TicketUsage> {
+    by_ticket(rows)
+        .into_iter()
+        .map(|(ticket, t)| overseer_proto::TicketUsage {
+            ticket,
+            cost: t.cost,
+            active_minutes: t.active_secs / 60.0,
+            tokens: t.input + t.output,
+        })
+        .collect()
+}
+
 /// `overseer ctl usage`: each day's rows (`rows` in day order, as
 /// `Ledger::usage_since` gives them), then the totals per ticket.
 pub fn usage_report(rows: &[crate::ledger::UsageRow], days: u32) -> String {
@@ -250,7 +288,6 @@ pub fn usage_report(rows: &[crate::ledger::UsageRow], days: u32) -> String {
         out.push_str("\nNothing recorded yet.\n");
         return out;
     }
-    let mut by_ticket: Vec<(String, Totals)> = Vec::new();
     let mut all = Totals::default();
     for (i, r) in rows.iter().enumerate() {
         if i == 0 || rows[i - 1].day != r.day {
@@ -263,20 +300,10 @@ pub fn usage_report(rows: &[crate::ledger::UsageRow], days: u32) -> String {
         }
         out.push_str(&usage_line(&name(r), &r.totals));
         out.push('\n');
-        let ticket = r
-            .label
-            .clone()
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| format!("S{}", r.slot));
-        match by_ticket.iter_mut().find(|(t, _)| *t == ticket) {
-            Some((_, t)) => t.add(&r.totals),
-            None => by_ticket.push((ticket, r.totals)),
-        }
         all.add(&r.totals);
     }
-    by_ticket.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost));
     out.push_str("\nBy ticket\n");
-    for (ticket, t) in &by_ticket {
+    for (ticket, t) in &by_ticket(rows) {
         out.push_str(&usage_line(ticket, t));
         out.push('\n');
     }
@@ -574,6 +601,47 @@ mod tests {
         );
         assert!(usage_report(&[], 1).contains("last 1 day,"));
         assert!(usage_report(&[], 1).contains("Nothing recorded yet."));
+    }
+
+    #[test]
+    fn usage_counts_for_the_ticket_in_the_label() {
+        use crate::ledger::UsageRow;
+        let row = |slot, label: Option<&str>, cost| UsageRow {
+            slot,
+            session_id: format!("s{slot}"),
+            day: 0,
+            label: label.map(String::from),
+            totals: Totals {
+                cost,
+                input: 100,
+                output: 20,
+                cache_read: 5_000,
+                active_secs: 90.0,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            ticket_of(&row(1, Some("DEMO-12 fix the login"), 0.0)),
+            "DEMO-12"
+        );
+        assert_eq!(
+            ticket_of(&row(1, Some("review demo-api"), 0.0)),
+            "review demo-api"
+        );
+        assert_eq!(ticket_of(&row(4, Some("  "), 0.0)), "S4");
+        assert_eq!(ticket_of(&row(4, None, 0.0)), "S4");
+        let u = ticket_usage(&[
+            row(1, Some("DEMO-12"), 0.5),
+            row(2, Some("Lead"), 2.0),
+            row(3, Some("DEMO-12 follow-up"), 1.0),
+        ]);
+        assert_eq!(
+            u.iter().map(|u| u.ticket.as_str()).collect::<Vec<_>>(),
+            ["Lead", "DEMO-12"]
+        );
+        assert_eq!(u[1].cost, 1.5);
+        assert_eq!(u[1].tokens, 240, "cache tokens are not counted");
+        assert_eq!(u[1].active_minutes, 3.0);
     }
 
     #[test]

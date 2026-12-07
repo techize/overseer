@@ -1931,6 +1931,19 @@ pub struct EpicHours {
     pub tickets: Vec<String>,
 }
 
+/// What Claude cost on one ticket today, from the slots' telemetry (#184).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TicketUsage {
+    /// The ticket key in the slot's label, else the label, else the slot.
+    pub ticket: String,
+    /// US dollars.
+    pub cost: f64,
+    /// Minutes Claude Code counted as active: you typing, or it working.
+    pub active_minutes: f64,
+    /// Input and output tokens, cache reads and writes not counted.
+    pub tokens: u64,
+}
+
 /// The end-of-day draft: what the logs say about today, ready to adjust and
 /// save.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1954,6 +1967,9 @@ pub struct DayDraft {
     /// A note on how well the split fits the target.
     #[serde(default)]
     pub fit: Option<String>,
+    /// Claude's cost and active time per ticket today, most costly first.
+    #[serde(default)]
+    pub usage: Vec<TicketUsage>,
 }
 
 #[cfg(test)]
@@ -2092,7 +2108,19 @@ mod tests {
                 tickets: vec!["DEMO-1".into()],
             }],
             fit: Some("fits".into()),
+            usage: vec![TicketUsage {
+                ticket: "DEMO-1".into(),
+                cost: 1.25,
+                active_minutes: 42.0,
+                tokens: 12_000,
+            }],
         };
+        // A draft from before #184 has no usage.
+        let old: DayDraft = serde_json::from_str(
+            r#"{"id":1,"day":"2026-01-02","target_quarters":30,"split_ok":false}"#,
+        )
+        .unwrap();
+        assert!(old.usage.is_empty());
         for resp in [
             Response::EndOfDay(draft),
             Response::DaySaved {

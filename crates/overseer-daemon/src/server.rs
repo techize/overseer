@@ -576,6 +576,7 @@ pub async fn run_until(
         crate::config::home_from_env(),
         env.clone(),
         day_timeline.clone(),
+        ledger.clone(),
         state_dir.join("tmp"),
     );
     let plans = Arc::new(PlanCtx {
