@@ -369,6 +369,21 @@ pub fn time_log_text(d: &DayDraft, hours: &[(String, u32)], approved_at: &str) -
             m.minutes
         ));
     }
+    if !d.usage.is_empty() {
+        t.push_str(
+            "\n## Claude cost per ticket\n\n| Ticket | Cost | Active minutes | Tokens |\n\
+             |--------|------|----------------|--------|\n",
+        );
+        for u in &d.usage {
+            t.push_str(&format!(
+                "| {} | ${:.2} | {:.0} | {} |\n",
+                cell(&u.ticket),
+                u.cost,
+                u.active_minutes,
+                u.tokens
+            ));
+        }
+    }
     t.push_str("\n## Open problems\n\n");
     if d.problems.is_empty() {
         t.push_str("None.\n");
@@ -432,6 +447,8 @@ pub struct EndOfDay {
     env: BaseEnv,
     /// `None` only in tests, which build drafts without a day view.
     timeline: Option<Arc<TimelineService>>,
+    /// Where the slots' telemetry is kept; `None` in tests.
+    ledger: Option<Arc<crate::ledger::Ledger>>,
     /// Where the split writes its `{out}` file.
     tmp: PathBuf,
     next_id: AtomicU64,
@@ -447,9 +464,13 @@ impl EndOfDay {
         home: PathBuf,
         env: BaseEnv,
         timeline: Arc<TimelineService>,
+        ledger: Arc<crate::ledger::Ledger>,
         tmp: PathBuf,
     ) -> Arc<Self> {
-        Arc::new(Self::build(cfg, home, env, Some(timeline), tmp))
+        Arc::new(EndOfDay {
+            ledger: Some(ledger),
+            ..Self::build(cfg, home, env, Some(timeline), tmp)
+        })
     }
 
     fn build(
@@ -471,6 +492,7 @@ impl EndOfDay {
             allocation_file: cfg.eod_allocation_file.clone(),
             env,
             timeline,
+            ledger: None,
             tmp,
             // Seeded from the clock, so ids from before a restart never match.
             next_id: AtomicU64::new(
@@ -515,6 +537,7 @@ impl EndOfDay {
             None => self.checks(id, &day, target_quarters).await,
         };
         d.target_fixed = self.target_arg.is_empty();
+        d.usage = self.usage(now);
         for p in &mut d.problems {
             if let Some(path) = &p.path {
                 if Path::new(path).is_relative() {
@@ -530,6 +553,24 @@ impl EndOfDay {
             draft: d.clone(),
         });
         d
+    }
+
+    /// Claude's cost and time per ticket on the local day of `now`.
+    fn usage(&self, now: i64) -> Vec<overseer_proto::TicketUsage> {
+        let Some(ledger) = &self.ledger else {
+            return Vec::new();
+        };
+        let day = session_logs::local_day_start(now);
+        match ledger.usage_since(day) {
+            Ok(rows) => {
+                let today: Vec<_> = rows.into_iter().filter(|r| r.day == day).collect();
+                crate::otel::ticket_usage(&today)
+            }
+            Err(e) => {
+                tracing::warn!("cannot read today's usage: {e:#}");
+                Vec::new()
+            }
+        }
     }
 
     /// Why the end of day cannot run, if it cannot.
@@ -944,6 +985,21 @@ mod tests {
         assert!(t.contains("| DEMO-1 | DEMO-9 | 90 |"), "{t}");
         assert!(t.contains("- S2 has no log for 10:00-10:30"), "{t}");
         assert!(t.trim_end().ends_with("Approved at 17:45"), "{t}");
+        assert!(!t.contains("Claude cost"), "{t}");
+        let costed = DayDraft {
+            usage: vec![overseer_proto::TicketUsage {
+                ticket: "DEMO-1".into(),
+                cost: 2.345,
+                active_minutes: 61.4,
+                tokens: 9_000,
+            }],
+            ..d.clone()
+        };
+        let t = time_log_text(&costed, &hours(&[("DEMO-9", 30)]), "17:45");
+        assert!(
+            t.contains("## Claude cost per ticket\n\n| Ticket | Cost | Active minutes | Tokens |\n|--------|------|----------------|--------|\n| DEMO-1 | $2.35 | 61 | 9000 |\n"),
+            "{t}"
+        );
         let none = time_log_text(
             &DayDraft {
                 problems: vec![],
@@ -953,6 +1009,38 @@ mod tests {
             "17:45",
         );
         assert!(none.contains("None."), "{none}");
+    }
+
+    #[test]
+    fn the_draft_has_todays_usage_per_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(crate::ledger::Ledger::open(&dir.path().join("l.db")).unwrap());
+        let today = session_logs::local_day_start(noon());
+        let yesterday = session_logs::local_day_start(today - 3_600);
+        let adds = |cost, secs| crate::otel::Totals {
+            cost,
+            input: 1_000,
+            output: 500,
+            active_secs: secs,
+            ..Default::default()
+        };
+        ledger.add_usage(2, "s2", today, &adds(1.0, 600.0)).unwrap();
+        ledger.add_usage(3, "s3", today, &adds(0.5, 300.0)).unwrap();
+        ledger
+            .add_usage(2, "s2", yesterday, &adds(9.0, 60.0))
+            .unwrap();
+        let eod = EndOfDay {
+            ledger: Some(ledger),
+            ..stored(dir.path())
+        };
+        let u = eod.usage(noon());
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert_eq!(u[0].ticket, "S2");
+        assert_eq!(u[0].cost, 1.0, "yesterday's row is left out");
+        assert_eq!(u[0].active_minutes, 10.0);
+        assert_eq!(u[0].tokens, 1_500);
+        assert_eq!(u[1].ticket, "S3");
+        assert!(stored(dir.path()).usage(noon()).is_empty());
     }
 
     #[test]

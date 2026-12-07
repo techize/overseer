@@ -29,7 +29,7 @@ pub use msg::{
     QueueEntry, QueueState, RanCommand, ReentryCard, RefusedBy, RefusedCall, Relay, RelayKind,
     RelayState, Report, ReportKind, Request, Response, SelfReport, Sender, SideRemark, SlotId,
     SlotInfo, SlotState, SourceStatus, Span, SpanKind, SprintDay, Stage, Stamped, StartDraft,
-    Summary, TicketMinutes, TokenKind, Wait, WorkItem, WorkView, WriteCheck, CHECK_ENV,
-    EVENT_TYPES, JIRA_OFF, PRS_OFF, UNKNOWN_STATUS,
+    Summary, TicketMinutes, TicketUsage, TokenKind, Wait, WorkItem, WorkView, WriteCheck,
+    CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF, UNKNOWN_STATUS,
 };
 pub use usage::{Limit, Usage};
