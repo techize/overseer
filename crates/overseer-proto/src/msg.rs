@@ -978,6 +978,11 @@ pub enum Request {
     },
     /// Today's timeline of what each slot did and where its log has gaps.
     Timeline,
+    /// Cost, tokens and active time from the slots' telemetry over the
+    /// last `days` days, today included, as text (#184).
+    Usage {
+        days: u32,
+    },
     /// Build the end-of-day draft: today's hours per ticket and epic.
     /// `target_quarters` books a day other than the default length.
     EndOfDay {
@@ -2251,6 +2256,7 @@ mod tests {
         for req in [
             Request::Attention,
             Request::Timeline,
+            Request::Usage { days: 7 },
             Request::PrSeen {
                 repo: "demo-api".into(),
                 id: 7,

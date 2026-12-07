@@ -159,6 +159,12 @@ pub enum CtlCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Cost, tokens and active time per ticket from the slots' telemetry.
+    Usage {
+        /// Days to cover, today included.
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
     /// Today's end-of-day draft: problems, minutes per ticket, hours per epic.
     Eod {
         /// Print the raw DayDraft as JSON.
@@ -1671,6 +1677,14 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
                         println!("{l}");
                     }
                 }
+                Ok(())
+            }
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected reply: {other:?}"),
+        },
+        CtlCmd::Usage { days } => match client.request(Request::Usage { days }).await? {
+            Response::Text { text } => {
+                print!("{text}");
                 Ok(())
             }
             Response::Error { message } => bail!("{message}"),

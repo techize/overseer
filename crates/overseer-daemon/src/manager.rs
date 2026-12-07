@@ -20,7 +20,7 @@ use crate::holder::{
 };
 use crate::launch::{
     claude_argv, claude_projects_dir, first_prompt, has_transcript, is_claude, twg_on_path,
-    user_cleanup_days, write_slot_files, RoleDirs, Start,
+    user_cleanup_days, user_settings_text, write_slot_files, RoleDirs, Start,
 };
 use crate::ledger::{Ledger, SessionRow};
 use crate::slot::{spawn_spec, Attached, Slot, StatusTx};
@@ -184,6 +184,9 @@ pub struct SlotManager {
     session_note: Option<String>,
     /// `--permission-mode` for Claude sessions; empty passes none.
     permission_mode: String,
+    /// The daemon's telemetry receiver port: Claude slots send their
+    /// metrics there unless the user has telemetry of their own (#184).
+    telemetry: Option<u16>,
     /// The program run as `<program> hold <state_dir>` to keep each
     /// session's terminal; `None` runs sessions in the daemon itself.
     holder: Option<PathBuf>,
@@ -318,6 +321,7 @@ impl SlotManager {
             restored: Default::default(),
             session_note: None,
             permission_mode: String::new(),
+            telemetry: None,
             holder: None,
             key_locks: Default::default(),
             status_tx,
@@ -666,6 +670,13 @@ impl SlotManager {
         self
     }
 
+    /// Points the telemetry of every Claude session started from now on at
+    /// the daemon's receiver on `port`; `None` leaves it off.
+    pub fn with_telemetry(mut self, port: Option<u16>) -> Self {
+        self.telemetry = port;
+        self
+    }
+
     /// Runs every session started from now on under a holder process,
     /// `<program> hold <state_dir>`. Needs [`SlotManager::with_launch`] for
     /// the state dir; without it sessions run in the daemon.
@@ -828,8 +839,13 @@ impl SlotManager {
         // choosing; anything else runs as given and has no session id.
         let mut session_id = String::new();
         let mut argv = command.clone();
-        let env = self.env.get();
+        let mut env = self.env.get();
         if let Some(launch) = self.launch.as_ref().filter(|_| is_claude(&command)) {
+            if let Some(port) = self.telemetry {
+                if !crate::otel::user_has_telemetry(&env, user_settings_text(&env).as_deref()) {
+                    Arc::make_mut(&mut env).extend(crate::otel::slot_vars(id, port));
+                }
+            }
             let dirs = RoleDirs {
                 twg: launch.dirs.twg && twg_on_path(&env),
                 guardrails: launch

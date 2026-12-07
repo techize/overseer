@@ -483,9 +483,14 @@ impl Guardrails {
 
 /// `cleanupPeriodDays` from your own Claude settings (`settings.json` in
 /// `CLAUDE_CONFIG_DIR`, else `~/.claude`), if it sets one.
-pub fn user_cleanup_days(env: &[(OsString, OsString)]) -> Option<u64> {
+/// The text of the user's own Claude `settings.json`, beside `projects`.
+pub fn user_settings_text(env: &[(OsString, OsString)]) -> Option<String> {
     let projects = claude_projects_dir(env)?;
-    let text = std::fs::read_to_string(projects.parent()?.join("settings.json")).ok()?;
+    std::fs::read_to_string(projects.parent()?.join("settings.json")).ok()
+}
+
+pub fn user_cleanup_days(env: &[(OsString, OsString)]) -> Option<u64> {
+    let text = user_settings_text(env)?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v.get("cleanupPeriodDays")?.as_u64()
 }
