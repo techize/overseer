@@ -49,6 +49,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0x906c2b3901ce9b53, // before workers could message S0
     0x97d8166a334cb45c, // before workers reported doing/next ahead of a question (2026-11-30)
     0xa42447895b9553b8, // before the doing/next report named the `text` field (#148)
+    0x1ae8217e8ade3aae, // before workers were told not to use SendMessage (#220)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -370,9 +371,11 @@ fn settings_json(overseer_bin: &Path, guard: &Guardrails, slot: SlotId) -> Strin
         },
         // Since Claude Code 2.1.332 a message from another session can be
         // held behind a Deny / Deliver dialog that Overseer cannot see or
-        // answer, which stalls the slot. Overseer's slots talk to each other,
-        // so they take those messages.
-        "crossSessionInbound": "accept",
+        // answer, which stalls the slot, so no slot holds them. S0 takes
+        // them (#176). A worker refuses them: its messages come through the
+        // courier, whose rules stop workers starting conversations with each
+        // other (#220).
+        "crossSessionInbound": if slot == 0 { "accept" } else { "refuse" },
     });
     if kept_in_worktree(slot, guard) {
         settings["permissions"]["blockWritesOutsideWorkingDirectories"] = true.into();
@@ -1159,11 +1162,22 @@ mod tests {
     }
 
     #[test]
-    fn settings_accept_messages_from_other_sessions() {
+    fn only_s0_takes_messages_from_other_sessions() {
         let dir = temp("inbound");
+        let f = write_slot_files(
+            &dir,
+            0,
+            "coordinator",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(json(&f.settings)["crossSessionInbound"], "accept");
+        // A worker refuses them, never holds them behind a dialog (#220).
         let f =
             write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
-        assert_eq!(json(&f.settings)["crossSessionInbound"], "accept");
+        assert_eq!(json(&f.settings)["crossSessionInbound"], "refuse");
     }
 
     #[test]
@@ -1766,6 +1780,25 @@ mod tests {
 
     const BEFORE_REENTRY_WORKER: &str =
         include_str!("../tests/fixtures/roles-before-reentry/worker.md");
+
+    const BEFORE_SEND_MESSAGE_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-send-message/worker.md");
+
+    #[test]
+    fn worker_role_from_before_send_message_rule_upgrades() {
+        assert_eq!(text_hash(BEFORE_SEND_MESSAGE_WORKER), 0x1ae8217e8ade3aae);
+        let dir = temp("beforesendmessage");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_SEND_MESSAGE_WORKER).unwrap();
+        let path = ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap().trim_end(),
+            WORKER_ROLE.trim_end()
+        );
+        assert!(!roles.join("worker.md.new").exists());
+        assert!(WORKER_ROLE.contains("never with `SendMessage`"));
+    }
 
     #[test]
     fn worker_role_from_before_reentry_upgrades() {
