@@ -30,7 +30,7 @@ pub struct Config {
     pub reentry_haiku: bool,
     /// Passed to every Claude session as `--permission-mode`, so a slot runs
     /// in a mode Overseer chose rather than whatever Claude Code defaults
-    /// to. Empty passes no flag.
+    /// to. Auto unless set (#232). Empty passes no flag.
     pub permission_mode: String,
     /// Days Claude Code keeps session transcripts, written into every slot's
     /// settings as `cleanupPeriodDays` so ended slots stay resumable (#185).
@@ -195,7 +195,7 @@ impl Default for Config {
             jira_cloud_id: String::new(),
             twg: true,
             reentry_haiku: true,
-            permission_mode: "default".to_string(),
+            permission_mode: "auto".to_string(),
             keep_transcripts_days: 3650,
             retry_watchdog: true,
             retry_max_wait_mins: 30,
@@ -595,7 +595,7 @@ mod tests {
         assert!(!Config::load_text(Some("twg = false\n"), &h.0, None).twg);
         assert!(c.reentry_haiku);
         assert!(!Config::load_text(Some("reentry_haiku = false\n"), &h.0, None).reentry_haiku);
-        assert_eq!(c.permission_mode, "default");
+        assert_eq!(c.permission_mode, "auto");
         let plan = Config::load_text(Some("permission_mode = \"plan\"\n"), &h.0, None);
         assert_eq!(plan.permission_mode, "plan");
         assert_eq!(c.compact_warn_pct, 85);
