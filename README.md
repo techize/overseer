@@ -359,7 +359,10 @@ process, so restarting the daemon does not end it: the new daemon reattaches
 and the session goes on. The one exception is the first upgrade to a build with
 holders: sessions started before it have no holder, so they end this one last
 time. Each comes back on the board as resumable, and `r` on its card resumes
-it. When such sessions are running, `make install` says which ones would end
+it. To bring them all back at once, use the board header's Resume all button
+(shown while any slot is resumable) or `overseer ctl resume-all`: each slot
+keeps its label and items, and the reply names each slot, with the reason for
+any that could not start (it stays resumable). When such sessions are running, `make install` says which ones would end
 and asks before it restarts the daemon; without a terminal it keeps the daemon.
 With only held sessions or none running it restarts without asking, and when
 the build has not changed it restarts nothing.

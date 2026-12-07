@@ -1612,6 +1612,109 @@ async fn a_session_is_resumed_by_id_in_the_slot_that_held_it() {
     assert_eq!(info.label, "by id");
 }
 
+/// After a restart every resumable slot comes back in one step with its
+/// label and its items; an empty slot is skipped and a slot that cannot
+/// start stays resumable and is named.
+#[tokio::test]
+async fn resume_all_brings_back_each_resumable_slot() {
+    let s = stub_sources("resume-all", false);
+    let dir = s.dir.join("claude");
+    let (bin, log) = stub_claude(&dir);
+    let cwd = |name: &str| {
+        let p = dir.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p.canonicalize().unwrap()
+    };
+    let (keep, gone, other) = (cwd("keep"), cwd("gone"), cwd("other"));
+    let path = format!(
+        "{}:{}",
+        s.dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = || {
+        overseer_daemon::EnvSource::InheritWith(vec![
+            ("PATH".into(), path.clone()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                dir.join("cfg").to_string_lossy().into_owned(),
+            ),
+            ("STUB_SAVES".into(), "1".into()),
+        ])
+    };
+    std::fs::create_dir_all(dir.join("cfg/projects")).unwrap();
+
+    let d = start_daemon_cfg(temp_socket(), env(), s.settings()).await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(
+        c.request(Request::ResumeAll).await,
+        Response::Text {
+            text: "Nothing to resume.".into()
+        }
+    );
+    for (id, label, cwd) in [
+        (1, "demo-a", &keep),
+        (2, "demo-b", &gone),
+        (3, "demo-c", &other),
+    ] {
+        let start = Request::StartSlot {
+            id,
+            label: label.into(),
+            cwd: cwd.clone(),
+            command: Some(vec![bin.to_string_lossy().into_owned()]),
+            prompt: None,
+        };
+        assert_eq!(c.request(start).await, Response::Ok);
+    }
+    wait_for_log(&log, 3).await;
+    c.refresh().await;
+    assert_eq!(c.assign("DEMO-12", 1, false, false).await, Response::Ok);
+    drop(c);
+
+    let socket = shutdown(d).await;
+    std::fs::remove_dir_all(&gone).unwrap();
+    let d = start_daemon_cfg(socket, env(), s.settings()).await;
+    let mut c = Client::connect(&d.socket).await;
+    let slots = c.list().await;
+    assert_eq!(slots[0].state, SlotState::Empty);
+    for slot in &slots[1..=3] {
+        assert!(
+            matches!(slot.state, SlotState::Resumable { .. }),
+            "{slot:?}"
+        );
+    }
+
+    let text = match c.request(Request::ResumeAll).await {
+        Response::Text { text } => text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "S1: resumed".to_string(),
+            format!(
+                "S2: not resumed: working directory {} does not exist or is not a directory",
+                gone.display()
+            ),
+            "S3: resumed".to_string(),
+        ]
+    );
+    let lines = wait_for_log(&log, 5).await;
+    assert!(
+        lines[3..].iter().all(|l| l.contains("--resume")),
+        "{lines:?}"
+    );
+    let slots = c.list().await;
+    assert_eq!(slots[0].state, SlotState::Empty);
+    assert!(matches!(slots[1].state, SlotState::Running { .. }));
+    assert_eq!(slots[1].label, "demo-a");
+    assert!(matches!(slots[2].state, SlotState::Resumable { .. }));
+    assert_eq!(slots[2].label, "demo-b");
+    assert!(matches!(slots[3].state, SlotState::Running { .. }));
+    assert_eq!(slots[3].label, "demo-c");
+    // S1 still owns its item.
+    assert_eq!(item(&c.refresh().await, "DEMO-12").owner, Some(1));
+}
+
 #[tokio::test]
 async fn non_claude_slot_is_not_resumable() {
     let d = start_daemon().await;

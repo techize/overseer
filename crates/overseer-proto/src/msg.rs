@@ -1035,6 +1035,9 @@ pub enum Request {
     ResumeSlot {
         id: SlotId,
     },
+    /// Resumes every `Resumable` slot, in slot order, as `ResumeSlot` does.
+    /// Answered with `Text`: one line per slot, or `Nothing to resume.`
+    ResumeAll,
     /// Continues a session in the slot that last held it, whether it is
     /// offered for resume or has exited: what `overseer --resume <id>`, the
     /// command in Claude Code's exit hint, sends. Answered with `Text`
@@ -2970,6 +2973,8 @@ mod tests {
     fn resume_shapes() {
         let v = serde_json::to_value(Request::ResumeSlot { id: 2 }).unwrap();
         assert_eq!(v, serde_json::json!({"type": "ResumeSlot", "id": 2}));
+        let v = serde_json::to_value(Request::ResumeAll).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "ResumeAll"}));
         let st = SlotState::Resumable {
             session_id: "abc".into(),
             at: 5,

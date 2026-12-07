@@ -42,6 +42,9 @@ pub enum CtlCmd {
     Stop { n: SlotId },
     /// Continue a session that was running when the daemon stopped.
     Resume { n: SlotId },
+    /// Continue every session that was running when the daemon stopped,
+    /// one line per slot.
+    ResumeAll,
     /// Continue a session by id in the slot that last held it (what
     /// `overseer --resume <id>` runs).
     #[command(hide = true)]
@@ -1456,6 +1459,7 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
         }
         CtlCmd::Stop { n } => expect_ok(client.request(Request::StopSlot { id: n }).await?),
         CtlCmd::Resume { n } => expect_ok(client.request(Request::ResumeSlot { id: n }).await?),
+        CtlCmd::ResumeAll => print_text_or_queued(client.request(Request::ResumeAll).await?),
         CtlCmd::ResumeSession { session_id } => print_text_or_queued(
             client
                 .request(Request::ResumeSession { session_id })

@@ -778,6 +778,22 @@ impl SlotManager {
         self.launch_slot(id, label, &cwd, command, Some(session_id), None)
     }
 
+    /// Resumes every `Resumable` slot in slot order through
+    /// [`SlotManager::resume`]. A slot that fails stays resumable. Each
+    /// slot tried, with how it went.
+    pub fn resume_all(&mut self) -> Vec<(SlotId, Result<(), String>)> {
+        let offered: Vec<SlotId> = self
+            .list()
+            .iter()
+            .filter(|i| matches!(i.state, SlotState::Resumable { .. }))
+            .map(|i| i.id)
+            .collect();
+        offered
+            .into_iter()
+            .map(|id| (id, self.resume(id)))
+            .collect()
+    }
+
     /// Continues `session_id` in the slot that last held it: one offered
     /// for resume, or one whose session has exited. The slot it went to.
     pub fn resume_session(&mut self, session_id: &str) -> Result<SlotId, String> {
