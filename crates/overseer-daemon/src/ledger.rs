@@ -272,7 +272,7 @@ const V17_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage (
     PRIMARY KEY (slot, session_id, day));
 CREATE INDEX IF NOT EXISTS usage_day ON usage (day)";
 
-/// What version 18 adds: drafts a slot asks Jonathan to approve (#224).
+/// What version 18 adds: drafts a slot asks the user to approve (#224).
 /// `state` is `pending`, `approved`, `edited`, `skipped` or `dropped`.
 const V18_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS approvals (
     id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, title TEXT NOT NULL,

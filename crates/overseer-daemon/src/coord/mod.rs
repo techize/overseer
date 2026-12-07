@@ -71,7 +71,7 @@ pub fn clean_text_up_to(text: &str, what: &str, max: usize) -> Result<String, St
     Ok(text.to_string())
 }
 
-/// The relay that tells a slot Jonathan's answer to approval `id`.
+/// The relay that tells a slot the user's answer to approval `id`.
 pub fn approval_relay(id: i64, title: &str, decision: &ApprovalDecision) -> String {
     match decision {
         ApprovalDecision::Approve => format!("Approved: {title} (#{id}). Go ahead."),
@@ -230,7 +230,7 @@ impl CoordService {
         Response::Ok
     }
 
-    /// `request_approval`: records `slot`'s draft for Jonathan to approve.
+    /// `request_approval`: records `slot`'s draft for the user to approve.
     pub fn request_approval(
         &self,
         slot: SlotId,
@@ -264,7 +264,7 @@ impl CoordService {
         }
     }
 
-    /// `decide_approval`: relays Jonathan's answer to approval `id` to its
+    /// `decide_approval`: relays the user's answer to approval `id` to its
     /// slot and takes it off the board.
     pub fn decide_approval(
         &self,

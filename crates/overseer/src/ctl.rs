@@ -1207,7 +1207,7 @@ fn format_approvals(approvals: &[Approval], now: i64) -> Vec<String> {
     out
 }
 
-/// Sends Jonathan's answer to approval `id`. A slot may not answer one:
+/// Sends the user's answer to approval `id`. A slot may not answer one:
 /// the answer is the user's.
 async fn decide_approval(
     client: &overseer_proto::client::Client,

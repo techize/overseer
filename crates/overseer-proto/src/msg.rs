@@ -1279,7 +1279,7 @@ pub enum Request {
         from: Option<SlotId>,
         text: String,
     },
-    /// A slot asks Jonathan to approve an outward-facing `draft` (a ticket
+    /// A slot asks the user to approve an outward-facing `draft` (a ticket
     /// comment, a chat message, a merge). `kind` defaults to `write`.
     RequestApproval {
         slot: SlotId,
@@ -1288,7 +1288,7 @@ pub enum Request {
         kind: String,
         draft: String,
     },
-    /// Jonathan answers approval `id`; the answer is relayed to its slot.
+    /// the user answers approval `id`; the answer is relayed to its slot.
     DecideApproval {
         id: i64,
         decision: ApprovalDecision,
@@ -1485,12 +1485,12 @@ pub struct CoordView {
     pub reports: Vec<Report>,
     /// Slots with an unanswered status request, and when it was asked.
     pub status_asked: Vec<(SlotId, i64)>,
-    /// Drafts waiting for Jonathan's approval, oldest first.
+    /// Drafts waiting for the user's approval, oldest first.
     #[serde(default)]
     pub approvals: Vec<Approval>,
 }
 
-/// A slot's draft waiting for Jonathan's approval.
+/// A slot's draft waiting for the user's approval.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub id: i64,
@@ -1503,7 +1503,7 @@ pub struct Approval {
     pub at: i64,
 }
 
-/// Jonathan's answer to an approval request.
+/// the user's answer to an approval request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ApprovalDecision {
     Approve,
