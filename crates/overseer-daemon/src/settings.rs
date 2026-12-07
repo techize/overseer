@@ -305,6 +305,15 @@ pub const CATALOGUE: &[Spec] = &[
          own environment or Claude settings already set up telemetry.",
         |c| SettingValue::Bool(c.slot_telemetry),
     ),
+    daemon_note(
+        "compact_warn_pct",
+        SESSIONS,
+        SettingKind::Int { min: 50, max: 99 },
+        "How close to auto-compact, in percent, a slot gets before Overseer asks it once \
+         to update its session note and report its progress. The card's figure turns \
+         amber from here and red from 95.",
+        |c| SettingValue::Int(i64::from(c.compact_warn_pct)),
+    ),
     daemon(
         "sprint_name",
         SPRINT,
@@ -1302,6 +1311,10 @@ mod tests {
             (
                 put("backup_mins", SettingValue::Text("5".into())),
                 "backup_mins needs a number",
+            ),
+            (
+                put("compact_warn_pct", SettingValue::Int(100)),
+                "compact_warn_pct must be a whole number from 50 to 99",
             ),
         ];
         for (edit, want) in cases {

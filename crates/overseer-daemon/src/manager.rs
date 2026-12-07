@@ -64,6 +64,10 @@ struct Entry {
     reports_status: bool,
     /// What the session's status line last reported; cleared on exit.
     usage: Option<overseer_proto::Usage>,
+    /// The session was asked to save its note before auto-compact (#222).
+    /// Cleared when a session starts in the slot, after a compaction too,
+    /// and on exit, so each compaction cycle gets one warning.
+    compact_warned: bool,
 }
 
 impl Entry {
@@ -77,6 +81,7 @@ impl Entry {
             activity_file: None,
             reports_status: false,
             usage: None,
+            compact_warned: false,
         }
     }
 
@@ -1092,6 +1097,8 @@ impl SlotManager {
         // we generated; the ledger needs the real one to resume it. Written
         // synchronously for the same reason as the start write.
         if ev.event == HookKind::SessionStart {
+            // Whatever the source, compact included, the context is new.
+            entry.compact_warned = false;
             if let Some(id) = ev.session_id.as_ref().filter(|id| **id != entry.session_id) {
                 if let Some(launch) = &self.launch {
                     if let Err(e) = launch.ledger.set_session_id(ev.slot, id) {
@@ -1129,21 +1136,35 @@ impl SlotManager {
     /// Keeps a status line update from slot `slot`'s session and announces
     /// the slot when it changed. Dropped for a slot that is not running and
     /// for an update from an earlier run, as a hook is.
-    pub fn status_line(&self, slot: SlotId, run: Option<&str>, usage: overseer_proto::Usage) {
+    ///
+    /// Returns the context's share of the auto-compact window, rounded,
+    /// the first time in this context that it reaches `warn_at` (#222):
+    /// the caller then asks the session to save its note.
+    pub fn status_line(
+        &self,
+        slot: SlotId,
+        run: Option<&str>,
+        usage: overseer_proto::Usage,
+        warn_at: u8,
+    ) -> Option<u64> {
         let mut slots = self.slots.lock().unwrap();
-        let Some(entry) = slots
+        let entry = slots
             .get_mut(slot as usize)
             .and_then(Option::as_mut)
             .filter(|e| matches!(e.slot.info().state, SlotState::Running { .. }))
-            .filter(|e| run.is_none_or(|run| run == e.slot.run()))
-        else {
-            return;
-        };
-        if entry.usage.as_ref() == Some(&usage) {
-            return;
+            .filter(|e| run.is_none_or(|run| run == e.slot.run()))?;
+        let warn = usage
+            .context_pct
+            .filter(|p| !entry.compact_warned && *p >= f64::from(warn_at))
+            .map(|p| p.round().clamp(0.0, 100.0) as u64);
+        if warn.is_some() {
+            entry.compact_warned = true;
         }
-        entry.usage = Some(usage);
-        let _ = self.events.send(Event::SlotChanged(entry.info()));
+        if entry.usage.as_ref() != Some(&usage) {
+            entry.usage = Some(usage);
+            let _ = self.events.send(Event::SlotChanged(entry.info()));
+        }
+        warn
     }
 
     /// The slot's transcript recorded the end of a turn or an interrupt: a
@@ -2061,6 +2082,7 @@ async fn monitor_exit(
         .map(|e| {
             e.set_activity(None);
             e.usage = None;
+            e.compact_warned = false;
             e.info()
         });
     if let Some(info) = current {

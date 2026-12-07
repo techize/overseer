@@ -23,8 +23,10 @@ use overseer_proto::{
     SourceStatus, Usage, WorkItem, WorkView, PRS_OFF,
 };
 
+use overseer_proto::usage::COMPACT_RED_PCT;
+
 use crate::app::{colors, open_external, OverseerApp};
-use crate::sprint_view::{is_http_url, slot_branches};
+use crate::sprint_view::{is_http_url, slot_branches, TextTooltip};
 use crate::start_card::DraggedTicket;
 
 // ---------------------------------------------------------------------------
@@ -453,8 +455,11 @@ pub struct HeaderLine {
     pub ticket: Option<(String, String)>,
     pub branch: Option<String>,
     pub prs: Vec<HeaderPr>,
-    /// How full the session's context is, 0 to 100.
-    pub context: Option<u64>,
+    /// How full the session's context is (see [`context_use`]).
+    pub context: Option<ContextUse>,
+    /// The context chip's hover: the tokens in the context and the window,
+    /// as the status line gave them.
+    pub context_hover: Option<String>,
     /// Model, effort and cost, from the status line (#182).
     pub usage: Option<String>,
     /// A rate-limit window close to full, and its colour.
@@ -463,13 +468,13 @@ pub struct HeaderLine {
 
 /// The header line for slot `id`, given the repo and branch its checkout
 /// is on (from `slot_branches`, so only for a Running or Resumable slot)
-/// and how full its context is (see [`context_pct`]). `usage` is what its
+/// and how full its context is (see [`context_use`]). `usage` is what its
 /// status line last reported.
 pub fn header_line(
     work: &WorkView,
     id: SlotId,
     on: Option<&(String, String)>,
-    context: Option<u64>,
+    context: Option<ContextUse>,
     usage: Option<&Usage>,
 ) -> Option<HeaderLine> {
     let ticket = owned_by(work, id)
@@ -491,6 +496,7 @@ pub fn header_line(
         .unwrap_or_default();
     let branch = on.map(|(_, b)| b.clone());
     let limit = usage.and_then(limit_chip);
+    let context_hover = context.and(usage).and_then(context_hover);
     let usage = usage.and_then(usage_text);
     (ticket.is_some()
         || branch.is_some()
@@ -502,6 +508,7 @@ pub fn header_line(
         branch,
         prs,
         context,
+        context_hover,
         usage,
         limit,
     })
@@ -512,32 +519,74 @@ pub fn header_line(
 const WINDOW: u64 = 200_000;
 const LARGE_WINDOW: u64 = 1_000_000;
 
-/// How full a session's context is, 0 to 100: what its status line
-/// reported, measured against the window Claude Code compacts at (#182).
+/// How full a session's context is, and whether the figure is the status
+/// line's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    /// 0 to 100.
+    pub pct: u64,
+    /// The status line reported it: since Claude Code 2.1.336 that is the
+    /// share of the auto-compact window, 100 when compaction runs (#222).
+    pub to_compact: bool,
+}
+
+/// How full a session's context is: what its status line reported (#182).
 /// Without one, it is estimated from `tokens`, the transcript's last
 /// request, taking the window to be 200K tokens until the context passes
 /// that, then 1M.
-pub fn context_pct(usage: Option<&Usage>, tokens: Option<u64>) -> Option<u64> {
-    let reported = usage
-        .and_then(|u| u.context_pct)
-        .map(|p| p.round().clamp(0.0, 100.0) as u64);
+pub fn context_use(usage: Option<&Usage>, tokens: Option<u64>) -> Option<ContextUse> {
+    let reported = usage.and_then(|u| u.context_pct).map(|p| ContextUse {
+        pct: p.round().clamp(0.0, 100.0) as u64,
+        to_compact: true,
+    });
     reported.or_else(|| {
         tokens.map(|t| {
             let window = if t > WINDOW { LARGE_WINDOW } else { WINDOW };
-            (t.saturating_mul(100) / window).min(100)
+            ContextUse {
+                pct: (t.saturating_mul(100) / window).min(100),
+                to_compact: false,
+            }
         })
     })
 }
 
-/// `ctx 42%` and its colour: orange from 80%, red from 90%, where Claude
-/// Code is close to compacting.
-pub fn context_chip(pct: u64) -> (String, u32) {
-    let color = match pct {
-        90.. => colors::RED,
-        80.. => colors::ORANGE,
-        _ => colors::MUTED,
+/// `72% to compact`, or `ctx 42%` for an estimate, and its colour: amber
+/// from `warn_at` (the daemon's `compact_warn_pct`), red from 95%.
+pub fn context_chip(c: ContextUse, warn_at: u8) -> (String, u32) {
+    let color = if c.pct >= COMPACT_RED_PCT {
+        colors::RED
+    } else if c.pct >= u64::from(warn_at) {
+        colors::ORANGE
+    } else {
+        colors::MUTED
     };
-    (format!("ctx {pct}%"), color)
+    let text = if c.to_compact {
+        format!("{}% to compact", c.pct)
+    } else {
+        format!("ctx {}%", c.pct)
+    };
+    (text, color)
+}
+
+/// The context chip's hover: `143K of 1M tokens`, or what part of that
+/// the status line gave.
+pub fn context_hover(u: &Usage) -> Option<String> {
+    match (u.context_tokens, u.context_size) {
+        (Some(t), Some(w)) => Some(format!("{} of {} tokens", short_tokens(t), short_tokens(w))),
+        (None, Some(w)) => Some(format!("{} token window", short_tokens(w))),
+        (Some(t), None) => Some(format!("{} tokens", short_tokens(t))),
+        (None, None) => None,
+    }
+}
+
+/// A token count short: `950`, `143K`, `1M`, `1.5M`.
+fn short_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{}K", (n + 500) / 1000),
+        _ if n.is_multiple_of(1_000_000) => format!("{}M", n / 1_000_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
 }
 
 /// A rate-limit window is shown on the card from this full: orange, then
@@ -1143,7 +1192,13 @@ fn lock_pill(target: String) -> gpui::Div {
 /// The slot's header line: the ticket key, then its title (cut first when
 /// the card is narrow), the branch (cut next), and each PR on the branch
 /// with its CI mark, a link to the PR's page.
-fn render_header_line(id: SlotId, l: HeaderLine, cx: &mut Context<OverseerApp>) -> gpui::Div {
+/// `warn_at` is the daemon's `compact_warn_pct`.
+fn render_header_line(
+    id: SlotId,
+    l: HeaderLine,
+    warn_at: u8,
+    cx: &mut Context<OverseerApp>,
+) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -1226,9 +1281,17 @@ fn render_header_line(id: SlotId, l: HeaderLine, cx: &mut Context<OverseerApp>) 
                     l.usage
                         .map(|text| div().text_color(rgb(colors::MUTED)).child(text)),
                 )
-                .children(l.context.map(|pct| {
-                    let (text, color) = context_chip(pct);
-                    div().text_color(rgb(color)).child(text)
+                .children(l.context.map(|c| {
+                    let (text, color) = context_chip(c, warn_at);
+                    div()
+                        .id(("card-context", id as usize))
+                        .text_color(rgb(color))
+                        .child(text)
+                        .when_some(l.context_hover, |d, hover| {
+                            d.tooltip(move |_, cx| {
+                                cx.new(|_| TextTooltip(hover.clone().into())).into()
+                            })
+                        })
                 })),
         )
 }
@@ -1249,7 +1312,7 @@ impl OverseerApp {
         )
         .then(|| self.convs.get(id as usize).and_then(|c| c.view.context))
         .flatten();
-        let context = context_pct(info.usage.as_ref(), context);
+        let context = context_use(info.usage.as_ref(), context);
         let line = header_line(
             &self.work,
             id,
@@ -1329,7 +1392,7 @@ impl OverseerApp {
                             ),
                     ),
             )
-            .children(line.map(|l| render_header_line(id, l, cx)))
+            .children(line.map(|l| render_header_line(id, l, self.locks.compact_warn_pct, cx)))
             .children((!m.pills.is_empty()).then(|| {
                 div()
                     .flex()
@@ -2478,13 +2541,14 @@ mod tests {
     }
 
     #[test]
-    fn context_chip_is_a_share_of_the_window_and_warns_near_full() {
-        let est = |t| context_chip(context_pct(None, Some(t)).unwrap());
+    fn the_estimate_is_a_share_of_the_window_and_warns_near_full() {
+        let est = |t| context_chip(context_use(None, Some(t)).unwrap(), 85);
         assert_eq!(est(0), ("ctx 0%".into(), colors::MUTED));
         assert_eq!(est(84_000), ("ctx 42%".into(), colors::MUTED));
-        assert_eq!(est(160_000), ("ctx 80%".into(), colors::ORANGE));
-        assert_eq!(est(179_999), ("ctx 89%".into(), colors::ORANGE));
-        assert_eq!(est(180_000), ("ctx 90%".into(), colors::RED));
+        assert_eq!(est(169_999), ("ctx 84%".into(), colors::MUTED));
+        assert_eq!(est(170_000), ("ctx 85%".into(), colors::ORANGE));
+        assert_eq!(est(189_999), ("ctx 94%".into(), colors::ORANGE));
+        assert_eq!(est(190_000), ("ctx 95%".into(), colors::RED));
         assert_eq!(est(200_000), ("ctx 100%".into(), colors::RED));
         // Past 200K the session has the 1M window.
         assert_eq!(est(200_001), ("ctx 20%".into(), colors::MUTED));
@@ -2493,14 +2557,84 @@ mod tests {
     }
 
     #[test]
+    fn the_status_lines_figure_is_the_way_to_compact() {
+        let reported = |pct| Usage {
+            context_pct: Some(pct),
+            ..Default::default()
+        };
+        let chip =
+            |pct, warn_at| context_chip(context_use(Some(&reported(pct)), None).unwrap(), warn_at);
+        assert_eq!(chip(72.0, 85), ("72% to compact".into(), colors::MUTED));
+        assert_eq!(chip(84.4, 85), ("84% to compact".into(), colors::MUTED));
+        assert_eq!(chip(85.0, 85), ("85% to compact".into(), colors::ORANGE));
+        assert_eq!(chip(94.0, 85), ("94% to compact".into(), colors::ORANGE));
+        assert_eq!(chip(95.0, 85), ("95% to compact".into(), colors::RED));
+        assert_eq!(chip(100.0, 85), ("100% to compact".into(), colors::RED));
+        // The threshold is the daemon's setting.
+        assert_eq!(chip(72.0, 70).1, colors::ORANGE);
+        assert_eq!(chip(69.0, 70).1, colors::MUTED);
+        // Red stays at 95 whatever the threshold.
+        assert_eq!(chip(96.0, 99).1, colors::RED);
+        assert_eq!(chip(94.0, 99).1, colors::MUTED);
+    }
+
+    #[test]
     fn the_status_lines_context_wins_over_the_estimate() {
         let u = Usage {
             context_pct: Some(61.6),
             ..Default::default()
         };
-        assert_eq!(context_pct(Some(&u), Some(10_000)), Some(62));
-        assert_eq!(context_pct(Some(&Usage::default()), Some(10_000)), Some(5));
-        assert_eq!(context_pct(None, None), None);
+        let reported = ContextUse {
+            pct: 62,
+            to_compact: true,
+        };
+        assert_eq!(context_use(Some(&u), Some(10_000)), Some(reported));
+        let estimate = ContextUse {
+            pct: 5,
+            to_compact: false,
+        };
+        assert_eq!(
+            context_use(Some(&Usage::default()), Some(10_000)),
+            Some(estimate)
+        );
+        assert_eq!(context_use(None, None), None);
+    }
+
+    #[test]
+    fn the_context_hover_shows_the_window() {
+        let u = |tokens, size| Usage {
+            context_tokens: tokens,
+            context_size: size,
+            ..Default::default()
+        };
+        assert_eq!(
+            context_hover(&u(Some(143_000), Some(1_000_000))).as_deref(),
+            Some("143K of 1M tokens")
+        );
+        assert_eq!(
+            context_hover(&u(Some(950), Some(200_000))).as_deref(),
+            Some("950 of 200K tokens")
+        );
+        assert_eq!(
+            context_hover(&u(None, Some(1_500_000))).as_deref(),
+            Some("1.5M token window")
+        );
+        assert_eq!(
+            context_hover(&u(Some(12_345), None)).as_deref(),
+            Some("12K tokens")
+        );
+        assert_eq!(context_hover(&u(None, None)), None);
+        // On the card, only beside a context figure.
+        let full = Usage {
+            model: Some("Opus".into()),
+            context_pct: Some(14.3),
+            ..u(Some(143_000), Some(1_000_000))
+        };
+        let c = context_use(Some(&full), None);
+        let line = header_line(&no_work(), 3, None, c, Some(&full)).unwrap();
+        assert_eq!(line.context_hover.as_deref(), Some("143K of 1M tokens"));
+        let line = header_line(&no_work(), 3, None, None, Some(&full)).unwrap();
+        assert_eq!(line.context_hover, None);
     }
 
     #[test]
@@ -2582,10 +2716,14 @@ mod tests {
         // Nothing known: no line at all.
         assert_eq!(header_line(&v, 3, None, None, None), None);
         // The context alone is a line too.
-        let line = header_line(&v, 3, None, Some(25), None).unwrap();
+        let c = ContextUse {
+            pct: 25,
+            to_compact: false,
+        };
+        let line = header_line(&v, 3, None, Some(c), None).unwrap();
         assert_eq!(
             (line.ticket, line.branch, line.context),
-            (None, None, Some(25))
+            (None, None, Some(c))
         );
     }
 

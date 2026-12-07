@@ -524,10 +524,22 @@ trimming):
   nothing is sent anywhere. Run again rebuilds the draft, asking first when
   you have changed the hours. Esc or Close closes it.
 - Under each session card's title is one line with the ticket, the branch,
-  its open PRs with their CI state, and `ctx 42%`: how full the session's
-  context is, from the token counts in its transcript. It turns orange at 80%
-  and red at 90%, near where Claude Code compacts. The window is taken to be
-  200K tokens until a session uses more, then 1M.
+  its open PRs with their CI state, and `72% to compact`: how close the
+  session is to auto-compact, as its status line reports it (Claude Code
+  2.1.336 and later count it against the auto-compact window, so 100% is
+  when compaction runs). Hover it for the tokens in the context and the
+  window, such as `143K of 1M tokens`. It turns amber at `compact_warn_pct`
+  (85 by default, 50 to 99, in the Sessions group of Settings) and red at
+  95%. Before a session's first status line update it shows `ctx 42%`
+  instead, estimated from the token counts in its transcript, taking the
+  window to be 200K tokens until a session uses more, then 1M; the colours
+  are the same.
+- When a running session's status line first reaches `compact_warn_pct`,
+  Overseer queues it one note: update your session note and report your
+  progress now, before it compacts. The courier types it in only while the
+  session is idle, never while it works or waits at a prompt. Each
+  compaction starts a new session in the slot and arms the note again, so
+  it comes once per compaction.
 - A session that waits says why on its card, the first that applies:
   `Waiting on your yes` (a question or permission prompt is open),
   `Waiting on lock deploy:prod (S3 holds it, 12m)` (queued for a target

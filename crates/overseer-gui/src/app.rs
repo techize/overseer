@@ -398,6 +398,7 @@ pub fn empty_locks() -> LockView {
         waits: Vec::new(),
         relays: Vec::new(),
         flag_after_secs: 3600,
+        compact_warn_pct: 85,
     }
 }
 

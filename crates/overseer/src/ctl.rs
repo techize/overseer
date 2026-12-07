@@ -2030,6 +2030,7 @@ mod tests {
                 relay(1, 2, RelayState::Delivered, None, "seen"),
             ],
             flag_after_secs: 3600,
+            compact_warn_pct: 85,
         };
         let at = local_hhmm(0);
         assert_eq!(
@@ -2271,6 +2272,7 @@ mod tests {
                     held_since: None,
                 }],
                 flag_after_secs: 3600,
+                compact_warn_pct: 85,
             },
             coord: CoordView {
                 summary,

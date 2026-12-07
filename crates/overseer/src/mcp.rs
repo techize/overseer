@@ -1418,6 +1418,7 @@ mod tests {
                 relay(7, Sender::Slot { slot: 0 }, RelayState::Pending),
             ],
             flag_after_secs: 3600,
+            compact_warn_pct: 85,
         };
         assert_eq!(
             format_locks_for(&v, 0, 100 + 5 * 60),
@@ -1486,6 +1487,7 @@ mod tests {
             }],
             relays: vec![],
             flag_after_secs: 3600,
+            compact_warn_pct: 85,
         };
         let (out, seen) = call_with(
             &tool("list_targets", json!({})),
@@ -1508,6 +1510,7 @@ mod tests {
             waits: vec![],
             relays: vec![],
             flag_after_secs: 3600,
+            compact_warn_pct: 85,
         };
         let (out, _) = call_with(
             &tool("list_targets", json!({})),

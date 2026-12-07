@@ -42,6 +42,9 @@ pub struct LockService {
     events: broadcast::Sender<Event>,
     env: BaseEnv,
     flag_after: Duration,
+    /// `compact_warn_pct`: the share of the auto-compact window at which a
+    /// slot is warned (#222).
+    compact_warn_pct: u8,
     /// The name Overseer's messages use for the person at the keyboard.
     user: String,
     /// Set by `shutdown`: the daemon is killing every session, and those
@@ -140,6 +143,7 @@ impl LockService {
         events: broadcast::Sender<Event>,
         env: BaseEnv,
         flag_after: Duration,
+        compact_warn_pct: u8,
         user: String,
     ) -> Arc<LockService> {
         Arc::new(LockService {
@@ -148,11 +152,17 @@ impl LockService {
             events,
             env,
             flag_after,
+            compact_warn_pct,
             user,
             stopping: AtomicBool::new(false),
             held: Mutex::new([None; SLOT_COUNT]),
             sessionless: OnceLock::new(),
         })
+    }
+
+    /// `compact_warn_pct`, from the config.
+    pub fn compact_warn_pct(&self) -> u8 {
+        self.compact_warn_pct
     }
 
     /// The live patterns the lock matcher uses.
@@ -209,8 +219,10 @@ impl LockService {
                     waits: Vec::new(),
                     relays: Vec::new(),
                     flag_after_secs: flag,
+                    compact_warn_pct: self.compact_warn_pct,
                 }
             });
+        view.compact_warn_pct = self.compact_warn_pct;
         let held = *self.held.lock().unwrap();
         for r in &mut view.relays {
             if r.state == RelayState::Pending {
@@ -673,6 +685,7 @@ mod tests {
             events,
             BaseEnv::ready(Vec::new()),
             Duration::from_secs(3600),
+            85,
             "Demo".into(),
         )
     }
@@ -744,6 +757,7 @@ mod tests {
             events,
             BaseEnv::ready(Vec::new()),
             Duration::from_secs(3600),
+            85,
             "Demo".into(),
         );
         let queue = |to: SlotId, text: &str| {
@@ -805,6 +819,7 @@ mod tests {
             events,
             BaseEnv::ready(Vec::new()),
             Duration::from_secs(3600),
+            85,
             "Demo".into(),
         );
         locks
