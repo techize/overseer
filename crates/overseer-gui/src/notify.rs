@@ -742,6 +742,7 @@ mod tests {
             waits,
             relays: vec![],
             flag_after_secs: 3600,
+            compact_warn_pct: 85,
         };
         let none = view(vec![]);
         let one = view(vec![wait(2, "repo:demo-api:main")]);

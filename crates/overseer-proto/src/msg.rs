@@ -917,6 +917,15 @@ pub struct LockView {
     pub relays: Vec<Relay>,
     /// Seconds without use after which a claim is flagged as long-held.
     pub flag_after_secs: i64,
+    /// The daemon's `compact_warn_pct`: the share of the auto-compact
+    /// window at which a slot is warned and its card turns amber (#222).
+    /// Carried here, as `flag_after_secs` is, so the board has it.
+    #[serde(default = "default_compact_warn_pct")]
+    pub compact_warn_pct: u8,
+}
+
+fn default_compact_warn_pct() -> u8 {
+    crate::usage::DEFAULT_COMPACT_WARN_PCT
 }
 
 impl LockView {
@@ -2667,6 +2676,7 @@ mod tests {
                 waits: vec![],
                 relays: vec![],
                 flag_after_secs: 3600,
+                compact_warn_pct: 85,
             },
             coord: coord(),
         });
@@ -3315,6 +3325,7 @@ mod tests {
                 relay(1, 4, RelayState::Pending),
             ],
             flag_after_secs: 3600,
+            compact_warn_pct: 85,
         }
     }
 

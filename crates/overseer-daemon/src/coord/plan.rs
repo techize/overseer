@@ -720,6 +720,7 @@ mod tests {
                     waits: vec![],
                     relays: vec![],
                     flag_after_secs: 0,
+                    compact_warn_pct: 85,
                 },
                 owners: HashMap::new(),
                 root: PathBuf::from("/wt"),

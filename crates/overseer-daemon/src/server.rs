@@ -305,6 +305,7 @@ pub async fn run_until(
         events.clone(),
         env.clone(),
         Duration::from_secs(cfg.settings.lock_idle_mins.saturating_mul(60)),
+        cfg.settings.compact_warn_pct,
         cfg.settings.user().to_string(),
     );
     let coord = CoordService::new(
@@ -2229,12 +2230,51 @@ fn handle_request(
         },
         // Always Ok, as a hook.
         Request::StatusLine { slot, run, usage } => {
-            manager
-                .lock()
-                .unwrap()
-                .status_line(slot, run.as_deref(), *usage);
+            let warn = manager.lock().unwrap().status_line(
+                slot,
+                run.as_deref(),
+                *usage,
+                locks.compact_warn_pct(),
+            );
+            if let Some(pct) = warn {
+                warn_before_compact(locks, ctx.courier, slot, pct, unix_now());
+            }
             Response::Ok
         }
+    }
+}
+
+/// What a slot near auto-compact is asked to do (#222).
+pub fn compact_warning(pct: u64) -> String {
+    format!(
+        "Your context is {pct}% of the way to auto-compact. Update your session note \
+         and report your progress now, before it compacts."
+    )
+}
+
+/// Queues [`compact_warning`] for `slot` from Overseer and wakes the
+/// courier. Its idleness is not checked here: the courier types a relay
+/// only into a slot that is idle, so the note never lands while the slot
+/// works or waits at a prompt.
+fn warn_before_compact(locks: &LockService, courier: &Courier, slot: SlotId, pct: u64, now: i64) {
+    tracing::info!(
+        "{} is {pct}% of the way to auto-compact; asking it to save its note",
+        slot_name(slot)
+    );
+    let text = compact_warning(pct);
+    let queued = locks.change("compact warning", |conn| {
+        crate::locks::table::queue_kind_on(
+            conn,
+            &overseer_proto::msg::Sender::Overseer,
+            slot,
+            &text,
+            None,
+            &overseer_proto::RelayKind::Note,
+            now,
+        )
+    });
+    if queued.is_ok() {
+        courier.poke();
     }
 }
 

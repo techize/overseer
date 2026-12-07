@@ -5,6 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The share of the auto-compact window at which a slot is warned and its
+/// card turns amber, unless `compact_warn_pct` says otherwise (#222).
+pub const DEFAULT_COMPACT_WARN_PCT: u8 = 85;
+/// The share at which the card's figure turns red: compaction is close.
+pub const COMPACT_RED_PCT: u64 = 95;
+
 /// A session's usage, as its last status line update gave it. Every field
 /// is optional: early in a session, or for a plan without rate limits,
 /// Claude Code leaves them out.
@@ -21,6 +27,9 @@ pub struct Usage {
     pub context_pct: Option<f64>,
     /// The context window, in tokens.
     pub context_size: Option<u64>,
+    /// The tokens in the context now, as the last request sent them.
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
     /// The account's rate-limit windows that are open.
     #[serde(default)]
     pub limits: Vec<Limit>,
@@ -63,6 +72,7 @@ impl Usage {
             cost_usd: v["cost"]["total_cost_usd"].as_f64(),
             context_pct: v["context_window"]["used_percentage"].as_f64(),
             context_size: v["context_window"]["context_window_size"].as_u64(),
+            context_tokens: v["context_window"]["total_input_tokens"].as_u64(),
             limits,
         }
     }
@@ -96,7 +106,11 @@ mod tests {
             "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
             "effort": {"level": "high"},
             "cost": {"total_cost_usd": 1.25},
-            "context_window": {"context_window_size": 1000000, "used_percentage": 42.5},
+            "context_window": {
+                "context_window_size": 1000000,
+                "used_percentage": 42.5,
+                "total_input_tokens": 143000
+            },
             "rate_limits": {
                 "five_hour": {"used_percentage": 23.5, "resets_at": 1738425600},
                 "seven_day": {"used_percentage": 81.0, "resets_at": 1738857600}
@@ -108,6 +122,7 @@ mod tests {
         assert_eq!(u.cost_usd, Some(1.25));
         assert_eq!(u.context_pct, Some(42.5));
         assert_eq!(u.context_size, Some(1_000_000));
+        assert_eq!(u.context_tokens, Some(143_000));
         assert_eq!(u.limits.len(), 2);
         let tight = u.tightest_limit().unwrap();
         assert_eq!((tight.name.as_str(), tight.used_pct), ("seven_day", 81.0));
@@ -124,6 +139,7 @@ mod tests {
         let u = Usage::from_status_line(&v);
         assert_eq!(u.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(u.context_pct, None);
+        assert_eq!(u.context_tokens, None);
         assert!(u.limits.is_empty());
         assert_eq!(u.tightest_limit(), None);
         assert_eq!(

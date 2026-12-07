@@ -96,6 +96,7 @@ mod tests {
             cost_usd: Some(1.234),
             context_pct: Some(41.6),
             context_size: Some(1_000_000),
+            context_tokens: None,
             limits: vec![Limit {
                 name: "five_hour".into(),
                 used_pct: 30.0,

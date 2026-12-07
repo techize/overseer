@@ -1386,6 +1386,7 @@ impl Ledger {
                 waits: table::waits_on(c)?,
                 relays: table::relays_on(c, recent)?,
                 flag_after_secs,
+                compact_warn_pct: overseer_proto::usage::DEFAULT_COMPACT_WARN_PCT,
             })
         })
     }

@@ -779,6 +779,7 @@ mod tests {
             waits: vec![],
             relays,
             flag_after_secs: 600,
+            compact_warn_pct: 85,
         }
     }
 

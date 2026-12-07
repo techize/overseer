@@ -60,6 +60,10 @@ pub struct Config {
     /// daemon over OpenTelemetry, kept per ticket by day (#184). Left off
     /// for a slot when you already set up telemetry of your own.
     pub slot_telemetry: bool,
+    /// The share of the auto-compact window, 50 to 99, at which a slot is
+    /// asked once to save its session note and report its progress, and
+    /// its card's figure turns amber (#222).
+    pub compact_warn_pct: u8,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -200,6 +204,7 @@ impl Default for Config {
             workers_sandbox_auto_allow: false,
             workers_unattended: false,
             slot_telemetry: true,
+            compact_warn_pct: overseer_proto::usage::DEFAULT_COMPACT_WARN_PCT,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,
@@ -455,6 +460,8 @@ impl Config {
             }
         }
         config.jira_site = site_host(&config.jira_site);
+        // Settings refuses a value outside this; a hand edit is held to it.
+        config.compact_warn_pct = config.compact_warn_pct.clamp(50, 99);
         config.user_name = effective_user_name(&config.user_name, full_name, env_user);
         config.beads_dir = expand(&config.beads_dir, home);
         config.current_session = expand(&config.current_session, home);
@@ -591,6 +598,12 @@ mod tests {
         assert_eq!(c.permission_mode, "default");
         let plan = Config::load_text(Some("permission_mode = \"plan\"\n"), &h.0, None);
         assert_eq!(plan.permission_mode, "plan");
+        assert_eq!(c.compact_warn_pct, 85);
+        let warn = |text: &str| Config::load_text(Some(text), &h.0, None).compact_warn_pct;
+        assert_eq!(warn("compact_warn_pct = 70\n"), 70);
+        assert_eq!(warn("compact_warn_pct = 10\n"), 50);
+        assert_eq!(warn("compact_warn_pct = 99\n"), 99);
+        assert_eq!(warn("compact_warn_pct = 100\n"), 99);
         assert_eq!(
             c.sync_command,
             vec!["05-Meta/Sync-System/sync-run.sh", "--auto"]

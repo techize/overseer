@@ -1193,6 +1193,109 @@ async fn status_line_updates_show_on_the_slot() {
     assert_eq!(c.exited_event(2).await.usage, None, "exit keeps the usage");
 }
 
+/// The Overseer relays to `to` that ask it to save its note before
+/// auto-compact, pending or not, oldest first.
+fn compact_warnings(v: &LockView, to: u8) -> Vec<String> {
+    let mut texts: Vec<(i64, String)> = v
+        .relays
+        .iter()
+        .filter(|r| r.to == to && r.from == Sender::Overseer && r.text.contains("auto-compact"))
+        .map(|r| (r.id, r.text.clone()))
+        .collect();
+    texts.sort();
+    texts.into_iter().map(|(_, t)| t).collect()
+}
+
+fn context_at(slot: u8, pct: f64) -> Request {
+    Request::StatusLine {
+        slot,
+        run: None,
+        usage: Box::new(overseer_proto::Usage {
+            context_pct: Some(pct),
+            ..Default::default()
+        }),
+    }
+}
+
+/// #222: a running slot whose status line crosses `compact_warn_pct` gets
+/// one note from Overseer asking it to save its session note; more updates
+/// over the threshold add nothing, and a new session (a compaction) arms it
+/// again.
+#[tokio::test]
+async fn a_slot_near_auto_compact_is_asked_once_to_save_its_note() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(2).await, Response::Ok);
+    c.next_change(2).await;
+    c.hook(hook(2, HookKind::UserPromptSubmit)).await;
+    assert_eq!(c.locks().await.compact_warn_pct, 85);
+
+    assert_eq!(c.request(context_at(2, 84.4)).await, Response::Ok);
+    assert!(compact_warnings(&c.locks().await, 2).is_empty());
+
+    assert_eq!(c.request(context_at(2, 86.2)).await, Response::Ok);
+    let v = c.locks().await;
+    let want = "Your context is 86% of the way to auto-compact. Update your session note \
+                and report your progress now, before it compacts.";
+    assert_eq!(compact_warnings(&v, 2), [want]);
+    let r = v.relays.iter().find(|r| r.text == want).unwrap();
+    assert_eq!(
+        (r.kind.clone(), r.state),
+        (RelayKind::Note, RelayState::Pending)
+    );
+
+    for pct in [86.2, 90.0, 99.0] {
+        assert_eq!(c.request(context_at(2, pct)).await, Response::Ok);
+    }
+    assert_eq!(compact_warnings(&c.locks().await, 2).len(), 1);
+
+    // Claude Code compacted: the new context gets its own warning.
+    c.hook(HookEvent {
+        start_source: Some("compact".into()),
+        ..hook(2, HookKind::SessionStart)
+    })
+    .await;
+    assert_eq!(c.request(context_at(2, 12.0)).await, Response::Ok);
+    assert_eq!(compact_warnings(&c.locks().await, 2).len(), 1);
+    assert_eq!(c.request(context_at(2, 91.0)).await, Response::Ok);
+    let got = compact_warnings(&c.locks().await, 2);
+    assert_eq!(got.len(), 2);
+    assert!(
+        got[1].starts_with("Your context is 91% of the way"),
+        "{got:?}"
+    );
+    // No other slot was told.
+    assert!(c
+        .locks()
+        .await
+        .relays
+        .iter()
+        .all(|r| r.to == 2 || !r.text.contains("auto-compact")));
+}
+
+/// #222: the threshold is `compact_warn_pct`; under it nothing is queued,
+/// and a slot that is not running is never warned.
+#[tokio::test]
+async fn the_compact_warning_follows_the_setting() {
+    let settings = overseer_daemon::Config {
+        compact_warn_pct: 70,
+        ..offline_settings()
+    };
+    let d = start_daemon_cfg(temp_socket(), overseer_daemon::EnvSource::Inherit, settings).await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.locks().await.compact_warn_pct, 70);
+    // Slot 3 has no session.
+    assert_eq!(c.request(context_at(3, 99.0)).await, Response::Ok);
+    assert_eq!(c.start(2).await, Response::Ok);
+    c.next_change(2).await;
+    assert_eq!(c.request(context_at(2, 69.0)).await, Response::Ok);
+    assert!(compact_warnings(&c.locks().await, 2).is_empty());
+    assert_eq!(c.request(context_at(2, 70.0)).await, Response::Ok);
+    let v = c.locks().await;
+    assert_eq!(compact_warnings(&v, 2).len(), 1);
+    assert!(compact_warnings(&v, 3).is_empty());
+}
+
 /// L1: a hook from the run before a restart of the same slot is dropped; one
 /// from this run, or with no run at all, is applied.
 #[tokio::test]
