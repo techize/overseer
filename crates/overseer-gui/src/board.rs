@@ -71,6 +71,131 @@ pub struct CardModel {
     pub waiting_on: Option<String>,
     /// `2 relays pending`.
     pub pending: Option<String>,
+    /// Why a running slot that is not working waits, if Overseer knows.
+    pub wait_reason: Option<WaitReason>,
+}
+
+/// Why a slot waits, in the order the card picks them: the first that
+/// applies wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitReason {
+    /// A question or permission prompt is open.
+    Yes,
+    /// Queued for `target`, which `holder` holds, for `secs`.
+    Lock {
+        target: String,
+        holder: Option<SlotId>,
+        secs: i64,
+    },
+    /// An owned ticket's open pull request is not approved yet.
+    Review { repo: String, id: u64 },
+}
+
+impl WaitReason {
+    /// The card's line: `Waiting on lock deploy:prod (S3 holds it, 12m)`.
+    pub fn text(&self) -> String {
+        match self {
+            WaitReason::Yes => "Waiting on your yes".into(),
+            WaitReason::Lock {
+                target,
+                holder: Some(h),
+                secs,
+            } => format!(
+                "Waiting on lock {target} ({} holds it, {})",
+                slot_name(*h),
+                crate::sprint_view::age_text(*secs)
+            ),
+            WaitReason::Lock {
+                target,
+                holder: None,
+                secs,
+            } => format!(
+                "Waiting on lock {target} ({})",
+                crate::sprint_view::age_text(*secs)
+            ),
+            WaitReason::Review { repo, id } => format!("Waiting on review: {repo} #{id}"),
+        }
+    }
+}
+
+/// Why `info` waits: an open question or permission prompt, then the
+/// first lock it queues for, then an owned ticket's pull request that is
+/// open and not approved. Only a running slot that is not working waits.
+/// A pull request whose approvals the source does not give counts as not
+/// approved.
+pub fn wait_reason(
+    info: &SlotInfo,
+    now: i64,
+    work: &WorkView,
+    locks: &LockView,
+) -> Option<WaitReason> {
+    if !matches!(info.state, SlotState::Running { .. }) {
+        return None;
+    }
+    let a = info.activity.as_ref();
+    if a.is_some_and(|a| a.kind == ActivityKind::Working) {
+        return None;
+    }
+    if a.is_some_and(|a| a.kind == ActivityKind::NeedsYou && !a.idle_wait && !a.failed) {
+        return Some(WaitReason::Yes);
+    }
+    if let Some(w) = locks.waits.iter().find(|w| w.slot == info.id) {
+        let holder = locks
+            .claims
+            .iter()
+            .find(|c| c.target == w.target && c.slot != info.id)
+            .map(|c| c.slot);
+        return Some(WaitReason::Lock {
+            target: w.target.clone(),
+            holder,
+            secs: now - w.at,
+        });
+    }
+    owned_by(work, info.id)
+        .into_iter()
+        .filter(|i| i.kind == ItemKind::Ticket)
+        .find_map(|i| {
+            work.prs.iter().find(|pr| {
+                pr.ticket.as_deref() == Some(i.key.as_str())
+                    && !pr.approvals.as_ref().is_some_and(|a| a.ready())
+            })
+        })
+        .map(|pr| WaitReason::Review {
+            repo: pr.repo.clone(),
+            id: pr.id,
+        })
+}
+
+/// Slots per wait reason: your yes, a lock, a review.
+pub fn wait_counts(
+    slots: &[SlotInfo],
+    now: i64,
+    work: &WorkView,
+    locks: &LockView,
+) -> (usize, usize, usize) {
+    slots.iter().fold((0, 0, 0), |(y, l, r), s| {
+        match wait_reason(s, now, work, locks) {
+            Some(WaitReason::Yes) => (y + 1, l, r),
+            Some(WaitReason::Lock { .. }) => (y, l + 1, r),
+            Some(WaitReason::Review { .. }) => (y, l, r + 1),
+            None => (y, l, r),
+        }
+    })
+}
+
+/// The header's wait counts: `waiting: 1 on your yes, 2 on a lock`,
+/// leaving out a reason no slot has. Nothing when none wait.
+pub fn wait_counts_text((yes, lock, review): (usize, usize, usize)) -> Option<String> {
+    let parts: Vec<String> = [
+        (yes, "on your yes"),
+        (lock, "on a lock"),
+        (review, "on review"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    (!parts.is_empty()).then(|| format!("waiting: {}", parts.join(", ")))
 }
 
 /// The items `slot` owns: tickets first, then beads, each in view order.
@@ -506,6 +631,7 @@ pub fn card_model(
     let waiting_on = waiting_label(&waits);
     let lock_pills = lock_pills(locks, info.id, now);
     let pending = pending_label(locks.pending_for(info.id));
+    let wait_reason = wait_reason(info, now, work, locks);
     match &info.state {
         SlotState::Empty => CardModel {
             title,
@@ -519,6 +645,7 @@ pub fn card_model(
             locks: lock_pills,
             waiting_on,
             pending,
+            wait_reason: None,
         },
         SlotState::Running { pid, since } => {
             let (mut badge, mut tone, now_doing) = match &info.activity {
@@ -565,6 +692,7 @@ pub fn card_model(
                 locks: lock_pills,
                 waiting_on,
                 pending,
+                wait_reason,
             }
         }
         SlotState::Exited { code, .. } => CardModel {
@@ -582,6 +710,7 @@ pub fn card_model(
             locks: lock_pills,
             waiting_on,
             pending,
+            wait_reason: None,
         },
         SlotState::Resumable { .. } => CardModel {
             title,
@@ -595,6 +724,7 @@ pub fn card_model(
             locks: lock_pills,
             waiting_on,
             pending,
+            wait_reason: None,
         },
     }
 }
@@ -1107,6 +1237,7 @@ impl OverseerApp {
     fn render_card(&self, id: SlotId, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
         let info = &self.slots[id as usize];
         let m = card_model(info, now, self.home.as_deref(), &self.work, &self.locks);
+        let locks_waited = self.locks.waiting_on(id).len();
         let empty = m.tone == Tone::Empty;
         let selected = self.selected == id;
         let edge = edge_color(m.tone);
@@ -1213,13 +1344,32 @@ impl OverseerApp {
                     .gap_1()
                     .children(m.locks.into_iter().map(lock_pill))
             }))
-            .children(m.waiting_on.map(|w| {
+            .children(m.wait_reason.as_ref().map(|r| {
                 div()
                     .text_xs()
-                    .text_color(rgb(colors::RED))
+                    .text_color(rgb(match r {
+                        WaitReason::Yes => colors::ORANGE,
+                        WaitReason::Lock { .. } => colors::RED,
+                        WaitReason::Review { .. } => colors::ACCENT,
+                    }))
                     .truncate()
-                    .child(w)
+                    .child(r.text())
             }))
+            // The lock reason names the first wait; the rest stay below
+            // only when there are more.
+            .children(
+                m.waiting_on
+                    .filter(|_| {
+                        !matches!(m.wait_reason, Some(WaitReason::Lock { .. })) || locks_waited > 1
+                    })
+                    .map(|w| {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(colors::RED))
+                            .truncate()
+                            .child(w)
+                    }),
+            )
             .children(
                 m.pending
                     .map(|p| div().text_xs().text_color(rgb(colors::ORANGE)).child(p)),
@@ -1416,6 +1566,15 @@ impl OverseerApp {
                                         your_turn,
                                         done_count(&self.work),
                                     )),
+                            )
+                            .children(
+                                wait_counts_text(wait_counts(
+                                    &self.slots,
+                                    now,
+                                    &self.work,
+                                    &self.locks,
+                                ))
+                                .map(|t| div().text_color(rgb(colors::MUTED)).child(t)),
                             )
                             .child(
                                 div()
@@ -1821,6 +1980,147 @@ mod tests {
             m.waiting_on.as_deref(),
             Some("waiting on repo:demo-api:main")
         );
+    }
+
+    fn ask(id: SlotId, idle_wait: bool, failed: bool) -> SlotInfo {
+        let mut i = running(id, Some(ActivityKind::NeedsYou));
+        if let Some(a) = i.activity.as_mut() {
+            a.idle_wait = idle_wait;
+            a.failed = failed;
+        }
+        i
+    }
+
+    fn ticket_pr(
+        ticket: &str,
+        id: u64,
+        approvals: Option<overseer_proto::Approvals>,
+    ) -> overseer_proto::PullRequest {
+        overseer_proto::PullRequest {
+            repo: "demo-api".into(),
+            id,
+            title: format!("PR {id}"),
+            branch: format!("feature/{ticket}"),
+            url: None,
+            author: None,
+            created: None,
+            ticket: Some(ticket.into()),
+            approvals,
+            comments: None,
+            build: None,
+            head: None,
+        }
+    }
+
+    fn approvals(human: u32, ai: u32) -> Option<overseer_proto::Approvals> {
+        Some(overseer_proto::Approvals {
+            human,
+            ai,
+            changes_requested: false,
+        })
+    }
+
+    #[test]
+    fn an_open_prompt_waits_on_your_yes() {
+        let r = wait_reason(&ask(2, false, false), 10, &no_work(), &no_locks());
+        assert_eq!(r, Some(WaitReason::Yes));
+        assert_eq!(r.unwrap().text(), "Waiting on your yes");
+        // An idle-input notice or an API error is not a question.
+        assert_eq!(
+            wait_reason(&ask(2, true, false), 10, &no_work(), &no_locks()),
+            None
+        );
+        assert_eq!(
+            wait_reason(&ask(2, false, true), 10, &no_work(), &no_locks()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_queued_lock_names_its_holder_and_the_wait() {
+        let mut v = no_locks();
+        v.claims = vec![claim(3, "deploy:prod", ClaimKind::Claim, 0)];
+        let mut w = wait(2, "deploy:prod");
+        w.at = 1000;
+        v.waits = vec![w, wait(2, "tf:demo")];
+        let idle = running(2, Some(ActivityKind::Idle));
+        let r = wait_reason(&idle, 1000 + 12 * 60, &no_work(), &v).unwrap();
+        assert_eq!(r.text(), "Waiting on lock deploy:prod (S3 holds it, 12m)");
+        // No holder known: just the wait.
+        v.claims.clear();
+        let r = wait_reason(&idle, 1000 + 12 * 60, &no_work(), &v).unwrap();
+        assert_eq!(r.text(), "Waiting on lock deploy:prod (12m)");
+    }
+
+    #[test]
+    fn an_unapproved_pr_of_an_owned_ticket_waits_on_review() {
+        let mut w = work(vec![
+            item("DEMO-12", ItemKind::Ticket, None, Some(2)),
+            item("DEMO-13", ItemKind::Ticket, None, Some(4)),
+        ]);
+        w.prs = vec![
+            ticket_pr("DEMO-13", 9, None),
+            ticket_pr("DEMO-12", 7, approvals(1, 0)),
+        ];
+        let idle = running(2, Some(ActivityKind::Idle));
+        let r = wait_reason(&idle, 10, &w, &no_locks()).unwrap();
+        assert_eq!(r.text(), "Waiting on review: demo-api #7");
+        // Approved enough to merge: no longer waiting.
+        w.prs[1].approvals = approvals(1, 1);
+        assert_eq!(wait_reason(&idle, 10, &w, &no_locks()), None);
+        // Unknown approvals count as not approved.
+        w.prs[1].approvals = None;
+        assert!(wait_reason(&idle, 10, &w, &no_locks()).is_some());
+    }
+
+    #[test]
+    fn the_first_reason_wins_and_a_slot_that_stops_waiting_drops_it() {
+        let mut w = work(vec![item("DEMO-12", ItemKind::Ticket, None, Some(2))]);
+        w.prs = vec![ticket_pr("DEMO-12", 7, None)];
+        let mut v = no_locks();
+        v.waits = vec![wait(2, "deploy:prod")];
+        let r = |i: &SlotInfo, v: &LockView| card_model(i, 10, None, &w, v).wait_reason;
+        assert_eq!(r(&ask(2, false, false), &v), Some(WaitReason::Yes));
+        let idle = running(2, Some(ActivityKind::Idle));
+        assert!(matches!(r(&idle, &v), Some(WaitReason::Lock { .. })));
+        assert!(matches!(
+            r(&idle, &no_locks()),
+            Some(WaitReason::Review { .. })
+        ));
+        // Working again, or gone: no line.
+        assert_eq!(r(&running(2, Some(ActivityKind::Working)), &v), None);
+        let exited = info(
+            2,
+            "",
+            SlotState::Exited {
+                code: Some(0),
+                at: 0,
+            },
+        );
+        assert_eq!(r(&exited, &v), None);
+    }
+
+    #[test]
+    fn the_header_counts_slots_per_reason() {
+        let mut v = no_locks();
+        v.waits = vec![wait(3, "deploy:prod"), wait(4, "deploy:prod")];
+        let slots = vec![
+            ask(2, false, false),
+            running(3, Some(ActivityKind::Idle)),
+            running(4, None),
+            running(5, Some(ActivityKind::Working)),
+        ];
+        let counts = wait_counts(&slots, 10, &no_work(), &v);
+        assert_eq!(counts, (1, 2, 0));
+        assert_eq!(
+            wait_counts_text(counts).as_deref(),
+            Some("waiting: 1 on your yes, 2 on a lock")
+        );
+        assert_eq!(
+            wait_counts_text((0, 0, 1)).as_deref(),
+            Some("waiting: 1 on review")
+        );
+        assert_eq!(wait_counts_text((0, 0, 0)), None);
     }
 
     #[test]
@@ -2501,6 +2801,7 @@ mod tests {
                 pills: vec![],
                 locks: vec![],
                 waiting_on: None,
+                wait_reason: None,
                 pending: None,
             }
         );
