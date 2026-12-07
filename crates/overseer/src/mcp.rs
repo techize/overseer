@@ -283,6 +283,19 @@ fn tools() -> Value {
                 },
                 "required": ["text"]
             }
+        },
+        {
+            "name": "request_approval",
+            "description": "Ask the user to approve an outward-facing write before you do it: a ticket comment, a chat message, a merge or a deploy step. It goes on the board with Approve, Edit and Skip; the answer is typed in here. Wait for it, and do not also ask in the terminal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "A short title, for example Comment on DEMO-12."},
+                    "draft": {"type": "string", "description": "The exact text or step to approve."},
+                    "kind": {"type": "string", "description": "What it is: comment, message, merge, deploy. Defaults to write."}
+                },
+                "required": ["title", "draft"]
+            }
         }
     ])
 }
@@ -567,6 +580,12 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
         "set_board_summary" => ToolPlan::Send(Request::SetBoardSummary {
             from: slot,
             text: str_arg(args, "text")?.to_owned(),
+        }),
+        "request_approval" => ToolPlan::Send(Request::RequestApproval {
+            slot: own,
+            title: str_arg(args, "title")?.to_owned(),
+            kind: opt_str_arg(args, "kind")?.unwrap_or_default(),
+            draft: str_arg(args, "draft")?.to_owned(),
         }),
         other => return Err(format!("unknown tool `{other}`")),
     })
@@ -1100,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_eighteen_tools() {
+    fn tools_list_has_nineteen_tools() {
         let (out, _) = call_with(&rpc("tools/list", json!({})), Some(1), Ok(Response::Ok));
         let out = out.unwrap();
         let names: Vec<&str> = out["result"]["tools"]
@@ -1129,10 +1148,11 @@ mod tests {
                 "propose_plan",
                 "request_status",
                 "report_progress",
-                "set_board_summary"
+                "set_board_summary",
+                "request_approval"
             ]
         );
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
     }
 
     fn demo_detail() -> ItemDetail {
@@ -1614,5 +1634,47 @@ mod tests {
             &seen[0],
             Request::ReportProgress { slot: 4, text } if text == "done"
         ));
+    }
+
+    #[test]
+    fn request_approval_is_from_the_calling_slot() {
+        let args = json!({"title": "Comment on DEMO-12", "draft": "Fixed in demo-api."});
+        let answer = "approval #7 is on the board; wait for the answer";
+        let (out, seen) = call_with(
+            &tool("request_approval", args),
+            Some(3),
+            Ok(Response::Text {
+                text: answer.into(),
+            }),
+        );
+        assert!(matches!(
+            &seen[0],
+            Request::RequestApproval { slot: 3, title, kind, draft }
+                if title == "Comment on DEMO-12" && kind.is_empty() && draft == "Fixed in demo-api."
+        ));
+        assert_eq!(text_of(&out.unwrap()), (answer, false));
+        let args = json!({"title": "t", "draft": "d", "kind": "merge"});
+        let (_, seen) = call_with(&tool("request_approval", args), Some(0), Ok(Response::Ok));
+        assert!(
+            matches!(&seen[0], Request::RequestApproval { slot: 0, kind, .. } if kind == "merge")
+        );
+    }
+
+    #[test]
+    fn request_approval_needs_a_title_and_a_draft() {
+        let (out, seen) = call_with(
+            &tool("request_approval", json!({"title": "t"})),
+            Some(3),
+            Ok(Response::Ok),
+        );
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+        let (out, seen) = call_with(
+            &tool("request_approval", json!({"title": "t", "draft": "d"})),
+            None,
+            Ok(Response::Ok),
+        );
+        assert!(seen.is_empty());
+        assert_eq!(text_of(&out.unwrap()), (NOT_IN_A_SLOT, true));
     }
 }

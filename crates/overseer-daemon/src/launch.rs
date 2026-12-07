@@ -50,6 +50,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0x97d8166a334cb45c, // before workers reported doing/next ahead of a question (2026-11-30)
     0xa42447895b9553b8, // before the doing/next report named the `text` field (#148)
     0x1ae8217e8ade3aae, // before workers were told not to use SendMessage (#220)
+    0x6dba49324799623a, // before workers asked for approval through the board (#224)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -245,7 +246,7 @@ fn hook_shapes(event: &str) -> Vec<HookShape> {
 }
 
 /// The Overseer MCP tools a session may use without being asked.
-const ALLOWED_TOOLS: [&str; 18] = [
+const ALLOWED_TOOLS: [&str; 19] = [
     "mcp__overseer__claim_target",
     "mcp__overseer__release_target",
     "mcp__overseer__notify_session",
@@ -264,6 +265,7 @@ const ALLOWED_TOOLS: [&str; 18] = [
     "mcp__overseer__request_status",
     "mcp__overseer__report_progress",
     "mcp__overseer__set_board_summary",
+    "mcp__overseer__request_approval",
 ];
 
 /// Files generated for one slot's start.
@@ -1207,6 +1209,7 @@ mod tests {
                 "mcp__overseer__request_status",
                 "mcp__overseer__report_progress",
                 "mcp__overseer__set_board_summary",
+                "mcp__overseer__request_approval",
             ])
         );
     }
@@ -1800,6 +1803,25 @@ mod tests {
         assert!(WORKER_ROLE.contains("never with `SendMessage`"));
     }
 
+    const BEFORE_APPROVALS_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-approvals/worker.md");
+
+    #[test]
+    fn worker_role_from_before_approvals_upgrades() {
+        assert_eq!(text_hash(BEFORE_APPROVALS_WORKER), 0x6dba49324799623a);
+        let dir = temp("beforeapprovals");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_APPROVALS_WORKER).unwrap();
+        let path = ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap().trim_end(),
+            WORKER_ROLE.trim_end()
+        );
+        assert!(!roles.join("worker.md.new").exists());
+        assert!(WORKER_ROLE.contains("call `request_approval` with a short title"));
+    }
+
     #[test]
     fn worker_role_from_before_reentry_upgrades() {
         assert_eq!(text_hash(BEFORE_REENTRY_WORKER), 0x97d8166a334cb45c);
@@ -2027,7 +2049,10 @@ mod tests {
             !off.contains("{brain_rules}") && !off.contains("Sessions/"),
             "{off}"
         );
-        assert!(off.ends_with("where you are.\n"), "{off:?}");
+        assert!(
+            off.ends_with("Do not also ask in the terminal.\n"),
+            "{off:?}"
+        );
         assert!(!off.contains("\n\n\n"), "{off:?}");
     }
 

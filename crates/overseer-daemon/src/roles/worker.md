@@ -10,4 +10,5 @@ Overseer locks shared write targets (a repo's default branch, an ArgoCD app or p
 - You may message S0 at any time with `notify_session`, for example to ask it to resend a message, re-plan, or hand out new work. Send one message and wait until it is typed in before you send another. You cannot start a conversation with another worker. Message other slots only with `notify_session`, never with `SendMessage`: Overseer neither sees nor records those, and the other slots refuse them.
 - `list_targets` shows who holds what.
 - When Overseer passes on a status request, answer with `report_progress` in two or three lines. Also call it after you finish a step. Before you ask the user anything, call `report_progress` with `text` set to `doing: <what you are doing> / next: <what comes next>`, so they can pick up where you are.
+- Before an outward-facing write (a ticket comment, a chat message, a merge, a deploy step), call `request_approval` with a short title and the exact draft, then wait for the answer that is typed in here. Do not also ask in the terminal.
 {brain_rules}

@@ -11,10 +11,11 @@ use clap::Subcommand;
 use overseer_proto::paths::{log_dir, socket_path};
 use overseer_proto::settings::{parse_text, Applies, SettingEdit, SettingsView};
 use overseer_proto::{
-    age_text, build_notice, local_hhmm, slot_name, ActivityKind, AttentionKind, AttentionView,
-    BoardView, BrainRun, BrainView, ClaimKind, Client, DaemonInfo, DayDraft, DayView, EnvName,
-    Event, ItemKind, LockView, Plan, PlanDecision, PlanRecord, PlanState, QueueState, ReentryCard,
-    RelayState, Request, Response, SlotId, SlotInfo, SlotState, SpanKind, WorkItem, WorkView,
+    age_text, build_notice, local_hhmm, slot_name, ActivityKind, Approval, ApprovalDecision,
+    AttentionKind, AttentionView, BoardView, BrainRun, BrainView, ClaimKind, Client, DaemonInfo,
+    DayDraft, DayView, EnvName, Event, ItemKind, LockView, Plan, PlanDecision, PlanRecord,
+    PlanState, QueueState, ReentryCard, RelayState, Request, Response, SlotId, SlotInfo, SlotState,
+    SpanKind, WorkItem, WorkView,
 };
 
 #[derive(Subcommand)]
@@ -217,6 +218,20 @@ pub enum CtlCmd {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
+    /// List the drafts slots are waiting for you to approve.
+    Approvals {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a draft by id; `--edit` sends your text instead of it.
+    Approve {
+        id: i64,
+        #[arg(long, allow_hyphen_values = true)]
+        edit: Option<String>,
+    },
+    /// Tell a slot not to go ahead with a draft.
+    Skip { id: i64 },
     /// Write a bug report to a file to read before posting: the builds, the
     /// board, each `--slot`'s screen and the daemon log tail, with the home
     /// folder shown as ~. `--post <file>` then files that report as an issue.
@@ -1172,6 +1187,57 @@ fn timeline_lines(v: &DayView, clock: impl Fn(i64) -> String) -> Vec<String> {
     out
 }
 
+/// Pending approvals: `#7  S3  5m  Comment on DEMO-12`, then the draft
+/// indented.
+fn format_approvals(approvals: &[Approval], now: i64) -> Vec<String> {
+    if approvals.is_empty() {
+        return vec!["No drafts waiting for approval.".into()];
+    }
+    let mut out = Vec::new();
+    for a in approvals {
+        out.push(format!(
+            "#{}  {}  {}  {}",
+            a.id,
+            slot_name(a.slot),
+            short_age(now - a.at),
+            a.title
+        ));
+        out.extend(a.draft.lines().map(|l| format!("    {l}")));
+    }
+    out
+}
+
+/// Sends the user's answer to approval `id`. A slot may not answer one:
+/// the answer is the user's.
+async fn decide_approval(
+    client: &overseer_proto::client::Client,
+    id: i64,
+    decision: ApprovalDecision,
+) -> anyhow::Result<()> {
+    if let Some(slot) = env_slot() {
+        bail!(
+            "{} cannot answer approvals; the user answers them",
+            slot_name(slot)
+        );
+    }
+    let what = match &decision {
+        ApprovalDecision::Approve => "approved",
+        ApprovalDecision::Edit { .. } => "approved with your text",
+        ApprovalDecision::Skip => "skipped",
+    };
+    match client
+        .request(Request::DecideApproval { id, decision })
+        .await?
+    {
+        Response::Ok => {
+            println!("Approval #{id} {what}.");
+            Ok(())
+        }
+        Response::Error { message } => bail!("{message}"),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
 /// The pending plan, then the newest five others.
 fn plans_to_list(plans: &[PlanRecord]) -> Vec<&PlanRecord> {
     let pending = plans.iter().filter(|p| p.state == PlanState::Pending);
@@ -1750,6 +1816,28 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
                     .await?,
             )
         }
+        CtlCmd::Approvals { json } => match client.request(Request::CoordStatus).await? {
+            Response::Coord(v) => {
+                if json {
+                    println!("{}", serde_json::to_string(&v.approvals)?);
+                } else {
+                    for line in format_approvals(&v.approvals, now_secs()) {
+                        println!("{line}");
+                    }
+                }
+                Ok(())
+            }
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected reply: {other:?}"),
+        },
+        CtlCmd::Approve { id, edit } => {
+            let decision = match edit {
+                Some(text) => ApprovalDecision::Edit { text },
+                None => ApprovalDecision::Approve,
+            };
+            decide_approval(&client, id, decision).await
+        }
+        CtlCmd::Skip { id } => decide_approval(&client, id, ApprovalDecision::Skip).await,
         CtlCmd::Shutdown => expect_ok(client.request(Request::Shutdown).await?),
         CtlCmd::StopAll => unreachable!("handled before connecting"),
         CtlCmd::BugReport { .. } => unreachable!("handled before connecting"),
@@ -2207,6 +2295,7 @@ mod tests {
                     text: "tests green".into(),
                 }],
                 status_asked: vec![(3, 600)],
+                approvals: Vec::new(),
             },
         }
     }
@@ -2640,6 +2729,46 @@ mod tests {
             kind: "Later".into(),
         };
         assert!(!shown_event(&unknown, None));
+    }
+
+    #[test]
+    fn ctl_approvals_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["x", "approvals"]).unwrap();
+        assert!(matches!(cli.cmd, CtlCmd::Approvals { json: false }));
+        let cli = Cli::try_parse_from(["x", "approve", "7"]).unwrap();
+        assert!(matches!(cli.cmd, CtlCmd::Approve { id: 7, edit: None }));
+        let cli = Cli::try_parse_from(["x", "approve", "7", "--edit", "- new text"]).unwrap();
+        assert!(
+            matches!(cli.cmd, CtlCmd::Approve { id: 7, edit: Some(ref t) } if t == "- new text")
+        );
+        let cli = Cli::try_parse_from(["x", "skip", "7"]).unwrap();
+        assert!(matches!(cli.cmd, CtlCmd::Skip { id: 7 }));
+        assert!(Cli::try_parse_from(["x", "skip"]).is_err());
+    }
+
+    #[test]
+    fn approvals_list_with_the_draft_indented() {
+        let a = Approval {
+            id: 7,
+            slot: 3,
+            title: "Comment on DEMO-12".into(),
+            kind: "comment".into(),
+            draft: "Fixed in demo-api.\nThanks.".into(),
+            at: 1000,
+        };
+        assert_eq!(
+            format_approvals(&[a], 1000 + 300),
+            [
+                "#7  S3  5m  Comment on DEMO-12",
+                "    Fixed in demo-api.",
+                "    Thanks."
+            ]
+        );
+        assert_eq!(
+            format_approvals(&[], 0),
+            ["No drafts waiting for approval."]
+        );
     }
 
     #[test]
