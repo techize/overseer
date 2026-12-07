@@ -53,6 +53,9 @@ pub struct Config {
     /// rather than inherited from your own settings: true runs sandboxed
     /// Bash without asking (#185).
     pub workers_sandbox_auto_allow: bool,
+    /// Unattended: a worker slot's call that would ask for permission is
+    /// denied and the turn goes on, rather than waiting for you (#185).
+    pub workers_unattended: bool,
     /// True when `brain_dir` is a folder Overseer owns (it holds the
     /// `.overseer-notes` marker, or was defaulted to `~/OverseerNotes`).
     #[serde(skip)]
@@ -191,6 +194,7 @@ impl Default for Config {
             workers_stay_in_worktree: false,
             workers_sandbox: false,
             workers_sandbox_auto_allow: false,
+            workers_unattended: false,
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,

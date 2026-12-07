@@ -287,6 +287,15 @@ pub const CATALOGUE: &[Spec] = &[
          your own Claude settings say.",
         |c| SettingValue::Bool(c.workers_sandbox_auto_allow),
     ),
+    daemon_note(
+        "workers_unattended",
+        SESSIONS,
+        SettingKind::Bool,
+        "Unattended: in worker slots, a call that would ask for your permission is denied \
+         and the turn goes on, so a worker left overnight never waits on a prompt. Needs \
+         Claude Code 2.1.319 or later.",
+        |c| SettingValue::Bool(c.workers_unattended),
+    ),
     daemon(
         "sprint_name",
         SPRINT,
