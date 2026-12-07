@@ -4847,7 +4847,7 @@ impl Client {
 
 #[tokio::test]
 async fn approvals_show_on_the_board_and_each_answer_reaches_its_slot() {
-    let (s2, s3) = (box_stub("approve-s2"), box_stub("approve-s3"));
+    let (s2, s3) = (box_stub("approval-s2"), box_stub("approval-s3"));
     let d = start_daemon_with(temp_socket(), s2.env()).await;
     let mut c = Client::connect(&d.socket).await;
     c.start_stub(2, &s2).await;
@@ -4932,7 +4932,7 @@ async fn approval_limits() {
 
 #[tokio::test]
 async fn approvals_go_when_the_session_ends() {
-    let s3 = box_stub("approve-gone-s3");
+    let s3 = box_stub("approval-gone-s3");
     let d = start_daemon_with(temp_socket(), s3.env()).await;
     let mut c = Client::connect(&d.socket).await;
     c.start_stub(3, &s3).await;
