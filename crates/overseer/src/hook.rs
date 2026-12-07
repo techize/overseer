@@ -190,6 +190,9 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         interrupt_source: (event == HookKind::Interrupt)
             .then(|| text("source"))
             .flatten(),
+        start_source: (event == HookKind::SessionStart)
+            .then(|| text("source"))
+            .flatten(),
         reason: match event {
             HookKind::PermissionDenied => text("reason"),
             HookKind::StopFailure => Some(failure_text(
@@ -328,6 +331,24 @@ pub fn deny_json(reason: &str) -> String {
         }
     })
     .to_string()
+}
+
+/// What the hook prints for the daemon's answer to a `SessionStart`: the
+/// text it sends back, as context for the session. Nothing for any other
+/// answer.
+pub fn session_start_json(answer: &Response) -> Option<String> {
+    match answer {
+        Response::Text { text } => Some(
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": text,
+                }
+            })
+            .to_string(),
+        ),
+        _ => None,
+    }
 }
 
 /// Claude Code's decision JSON allowing a tool call with its Bash command
@@ -474,11 +495,17 @@ pub fn run(event: &str) {
     // Plain connect: a hook must never start a daemon.
     // The timeout is built inside the async block: it needs the runtime's
     // timer, which only exists once `block_on` is running.
+    let mut said = None;
     let unreachable = rt.block_on(async {
         tokio::time::timeout(DELIVER_WITHIN, async {
             match Client::connect(paths::socket_path()).await {
                 Ok(client) => {
-                    let _ = client.request(Request::Hook(Box::new(ev.clone()))).await;
+                    said = client
+                        .request(Request::Hook(Box::new(ev.clone())))
+                        .await
+                        .ok()
+                        .as_ref()
+                        .and_then(session_start_json);
                     false
                 }
                 Err(_) => true,
@@ -487,6 +514,11 @@ pub fn run(event: &str) {
         .await
         .unwrap_or(false)
     });
+    if let Some(out) = said.filter(|_| ev.event == HookKind::SessionStart) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{out}");
+        let _ = stdout.flush();
+    }
     // No daemon is listening: leave the event for the next one to apply. A
     // daemon that answered too slowly was reached, so nothing is spooled.
     if unreachable {
@@ -614,6 +646,31 @@ mod tests {
         // Only a side agent's stop is a remark, never the main Stop.
         let main = br#"{"last_assistant_message":"Done."}"#;
         assert_eq!(parse_hook("Stop", "S3", main).unwrap().remark, None);
+    }
+
+    #[test]
+    fn session_start_carries_how_it_started_and_prints_the_daemons_text() {
+        let ev = parse_hook(
+            "SessionStart",
+            "S4",
+            br#"{"session_id":"b","source":"clear"}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.start_source.as_deref(), Some("clear"));
+        assert_eq!(ev.interrupt_source, None);
+        let stop = parse_hook("Interrupt", "S4", br#"{"source":"user"}"#).unwrap();
+        assert_eq!(stop.start_source, None);
+        let out = session_start_json(&Response::Text {
+            text: "Your session note is n-part2.md".into(),
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(
+            v["hookSpecificOutput"]["additionalContext"],
+            "Your session note is n-part2.md"
+        );
+        assert_eq!(session_start_json(&Response::Ok), None);
     }
 
     #[test]

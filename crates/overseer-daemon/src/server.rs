@@ -477,7 +477,8 @@ pub async fn run_until(
                 tracing::info!("applying {} hook events spooled while down", events.len());
             }
             for ev in &events {
-                apply_hook(&manager, &locks, &conversation, &reentry, &announcer, ev);
+                // A spooled event's session has long started: nothing to tell it.
+                let _ = apply_hook(&manager, &locks, &conversation, &reentry, &announcer, ev);
             }
         }
         Err(e) => tracing::warn!("hook spool not read: {e:#}"),
@@ -2201,17 +2202,19 @@ fn handle_request(
         | Request::SaveDay { .. } => err("not answered here".into()),
         // Always Ok: a hook runs inside Claude and must never see a failure
         // because of the daemon's state.
-        Request::Hook(ev) => {
-            apply_hook(
-                manager,
-                locks,
-                ctx.conversation,
-                ctx.reentry,
-                ctx.announcer,
-                &ev,
-            );
-            Response::Ok
-        }
+        // Ok, or on a `SessionStart` after a `/clear`, the text the hook
+        // gives the new session (#211).
+        Request::Hook(ev) => match apply_hook(
+            manager,
+            locks,
+            ctx.conversation,
+            ctx.reentry,
+            ctx.announcer,
+            &ev,
+        ) {
+            Some(text) => Response::Text { text },
+            None => Response::Ok,
+        },
         // Always Ok, as a hook.
         Request::StatusLine { slot, run, usage } => {
             manager
@@ -2263,7 +2266,7 @@ fn apply_hook(
     reentry: &ReentryService,
     announcer: &Arc<Announcer>,
     ev: &HookEvent,
-) {
+) -> Option<String> {
     if let Some(line) = state_hook_line(ev) {
         tracing::info!("{} hook {line}", slot_name(ev.slot));
     }
@@ -2274,10 +2277,11 @@ fn apply_hook(
             ev.interrupt_source.as_deref().unwrap_or("unknown")
         );
     }
-    let applies = {
+    let (applies, context) = {
         let m = manager.lock().unwrap();
+        let context = m.clear_note(ev);
         m.hook(ev);
-        m.hook_applies(ev)
+        (m.hook_applies(ev), context)
     };
     let now = unix_now();
     if applies {
@@ -2289,6 +2293,7 @@ fn apply_hook(
         }
     }
     locks.on_hook(ev, now);
+    context
 }
 
 /// The slot's re-entry card, by the board's notion of its session start and
