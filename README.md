@@ -133,6 +133,9 @@ Overseer keeps journals, session notes and sprint files in a notes folder
 - When git has no `user.name` or `user.email` set, Overseer writes them into
   the owned folder's own git config (your `user_name` and `overseer@localhost`),
   so its commits work on a machine with no git identity.
+- Each session gets its own session note. After a `/clear` in a slot, the new
+  session is told its note is the next `-partN` name (`...-part2.md`, then
+  `-part3.md`), so it never rewrites the earlier session's log.
 - Deleting the marker stops Overseer writing sprint and ticket folders there at
   the next sync, without a restart.
 - A folder Overseer marked stays owned if you later set `notes_dir` to it

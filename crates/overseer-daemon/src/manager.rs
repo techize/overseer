@@ -284,6 +284,44 @@ struct Launch {
     dirs: RoleDirs,
 }
 
+/// The next note after `note`: `x.md` becomes `x-part2.md`, `x-part2.md`
+/// becomes `x-part3.md`, skipping any name `exists` says is taken.
+pub fn next_part(note: &str, exists: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = match note.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => (stem, format!(".{ext}")),
+        _ => (note, String::new()),
+    };
+    let (base, mut n) = match stem.rsplit_once("-part") {
+        Some((base, k)) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => {
+            (base, k.parse::<u32>().unwrap_or(1) + 1)
+        }
+        _ => (stem, 2),
+    };
+    loop {
+        let candidate = format!("{base}-part{n}{ext}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// What a session started by `/clear` is told: its own note, that the
+/// earlier one is not to be rewritten, and that the task in its role prompt
+/// was the earlier session's.
+pub fn clear_context(note: &Path, earlier: &Path, label: &str) -> String {
+    let task = if label.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" The task the role prompt names ({}) was that session's too: work on what you are asked now.", label.trim())
+    };
+    format!(
+        "This session started after a /clear, so it is a new session in this slot. Your session note is {} (not the one in the role prompt). {} is the earlier session's log: do not rewrite or replace it.{task}",
+        note.display(),
+        earlier.display()
+    )
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -992,6 +1030,44 @@ impl SlotManager {
             self.shutting_down.clone(),
         ));
         Ok(())
+    }
+
+    /// After a `/clear`, the new session in a running slot gets its own
+    /// session note: the role prompt, which Claude Code keeps across the
+    /// clear, still names the earlier session's note and task (#211). Gives
+    /// the note the next free `-partN` name, records it, and returns what to
+    /// tell the new session. Call it before [`Manager::hook`], which takes
+    /// the new session id.
+    pub fn clear_note(&self, ev: &HookEvent) -> Option<String> {
+        if ev.event != HookKind::SessionStart
+            || ev.start_source.as_deref() != Some("clear")
+            || ev.agent_id.is_some()
+        {
+            return None;
+        }
+        let launch = self.launch.as_ref().filter(|l| l.dirs.brain_writer)?;
+        let mut slots = self.slots.lock().unwrap();
+        let entry = slots.get_mut(ev.slot as usize).and_then(Option::as_mut)?;
+        if !applies(entry, ev) || ev.session_id.as_ref() == Some(&entry.session_id) {
+            return None;
+        }
+        let old = entry.session_note.clone()?;
+        let brain = &launch.dirs.brain;
+        let note = next_part(&old, |n| brain.join(n).exists());
+        if let Err(e) = launch.ledger.set_session_note(ev.slot, &note) {
+            tracing::warn!("{} session note not recorded: {e:#}", slot_name(ev.slot));
+        }
+        tracing::info!(
+            "{} cleared; its new session note is {note}",
+            slot_name(ev.slot)
+        );
+        entry.session_note = Some(note.clone());
+        let _ = self.events.send(Event::SlotChanged(entry.info()));
+        Some(clear_context(
+            &brain.join(&note),
+            &brain.join(&old),
+            &entry.slot.info().label,
+        ))
     }
 
     /// Applies a Claude Code hook event to its slot. Events for a slot that
@@ -2163,6 +2239,113 @@ mod restore_tests {
             ledger,
             RoleDirs::default(),
         )
+    }
+
+    #[test]
+    fn next_part_counts_up_past_taken_names() {
+        let none = |_: &str| false;
+        assert_eq!(
+            next_part("Sessions/d-s4-x.md", none),
+            "Sessions/d-s4-x-part2.md"
+        );
+        assert_eq!(
+            next_part("Sessions/d-s4-x-part2.md", none),
+            "Sessions/d-s4-x-part3.md"
+        );
+        // A session may have made up -part2 itself (#211).
+        let taken = |n: &str| n.ends_with("-part2.md");
+        assert_eq!(
+            next_part("Sessions/d-s4-x.md", taken),
+            "Sessions/d-s4-x-part3.md"
+        );
+        assert_eq!(
+            next_part("Sessions/a.b/note", none),
+            "Sessions/a.b/note-part2"
+        );
+        assert_eq!(next_part("n-partly.md", none), "n-partly-part2.md");
+    }
+
+    #[test]
+    fn clear_context_names_both_notes_and_the_old_task() {
+        let t = clear_context(
+            Path::new("/b/Sessions/n-part2.md"),
+            Path::new("/b/Sessions/n.md"),
+            "DEMO-12 first task",
+        );
+        assert!(
+            t.contains("Your session note is /b/Sessions/n-part2.md"),
+            "{t}"
+        );
+        assert!(
+            t.contains("/b/Sessions/n.md is the earlier session's log"),
+            "{t}"
+        );
+        assert!(
+            t.contains("(DEMO-12 first task) was that session's too"),
+            "{t}"
+        );
+        assert!(!clear_context(Path::new("a"), Path::new("b"), " ").contains("role prompt names"));
+    }
+
+    #[tokio::test]
+    async fn a_clear_gives_the_new_session_its_own_note() {
+        let ledger = Arc::new(Ledger::in_memory());
+        let state = StateDir::new();
+        let brain = state.0.join("brain");
+        std::fs::create_dir_all(brain.join("Sessions")).unwrap();
+        let mut m =
+            manager(ledger.clone(), &state).with_session_note("Sessions/{slot}-{label}.md".into());
+        m.launch.as_mut().unwrap().dirs.brain_writer = true;
+        m.launch.as_mut().unwrap().dirs.brain = brain.clone();
+        let sleep = Some(vec!["/bin/sleep".to_string(), "30".to_string()]);
+        m.start(4, "Demo Lane".into(), Path::new("/tmp"), sleep, None)
+            .unwrap();
+        let start = |source: &str, id: &str| HookEvent {
+            slot: 4,
+            event: HookKind::SessionStart,
+            session_id: Some(id.into()),
+            tool: None,
+            detail: None,
+            notification: None,
+            tool_use_id: None,
+            notification_type: None,
+            run: None,
+            agent_id: None,
+            transcript_path: None,
+            agent_type: None,
+            remark: None,
+            agent_transcript: None,
+            interrupt_source: None,
+            start_source: Some(source.into()),
+            reason: None,
+            prompt: None,
+        };
+        // A plain start or a resume is the same session: nothing to say.
+        assert_eq!(m.clear_note(&start("startup", "b")), None);
+        let first = start("clear", "b");
+        let said = m.clear_note(&first).expect("a clear gets a new note");
+        m.hook(&first);
+        assert_eq!(
+            ledger.session_note(4).unwrap().as_deref(),
+            Some("Sessions/s4-demo-lane-part2.md")
+        );
+        assert_eq!(
+            m.list()[4].session_note.as_deref(),
+            Some("Sessions/s4-demo-lane-part2.md")
+        );
+        assert!(
+            said.contains("s4-demo-lane-part2.md (not the one"),
+            "{said}"
+        );
+        assert!(said.contains("s4-demo-lane.md is the earlier"), "{said}");
+        assert!(said.contains("(Demo Lane)"), "{said}");
+        // The same event again (same id) changes nothing.
+        assert_eq!(m.clear_note(&first), None);
+        // The next clear skips a name a session already wrote.
+        std::fs::write(brain.join("Sessions/s4-demo-lane-part3.md"), "x").unwrap();
+        let said = m.clear_note(&start("clear", "c")).unwrap();
+        assert!(said.contains("s4-demo-lane-part4.md"), "{said}");
+        m.shutdown_all();
     }
 
     fn role_note(state: &StateDir, slot: SlotId) -> String {

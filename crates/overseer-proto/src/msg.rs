@@ -216,6 +216,10 @@ pub struct HookEvent {
     /// session's Claude) or `system` (a hook, a plugin, a permission check).
     #[serde(default)]
     pub interrupt_source: Option<String>,
+    /// How the session started, on `SessionStart`: `startup`, `resume`,
+    /// `clear` or `compact`.
+    #[serde(default)]
+    pub start_source: Option<String>,
     /// Why auto mode refused the call, on `PermissionDenied`: one line, cut
     /// short.
     #[serde(default)]
@@ -2626,6 +2630,7 @@ mod tests {
             remark: None,
             agent_transcript: None,
             interrupt_source: None,
+            start_source: None,
             reason: None,
             prompt: None,
         }));
