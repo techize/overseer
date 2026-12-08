@@ -972,10 +972,12 @@ async fn check_run(
     })
     .await
     .unwrap_or_default();
-    if let Some(text) = logs::notice(&run, &found, record) {
-        // S0 follows up; its own logs are only flagged on its card.
-        let relay_to = (run.slot != 0).then_some(0);
-        c.store.notify_run(&run, relay_to, &text, unix_now());
+    // S0, the coordinator, keeps no session note, so it is not held to
+    // session logs (#234). S0 follows up on everyone else's.
+    if run.slot != 0 {
+        if let Some(text) = logs::notice(&run, &found, record) {
+            c.store.notify_run(&run, Some(0), &text, unix_now());
+        }
     }
     found
 }

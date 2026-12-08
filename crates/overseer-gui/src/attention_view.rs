@@ -33,6 +33,18 @@ pub(crate) fn oldest_first(v: &AttentionView) -> Vec<&AttentionItem> {
     items
 }
 
+/// The header's counts, from the same rows the panel lists so the two
+/// agree (#234): prompts and questions that need you, then everything
+/// else waiting on you.
+pub fn header_counts(v: &AttentionView) -> (usize, usize) {
+    let rows = oldest_first(v);
+    let need = rows
+        .iter()
+        .filter(|i| i.kind == AttentionKind::NeedsYou)
+        .count();
+    (need, rows.len() - need)
+}
+
 fn who(i: &AttentionItem) -> String {
     let mut who = match &i.pr {
         Some((repo, id)) => format!("{repo}#{id}"),
@@ -336,6 +348,51 @@ mod tests {
                 row("needs_you:3", "S3", "wants to run a command", "5m"),
             ]
         );
+    }
+
+    #[test]
+    fn header_counts_match_the_panel() {
+        let mut gone = item(
+            "waiting:4",
+            AttentionKind::Waiting,
+            Some(4),
+            None,
+            30,
+            "asks",
+        );
+        gone.dismissed = true;
+        let v = AttentionView {
+            items: vec![
+                item(
+                    "needs_you:1",
+                    AttentionKind::NeedsYou,
+                    Some(1),
+                    None,
+                    10,
+                    "prompt",
+                ),
+                item(
+                    "waiting:2",
+                    AttentionKind::Waiting,
+                    Some(2),
+                    None,
+                    20,
+                    "asks",
+                ),
+                item(
+                    "notice:3",
+                    AttentionKind::Notice,
+                    Some(3),
+                    None,
+                    25,
+                    "notice",
+                ),
+                gone,
+            ],
+        };
+        assert_eq!(header_counts(&v), (1, 2));
+        assert_eq!(rows(&v, 100).len(), 3);
+        assert_eq!(header_counts(&AttentionView::default()), (0, 0));
     }
 
     #[test]

@@ -1541,8 +1541,8 @@ impl OverseerApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let running = running_count(&self.slots);
-        let need_you = needs_you_count(&self.slots);
-        let your_turn = your_turn_count(&self.slots);
+        // The same rows the panel lists, so the two agree (#234).
+        let (need_you, your_turn) = crate::attention_view::header_counts(&self.attention);
         let strip = strip_lines(&self.locks, now, local_hhmm, 5);
         let (summary_title, summary_body) = summary_lines(&self.coord, local_hhmm);
         let plan_line = plan_line(&self.coord);

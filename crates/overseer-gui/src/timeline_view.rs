@@ -82,6 +82,24 @@ pub fn fold_label(v: &DayView) -> String {
     }
 }
 
+/// One line per slot with gaps, for the folded panel: `S3 09:40-10:00`,
+/// with each gap's times, so the count is never shown without them (#234).
+pub fn gap_lines(v: &DayView, clock: impl Fn(i64) -> String) -> Vec<String> {
+    v.rows
+        .iter()
+        .filter_map(|r| {
+            let gaps = v.gaps(r.slot);
+            (!gaps.is_empty()).then(|| {
+                let times: Vec<String> = gaps
+                    .iter()
+                    .map(|g| format!("{}-{}", clock(g.from), clock(g.to)))
+                    .collect();
+                format!("{} {}", slot_name(r.slot), times.join(", "))
+            })
+        })
+        .collect()
+}
+
 /// Every span of every row as `x` and `w` on one axis from `axis_start` to
 /// `v.now`, scaled to `width` and clamped into `[0, width]`. A stretch with
 /// no spans, and a span of a kind this build does not know, draw nothing.
@@ -198,7 +216,14 @@ impl OverseerApp {
             .border_color(rgb(if gaps { colors::RED } else { colors::BORDER }))
             .child(header);
         if !self.timeline_open {
-            return Some(panel);
+            let lines = gap_lines(v, local_hhmm);
+            return Some(
+                panel.children(
+                    lines
+                        .into_iter()
+                        .map(|l| div().text_xs().text_color(rgb(colors::TEXT_DIM)).child(l)),
+                ),
+            );
         }
         let axis = div()
             .flex()
@@ -300,6 +325,32 @@ mod tests {
 
     fn row(slot: SlotId, stretches: Vec<DayStretch>) -> DayRow {
         DayRow { slot, stretches }
+    }
+
+    #[test]
+    fn gap_lines_name_each_slot_and_its_gaps() {
+        let v = view(vec![
+            row(
+                1,
+                vec![stretch(0, 100, vec![sp(0, 100, SpanKind::Logged)], &[])],
+            ),
+            row(
+                3,
+                vec![stretch(
+                    0,
+                    900,
+                    vec![
+                        sp(0, 100, SpanKind::Gap),
+                        sp(100, 500, SpanKind::Logged),
+                        sp(500, 900, SpanKind::Gap),
+                    ],
+                    &[],
+                )],
+            ),
+        ]);
+        let clock = |t: i64| format!("t{t}");
+        assert_eq!(gap_lines(&v, clock), ["S3 t0-t100, t500-t900"]);
+        assert!(gap_lines(&view(vec![]), clock).is_empty());
     }
 
     #[test]
