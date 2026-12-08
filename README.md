@@ -587,8 +587,10 @@ trimming):
   asked you to approve with the `request_approval` tool before an
   outward-facing write (a ticket comment, a chat message, a merge, a deploy
   step): slot, age, title and the draft (click a long one to see it all).
-  Approve, Skip, or Edit to change the text and Send it; the answer is typed
-  into that slot as a relay. A slot whose session ends drops its requests.
+  Approve, Skip, or Edit to change the text and Send it; the row leaves at
+  once and the answer is typed into that slot as a relay. Until the slot
+  takes it (a working slot gets it when its turn ends), a line under the
+  list says so: `S4: Approved: ... Queued 1m: session is working`. A slot whose session ends drops its requests.
   `overseer ctl approvals` lists them, `overseer ctl approve <id>` (with
   `--edit <text>`) and `overseer ctl skip <id>` answer them.
 - The `Today` panel sits below it and folds to one line, `Today: no gaps`

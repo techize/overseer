@@ -8,7 +8,9 @@
 use std::collections::HashSet;
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight, Keystroke, Window};
-use overseer_proto::{age_text, slot_name, Approval, ApprovalDecision, CoordView, Request};
+use overseer_proto::{
+    age_text, slot_name, Approval, ApprovalDecision, CoordView, LockView, RelayState, Request,
+};
 
 use crate::app::{colors, OverseerApp};
 use crate::start_dialog::{edit_key, DialogKey, TextField};
@@ -55,10 +57,15 @@ pub fn preview(draft: &str) -> (String, bool) {
     (shown.join("\n"), more)
 }
 
-/// The pending approvals oldest first; those in `open` show their whole
-/// draft.
-pub fn rows(view: &CoordView, open: &HashSet<i64>, now: i64) -> Vec<Row> {
-    let mut list: Vec<&Approval> = view.approvals.iter().collect();
+/// The pending approvals oldest first, leaving out those answered here
+/// (`sent`) that the daemon has not taken off yet; those in `open` show
+/// their whole draft.
+pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64) -> Vec<Row> {
+    let mut list: Vec<&Approval> = view
+        .approvals
+        .iter()
+        .filter(|a| !sent.contains(&a.id))
+        .collect();
     list.sort_by_key(|a| (a.at, a.id));
     list.into_iter()
         .map(|a| {
@@ -79,6 +86,32 @@ pub fn rows(view: &CoordView, open: &HashSet<i64>, now: i64) -> Vec<Row> {
                 draft,
                 more,
             }
+        })
+        .collect()
+}
+
+/// One line per answer still waiting to be typed into its slot, oldest
+/// first: `S4: Approved: Merge demo-api #12 (#7). Go ahead. Queued 1m:
+/// session is working` (#235). Gone once the slot has it.
+pub fn queued(locks: &LockView, now: i64) -> Vec<String> {
+    let mut list: Vec<_> = locks
+        .relays
+        .iter()
+        .filter(|r| r.state == RelayState::Pending && r.is_approval_answer())
+        .collect();
+    list.sort_by_key(|r| (r.at, r.id));
+    list.into_iter()
+        .map(|r| {
+            let first = r.text.lines().next().unwrap_or_default();
+            let why = match r.held.as_deref() {
+                Some(held) => format!(": {held}"),
+                None => String::new(),
+            };
+            format!(
+                "{}: {first} Queued {}{why}",
+                slot_name(r.to),
+                age_text(now - r.at)
+            )
         })
         .collect()
 }
@@ -202,6 +235,8 @@ impl OverseerApp {
             self.close_approval_edit(window, cx);
         }
         self.status = None;
+        // Off the list at once; the daemon's view follows (#235).
+        self.approvals_sent.insert(id);
         self.send(decide(id, decision), cx);
         cx.notify();
     }
@@ -236,8 +271,10 @@ impl OverseerApp {
         };
         match edit.request() {
             Ok(req) => {
+                let id = edit.id;
                 self.close_approval_edit(window, cx);
                 self.status = None;
+                self.approvals_sent.insert(id);
                 self.send(req, cx);
             }
             Err(why) => edit.error = Some(why),
@@ -275,8 +312,9 @@ impl OverseerApp {
         now: i64,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let rows = rows(&self.coord, &self.approval_open, now);
-        if rows.is_empty() {
+        let rows = rows(&self.coord, &self.approval_open, &self.approvals_sent, now);
+        let queued = queued(&self.locks, now);
+        if rows.is_empty() && queued.is_empty() {
             return None;
         }
         let header = div()
@@ -284,6 +322,7 @@ impl OverseerApp {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(colors::ORANGE))
             .child(format!("WAITING FOR YOUR APPROVAL \u{b7} {}", rows.len()));
+        let rows_left = !rows.is_empty();
         let lines: Vec<_> = rows
             .into_iter()
             .enumerate()
@@ -377,9 +416,20 @@ impl OverseerApp {
                 .rounded(px(6.))
                 .bg(rgb(colors::CARD))
                 .border_1()
-                .border_color(rgb(colors::ORANGE))
+                .border_color(rgb(if rows_left {
+                    colors::ORANGE
+                } else {
+                    colors::BORDER
+                }))
                 .child(header)
-                .children(lines),
+                .children(lines)
+                .children(queued.into_iter().map(|q| {
+                    div()
+                        .text_xs()
+                        .text_color(rgb(colors::TEXT_DIM))
+                        .whitespace_normal()
+                        .child(q)
+                })),
         )
     }
 
@@ -466,7 +516,7 @@ mod tests {
             approval(2, 4, 1000, "merge", "Merge demo-api."),
             approval(1, 3, 400, "write", "Fixed."),
         ]);
-        let rows = rows(&v, &HashSet::new(), 1000 + 300);
+        let rows = rows(&v, &HashSet::new(), &HashSet::new(), 1000 + 300);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, 1);
         assert_eq!(rows[0].who, "S3");
@@ -488,9 +538,102 @@ mod tests {
         assert!(shown.ends_with("..."));
         let v = view(vec![approval(1, 3, 0, "", long)]);
         let open: HashSet<i64> = [1].into();
-        let row = &rows(&v, &open, 0)[0];
+        let row = &rows(&v, &open, &HashSet::new(), 0)[0];
         assert_eq!(row.draft, long);
         assert!(!row.more);
+    }
+
+    #[test]
+    fn an_answered_approval_leaves_the_list_at_once() {
+        let v = view(vec![
+            approval(1, 3, 400, "write", "Fixed."),
+            approval(2, 4, 500, "merge", "Merge demo-api."),
+        ]);
+        let sent: HashSet<i64> = [1].into();
+        let rows = rows(&v, &HashSet::new(), &sent, 1000);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
+    }
+
+    fn relay(
+        id: i64,
+        to: u8,
+        at: i64,
+        from: overseer_proto::Sender,
+        text: &str,
+    ) -> overseer_proto::Relay {
+        overseer_proto::Relay {
+            id,
+            at,
+            from,
+            to,
+            text: text.into(),
+            state: RelayState::Pending,
+            delivered_at: None,
+            dropped_at: None,
+            kind: overseer_proto::RelayKind::Note,
+            drop_reason: None,
+            held: None,
+            held_since: None,
+        }
+    }
+
+    #[test]
+    fn queued_answers_show_until_their_slot_has_them() {
+        use overseer_proto::Sender;
+        let mut working = relay(
+            2,
+            4,
+            900,
+            Sender::Overseer,
+            "Approved: Merge demo-api #12 (#7). Go ahead.",
+        );
+        working.held = Some("session is working".into());
+        let mut delivered = relay(
+            3,
+            1,
+            800,
+            Sender::Overseer,
+            "Skipped: Comment on DEMO-3 (#8). Do not do it.",
+        );
+        delivered.state = RelayState::Delivered;
+        let locks = LockView {
+            claims: vec![],
+            waits: vec![],
+            relays: vec![
+                working,
+                relay(
+                    1,
+                    6,
+                    880,
+                    Sender::Overseer,
+                    "Approved with changes: Merge demo-web #3 (#6). Use this text instead:\nnew",
+                ),
+                delivered,
+                relay(
+                    4,
+                    2,
+                    870,
+                    Sender::Slot { slot: 0 },
+                    "Approved: not an answer (#1).",
+                ),
+                relay(5, 2, 860, Sender::Overseer, "S3 now holds the lock."),
+            ],
+            flag_after_secs: 0,
+            compact_warn_pct: 80,
+        };
+        assert_eq!(
+            queued(&locks, 960),
+            [
+                format!(
+                    "S6: Approved with changes: Merge demo-web #3 (#6). Use this text instead: Queued {}",
+                    age_text(80)
+                ),
+                format!(
+                    "S4: Approved: Merge demo-api #12 (#7). Go ahead. Queued {}: session is working",
+                    age_text(60)
+                ),
+            ]
+        );
     }
 
     #[test]

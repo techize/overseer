@@ -897,7 +897,19 @@ pub struct Relay {
     pub held_since: Option<i64>,
 }
 
+/// The starts of the relays that answer an approval request, as the
+/// daemon's `approval_relay` writes them.
+const APPROVAL_ANSWERS: [&str; 3] = ["Approved: ", "Approved with changes: ", "Skipped: "];
+
 impl Relay {
+    /// True when this relay is Overseer typing your answer to an approval
+    /// request into the slot (#235).
+    pub fn is_approval_answer(&self) -> bool {
+        self.from == Sender::Overseer
+            && APPROVAL_ANSWERS.iter().any(|a| self.text.starts_with(a))
+            && self.text.lines().next().is_some_and(|l| l.contains("(#"))
+    }
+
     /// `dropped: <reason>` for a dropped relay (`dropped` when no reason
     /// was kept), else `None`.
     pub fn drop_text(&self) -> Option<String> {
