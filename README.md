@@ -563,10 +563,13 @@ trimming):
   send to a slot that moved on is refused (`S2 moved on, not sent`). A prompt
   open before a daemon restart is answered in the session.
 - The `WAITING ON YOU` panel at the top of the board lists what waits on you,
-  oldest first: sessions that need you or have finished their work, stuck
-  relays, notices, and pull requests with a failed build, changes requested
-  or new comments. It also nudges stalled work: a session idle for
-  `stall_idle_mins` (30) with uncommitted changes in its folder, a pull
+  oldest first, one row per session: sessions that need you, sessions that
+  finished with a report that asks you something (a `?`, or one that starts
+  `blocked` or `question`; a plain `done` is news, not a wait), stuck
+  relays, today's notices, and pull requests with a failed build, changes
+  requested or new comments. It also nudges stalled work: a session idle for
+  `stall_idle_mins` (30) with uncommitted changes in its folder (never the
+  notes folder, which Overseer commits itself), a pull
   request with no push, comment or build change for `pr_quiet_hours` (24),
   and a slot whose branch is more than `behind_main_commits` (20) commits
   behind the remote's main branch as last fetched (Overseer never fetches).
@@ -589,12 +592,17 @@ trimming):
   `overseer ctl approvals` lists them, `overseer ctl approve <id>` (with
   `--edit <text>`) and `overseer ctl skip <id>` answer them.
 - The `Today` panel sits below it and folds to one line, `Today: no gaps`
-  or `Today: 2 gaps`. Click the line to open one bar per session on a shared
+  or `Today: 2 gaps`, with a line per session naming its gaps' times. Click
+  the line to open one bar per session on a shared
   time axis: green is covered by a session log, red is a stretch of more
   than 10 minutes with no log entry (only once the stretch has ended), grey
   is time not logged yet, in a stretch still running or one too short to
   need a log, and a thin line is a
-  long wait for you, which is not counted as work. Hover a bar for its times
+  long wait for you, which is not counted as work. A session carried over
+  from yesterday starts at midnight, and its time before the first logged
+  work of the day counts as a wait, not a gap. S0, the coordinator, keeps no
+  session note, so its time is never a gap and it gets no session-log
+  notices. Hover a bar for its times
   and the log that covers it; click a row to open that session. The panel
   is hidden until a session has run today. `overseer ctl timeline` prints
   the same day as text.
@@ -639,8 +647,9 @@ trimming):
   `roles/start.md` in the state folder, which you can edit; it tells the
   session to read the full ticket, description and acceptance criteria,
   before it starts.
-- A running session waiting for its next prompt shows Your turn, and the
-  header counts them ("1 your turn") beside Needs you.
+- A running session waiting for its next prompt shows Your turn. The header
+  counts the `WAITING ON YOU` rows, so the two agree: prompts and questions
+  as "1 need you", the rest as "2 your turn".
 - The header ends with each work source, its count and the time of its last
   good read (`jira 12 14:02 · beads 133 14:05`), so a stale source shows. A
   source whose last read failed says why and since when its items are from

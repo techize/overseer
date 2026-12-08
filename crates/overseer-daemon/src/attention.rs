@@ -9,7 +9,8 @@ use std::time::Duration;
 use overseer_proto::git::repo_branch;
 use overseer_proto::{
     ActivityKind, AttentionItem, AttentionKind, AttentionView, BuildState, DayView, Event,
-    LockView, PullRequest, RelayState, SlotId, SlotInfo, SlotState, WorkView, JIRA_OFF,
+    LockView, PullRequest, RelayState, Report, ReportKind, SlotId, SlotInfo, SlotState, WorkView,
+    JIRA_OFF,
 };
 use tokio::sync::broadcast;
 
@@ -22,7 +23,8 @@ use crate::timeline_service::TimelineService;
 use crate::work::store::{unix_now, NO_JIRA_EMAIL};
 use crate::work::WorkStore;
 
-/// Seconds a finished slot with a ticket waits before it is an item.
+/// Seconds a finished slot whose report asks you something waits before it
+/// is an item.
 pub const WAIT_AFTER: i64 = 120;
 /// Seconds a held relay may wait before it counts as stuck.
 pub const STUCK_AFTER: i64 = 60;
@@ -42,15 +44,24 @@ pub struct Inputs<'a> {
     /// What the last git look found in each slot's folder.
     pub git: &'a HashMap<SlotId, GitFacts>,
     pub nudges: Nudges,
+    /// The board's reports and state changes, newest first: a finished
+    /// slot waits on you only when its newest report asks something.
+    pub reports: &'a [Report],
+    /// The notes folder when Overseer commits it itself, so changes there
+    /// are never a slot's to commit.
+    pub notes: Option<&'a Path>,
     pub now: i64,
 }
 
 /// What the attention task takes from the settings, read once at start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// `pr_author` is set, so the PR list is already the user's own.
     pub author_set: bool,
     pub nudges: Nudges,
+    /// The notes folder, when Overseer commits it: it owns it, or the
+    /// 2ndBrain writer is on.
+    pub notes: Option<PathBuf>,
 }
 
 impl Options {
@@ -58,6 +69,7 @@ impl Options {
         Options {
             author_set: !c.pr_author.trim().is_empty(),
             nudges: Nudges::of(c),
+            notes: (c.notes_owned || c.brain_writer).then(|| c.brain_dir.clone()),
         }
     }
 }
@@ -201,6 +213,8 @@ pub fn stale_dismissals<'a>(
 /// How often the list is rederived with no event, so a wait that only
 /// ripens with time still shows up.
 const TICK: Duration = Duration::from_secs(30);
+/// Reports read at start and after a lag: as many as the board shows.
+const REPORTS_READ: usize = 100;
 
 /// Holds the current attention list and announces it when it changes.
 pub struct AttentionService {
@@ -313,7 +327,11 @@ impl AttentionService {
         events: broadcast::Sender<Event>,
         opts: Options,
     ) -> Arc<AttentionService> {
-        let Options { author_set, nudges } = opts;
+        let Options {
+            author_set,
+            nudges,
+            notes,
+        } = opts;
         let svc = Arc::new(AttentionService::new(ledger.clone(), events.clone()));
         let started = unix_now();
         // Subscribe before seeding so no change falls between the two.
@@ -321,6 +339,16 @@ impl AttentionService {
         let reread = move || (manager.lock().unwrap().list(), locks.view(), store.view());
         let (mut slots, mut lock_view, mut work) = reread();
         let mut day = timeline.current();
+        let read_reports = {
+            let ledger = ledger.clone();
+            move || {
+                ledger.reports(REPORTS_READ).unwrap_or_else(|e| {
+                    tracing::warn!("attention: reading reports failed: {e:#}");
+                    Vec::new()
+                })
+            }
+        };
+        let mut reports = read_reports();
         let task = svc.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TICK);
@@ -338,10 +366,12 @@ impl AttentionService {
                         Ok(Event::LocksChanged(v)) => lock_view = v,
                         Ok(Event::WorkChanged(v)) => work = v,
                         Ok(Event::TimelineChanged(v)) => day = v,
+                        Ok(Event::CoordChanged(v)) => reports = v.reports,
                         Ok(_) => continue,
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             (slots, lock_view, work) = reread();
                             day = timeline.current();
+                            reports = read_reports();
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
@@ -368,6 +398,8 @@ impl AttentionService {
                     day: &day,
                     git: &git,
                     nudges,
+                    reports: &reports,
+                    notes: notes.as_deref(),
                     now: unix_now(),
                 });
                 let mut ready = readiness(&work, &day, started);
@@ -402,6 +434,8 @@ impl GitLook {
     pub async fn refresh(&mut self, slots: &[SlotInfo], behind_over: u32, now: i64) {
         self.seen
             .retain(|id, _| slots.iter().any(|s| s.id == *id && s.cwd.is_some()));
+        // Slots often share a folder: each folder is looked at once a round.
+        let mut looked: HashMap<PathBuf, GitFacts> = HashMap::new();
         for s in slots {
             let Some(cwd) = s.cwd.as_deref() else {
                 continue;
@@ -411,7 +445,14 @@ impl GitLook {
                 continue;
             }
             let was = last.and_then(|(_, _, f)| f.behind_since);
-            let mut facts = look_at(cwd).await;
+            let mut facts = match looked.get(cwd) {
+                Some(f) => *f,
+                None => {
+                    let f = look_at(cwd).await;
+                    looked.insert(cwd.to_path_buf(), f);
+                    f
+                }
+            };
             let over = facts
                 .behind
                 .is_some_and(|n| behind_over > 0 && n > behind_over);
@@ -518,20 +559,25 @@ fn slot_items(i: &Inputs, s: &SlotInfo, out: &mut Vec<AttentionItem>) {
                 a.since,
                 text.unwrap_or("needs you"),
             ));
-        } else if finished
-            && i.now.saturating_sub(a.since) >= WAIT_AFTER
-            && i.work.items.iter().any(|w| w.owner == Some(s.id))
-        {
-            out.push(item(
-                AttentionKind::Waiting,
-                s.id,
-                a.since,
-                "finished, waiting for you",
-            ));
+        } else if finished && i.now.saturating_sub(a.since) >= WAIT_AFTER {
+            // A finished slot is your turn only when it asked you something
+            // (#234); a plain "done" is news, not a wait.
+            if let Some(question) = asked(i.reports, s.id) {
+                out.push(item(
+                    AttentionKind::Waiting,
+                    s.id,
+                    a.since,
+                    &format!("finished, asks: {question}"),
+                ));
+            }
         }
     }
+    // One row per slot: a slot already waiting on you is not nudged too.
+    let raised = out.iter().any(|o| o.slot == Some(s.id));
     let dirty = i.git.get(&s.id).and_then(|g| g.dirty) == Some(true);
-    if let Some(a) = act.filter(|a| a.kind == ActivityKind::Idle && dirty) {
+    let ours = |cwd: &Path| i.notes.is_some_and(|n| cwd.starts_with(n));
+    let theirs = !s.cwd.as_deref().is_some_and(ours);
+    if let Some(a) = act.filter(|a| a.kind == ActivityKind::Idle && dirty && theirs && !raised) {
         let since = a.since.saturating_add(i.nudges.idle_secs);
         if i.nudges.idle_secs > 0 && i.now >= since {
             out.push(item(
@@ -563,14 +609,28 @@ fn slot_items(i: &Inputs, s: &SlotInfo, out: &mut Vec<AttentionItem>) {
     }
 }
 
-/// One item per slot with notices, from the oldest notice, showing the
-/// newest one's text.
+/// One item per slot with notices from today, from the oldest notice,
+/// showing the newest one's text. An older notice stays on the board but
+/// no longer waits on you (#234).
 fn notice_items(i: &Inputs, out: &mut Vec<AttentionItem>) {
-    let mut slots: Vec<SlotId> = i.work.notices.iter().map(|n| n.slot).collect();
+    let today = |n: &&overseer_proto::Notice| n.at >= i.day.start;
+    let mut slots: Vec<SlotId> = i
+        .work
+        .notices
+        .iter()
+        .filter(today)
+        .map(|n| n.slot)
+        .collect();
     slots.sort_unstable();
     slots.dedup();
     for slot in slots {
-        let mine: Vec<_> = i.work.notices.iter().filter(|n| n.slot == slot).collect();
+        let mine: Vec<_> = i
+            .work
+            .notices
+            .iter()
+            .filter(today)
+            .filter(|n| n.slot == slot)
+            .collect();
         let oldest = mine.iter().map(|n| n.at).min().unwrap_or_default();
         let newest = mine
             .iter()
@@ -584,6 +644,19 @@ fn notice_items(i: &Inputs, out: &mut Vec<AttentionItem>) {
         let text = format!("{count}: {}", newest.unwrap_or_default());
         out.push(item(AttentionKind::Notice, slot, oldest, &text));
     }
+}
+
+/// The question in `slot`'s newest report, if it asks one: it has a `?`, or
+/// says it is blocked.
+fn asked(reports: &[Report], slot: SlotId) -> Option<&str> {
+    let text = reports
+        .iter()
+        .find(|r| r.slot == slot && r.kind == ReportKind::Report)?
+        .text
+        .trim();
+    let lower = text.to_lowercase();
+    (text.contains('?') || lower.starts_with("blocked") || lower.starts_with("question"))
+        .then_some(text)
 }
 
 /// One item per slot with unlogged gaps today, timed from the end of the
@@ -773,6 +846,16 @@ mod tests {
         a
     }
 
+    fn report(slot: SlotId, kind: ReportKind, text: &str) -> Report {
+        Report {
+            id: 0,
+            at: 0,
+            slot,
+            kind,
+            text: text.into(),
+        }
+    }
+
     fn locks(relays: Vec<Relay>) -> LockView {
         LockView {
             claims: vec![],
@@ -868,6 +951,8 @@ mod tests {
         day: DayView,
         git: HashMap<SlotId, GitFacts>,
         nudges: Nudges,
+        reports: Vec<Report>,
+        notes: Option<PathBuf>,
         now: i64,
     }
 
@@ -883,6 +968,8 @@ mod tests {
                 day: DayView::default(),
                 git: HashMap::new(),
                 nudges: Nudges::default(),
+                reports: vec![],
+                notes: None,
                 now: NOW,
             }
         }
@@ -898,6 +985,8 @@ mod tests {
                 day: &self.day,
                 git: &self.git,
                 nudges: self.nudges,
+                reports: &self.reports,
+                notes: self.notes.as_deref(),
                 now: self.now,
             })
         }
@@ -1316,7 +1405,7 @@ mod tests {
     #[test]
     fn plain_idle_and_idle_wait_needs_you_both_wait_after_two_minutes() {
         let mut w = World::new();
-        w.work = work(vec![owned("DEMO-1", 2)], vec![], vec![]);
+        w.reports = vec![report(2, ReportKind::Report, "done: merge DEMO-1?")];
         // Finished after a Stop: plain Idle, no idle-input wait.
         w.slots = vec![slot(2, act(ActivityKind::Idle, NOW - WAIT_AFTER + 1))];
         assert!(w.derive().is_empty());
@@ -1371,17 +1460,25 @@ mod tests {
     }
 
     #[test]
-    fn waiting_needs_two_minutes_and_an_owned_item() {
+    fn waiting_needs_two_minutes_and_a_report_that_asks() {
         let mut w = World::new();
         w.work = work(vec![owned("DEMO-1", 2)], vec![], vec![]);
+        w.reports = vec![report(2, ReportKind::Report, "done: DEMO-1 merged")];
+        w.slots = vec![slot(2, idle_wait(NOW - 121))];
+        assert!(w.derive().is_empty(), "a plain done is news, not a wait");
+
+        w.reports = vec![
+            report(2, ReportKind::State, "idle"),
+            report(5, ReportKind::Report, "done: which branch?"),
+            report(2, ReportKind::Report, "done: DEMO-1 ready, merge it?"),
+            report(2, ReportKind::Report, "doing: should I ask?"),
+        ];
         w.slots = vec![slot(2, idle_wait(NOW - 119))];
         assert!(w.derive().is_empty(), "119 s is too soon");
 
+        // No ticket needed: the question is what waits.
+        w.work = work(vec![], vec![], vec![]);
         w.slots = vec![slot(2, idle_wait(NOW - 121))];
-        w.work = work(vec![owned("DEMO-1", 5)], vec![], vec![]);
-        assert!(w.derive().is_empty(), "no item owned by the slot");
-
-        w.work = work(vec![owned("DEMO-1", 2)], vec![], vec![]);
         let items = w.derive();
         assert_eq!(items.len(), 1);
         let i = &items[0];
@@ -1390,7 +1487,14 @@ mod tests {
             (i.kind, i.slot, i.since),
             (AttentionKind::Waiting, Some(2), NOW - 121)
         );
-        assert_eq!(i.text, "finished, waiting for you");
+        assert_eq!(i.text, "finished, asks: done: DEMO-1 ready, merge it?");
+
+        w.reports = vec![report(
+            2,
+            ReportKind::Report,
+            "Blocked: no access to demo-api",
+        )];
+        assert_eq!(w.keys(), ["waiting:2"], "blocked asks too");
 
         // Clears when the slot gets input.
         w.slots = vec![slot(2, act(ActivityKind::Working, NOW))];
@@ -1693,7 +1797,7 @@ mod tests {
     #[test]
     fn items_sort_oldest_first_and_future_times_do_not_panic() {
         let mut w = World::new();
-        w.work = work(vec![owned("DEMO-1", 1)], vec![], vec![]);
+        w.reports = vec![report(1, ReportKind::Report, "done: merge?")];
         w.slots = vec![
             slot(0, act(ActivityKind::NeedsYou, 500)),
             slot(1, idle_wait(200)),
@@ -1766,6 +1870,48 @@ mod tests {
         w.slots = vec![slot(2, act(ActivityKind::Idle, NOW - 5000))];
         w.nudges.idle_secs = 0;
         assert!(w.derive().is_empty(), "turned off");
+    }
+
+    #[test]
+    fn one_row_per_slot_and_none_for_a_folder_overseer_commits() {
+        let mut w = World::new();
+        w.nudges = nudges();
+        w.git.insert(2, facts(Some(true), Some(0), None));
+        w.reports = vec![report(2, ReportKind::Report, "done: merge it?")];
+        w.slots = vec![slot(2, act(ActivityKind::Idle, NOW - 5000))];
+        assert_eq!(w.keys(), ["waiting:2"], "the wait, not the nudge too");
+
+        w.reports = vec![report(2, ReportKind::Report, "done: merged")];
+        assert_eq!(w.keys(), ["uncommitted:2"]);
+
+        let mut s = slot(2, act(ActivityKind::Idle, NOW - 5000));
+        s.cwd = Some(PathBuf::from("/demo/notes/Sessions"));
+        w.slots = vec![s];
+        assert_eq!(w.keys(), ["uncommitted:2"], "not Overseer's folder yet");
+        w.notes = Some(PathBuf::from("/demo/notes"));
+        assert!(w.derive().is_empty(), "Overseer commits the notes");
+    }
+
+    #[test]
+    fn notices_from_before_today_do_not_wait_on_you() {
+        let mut w = World::new();
+        w.day.start = 1000;
+        let n = |slot: SlotId, at: i64| Notice {
+            slot,
+            at,
+            text: format!("notice at {at}"),
+        };
+        w.work = work(vec![], vec![n(0, 900), n(3, 900), n(3, 1100)], vec![]);
+        let items = w.derive();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (
+                items[0].key.as_str(),
+                items[0].since,
+                items[0].text.as_str()
+            ),
+            ("notice:3", 1100, "1 notice: notice at 1100")
+        );
     }
 
     #[test]

@@ -94,9 +94,12 @@ fn build_stretch(i: &Inputs, s: &StoredStretch) -> Option<DayStretch> {
         .map(|(a, b)| (a.max(from), b.min(to)))
         .collect();
 
+    // S0, the coordinator, keeps no session note, so its time is never a
+    // gap (#234).
+    let check_logs = i.check_logs && s.slot != 0;
     let mut covered: Vec<(i64, i64)> = Vec::new();
     let mut logs: Vec<String> = Vec::new();
-    if i.check_logs {
+    if check_logs {
         for l in i.logs.get(&s.slot).into_iter().flatten() {
             let ranges: Vec<(i64, i64)> = l
                 .ranges
@@ -134,6 +137,14 @@ fn build_stretch(i: &Inputs, s: &StoredStretch) -> Option<DayStretch> {
         }
     }
 
+    // A stretch carried over from before today starts at midnight. Its
+    // first uncovered piece, up to the first covered or waited time, is
+    // the night, not work (#234). A stretch with nothing after it keeps it.
+    if s.first < i.day_start && pieces.len() > 1 {
+        if let Some(first) = pieces.first_mut().filter(|p| p.0 == from && p.2.is_none()) {
+            first.2 = Some(SpanKind::Wait);
+        }
+    }
     let waited: i64 = pieces
         .iter()
         .filter(|p| p.2 == Some(SpanKind::Wait))
@@ -146,7 +157,7 @@ fn build_stretch(i: &Inputs, s: &StoredStretch) -> Option<DayStretch> {
     // Not logged yet unless there is enough work to need a log and the
     // piece is not the running end; then short or a gap by its length.
     let uncovered = |a: i64, b: i64| {
-        if !i.check_logs || work < i.min_secs || (running && b == to) {
+        if !check_logs || work < i.min_secs || (running && b == to) {
             SpanKind::Unlogged
         } else if b - a <= GAP_SECS {
             SpanKind::Short
@@ -431,6 +442,42 @@ mod tests {
         assert_eq!(s.first, 0);
         assert_eq!(s.last, 3600);
         assert_eq!(spans(&s), [(0, 3600, Logged)]);
+    }
+
+    #[test]
+    fn the_night_before_a_carried_over_stretch_is_not_a_gap() {
+        // Started yesterday, idle all night, logged from 08:09 (#234).
+        let d = Day::new(
+            at(12, 0),
+            stretch(-3600, at(10, 0), true),
+            &["08:09 - 10:00"],
+        );
+        assert_eq!(
+            spans(&d.one()),
+            [(0, at(8, 9), Wait), (at(8, 9), at(10, 0), Logged)]
+        );
+        // A stretch that started today keeps its uncovered start as a gap.
+        let d = Day::new(
+            at(12, 0),
+            stretch(at(7, 0), at(10, 0), true),
+            &["08:09 - 10:00"],
+        );
+        assert_eq!(
+            spans(&d.one()),
+            [(at(7, 0), at(8, 9), Gap), (at(8, 9), at(10, 0), Logged)]
+        );
+        // With nothing after the night piece it stays what it was.
+        let d = Day::new(at(12, 0), stretch(-3600, at(10, 0), true), &[]);
+        assert_eq!(spans(&d.one()), [(0, at(10, 0), Gap)]);
+    }
+
+    #[test]
+    fn the_coordinators_time_is_never_a_gap() {
+        let mut s = stretch(at(9, 0), at(10, 0), true);
+        s.slot = 0;
+        let mut d = Day::new(at(12, 0), s, &[]);
+        d.logs = HashMap::from([(0, Vec::new())]);
+        assert_eq!(spans(&d.one()), [(at(9, 0), at(10, 0), Unlogged)]);
     }
 
     #[test]
