@@ -413,3 +413,45 @@ impl CoordService {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use overseer_proto::{Relay, RelayKind, RelayState, Sender};
+
+    fn relay(from: Sender, text: String) -> Relay {
+        Relay {
+            id: 1,
+            at: 0,
+            from,
+            to: 4,
+            text,
+            state: RelayState::Pending,
+            delivered_at: None,
+            dropped_at: None,
+            kind: RelayKind::Note,
+            drop_reason: None,
+            held: None,
+            held_since: None,
+        }
+    }
+
+    #[test]
+    fn approval_answers_are_known_to_the_app() {
+        for d in [
+            ApprovalDecision::Approve,
+            ApprovalDecision::Edit {
+                text: "new text".into(),
+            },
+            ApprovalDecision::Skip,
+        ] {
+            let text = approval_relay(7, "Merge demo-api #12", &d);
+            assert!(
+                relay(Sender::Overseer, text.clone()).is_approval_answer(),
+                "{text}"
+            );
+            assert!(!relay(Sender::Slot { slot: 0 }, text).is_approval_answer());
+        }
+        assert!(!relay(Sender::Overseer, "Approved: no id".into()).is_approval_answer());
+    }
+}

@@ -571,6 +571,9 @@ pub struct OverseerApp {
     pub(crate) approval_edit: Option<crate::approval_view::ApprovalEdit>,
     /// Approvals whose whole draft is shown.
     pub(crate) approval_open: HashSet<i64>,
+    /// Approvals answered here that the daemon has not taken off yet,
+    /// hidden at once; one it refuses shows again (#235).
+    pub(crate) approvals_sent: HashSet<i64>,
     pub(crate) approval_focus: FocusHandle,
     /// The last detail request number, so a late reply can be told apart.
     detail_req: u64,
@@ -697,6 +700,7 @@ impl OverseerApp {
             entry_focus: cx.focus_handle(),
             approval_edit: None,
             approval_open: HashSet::new(),
+            approvals_sent: HashSet::new(),
             approval_focus: cx.focus_handle(),
             detail_req: 0,
             terminals: HashMap::new(),
@@ -1135,6 +1139,10 @@ impl OverseerApp {
             Request::StopSlot { id } => Some(*id),
             _ => None,
         };
+        let decided = match &req {
+            Request::DecideApproval { id, .. } => Some(*id),
+            _ => None,
+        };
         let undismiss = match &req {
             Request::DismissAttention { key, since, text } => {
                 Some((key.clone(), *since, text.clone()))
@@ -1150,6 +1158,10 @@ impl OverseerApp {
                     Ok(_) => None,
                 };
                 if let Some(e) = err {
+                    // A refused answer shows its approval again.
+                    if let Some(id) = decided {
+                        this.approvals_sent.remove(&id);
+                    }
                     // A failed stop abandons its restart.
                     if let Some(id) = restart_slot {
                         this.restarts.remove(&id);
@@ -2402,6 +2414,8 @@ impl OverseerApp {
             p.update(cx, |p, cx| p.coord_changed(&view, cx));
         }
         self.approval_open
+            .retain(|id| view.approvals.iter().any(|a| a.id == *id));
+        self.approvals_sent
             .retain(|id| view.approvals.iter().any(|a| a.id == *id));
         if self
             .approval_edit
