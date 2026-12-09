@@ -3535,8 +3535,9 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         {
             let conn = Connection::open(&path).unwrap();
+            // V5 too: a real version 18 file has the status_requests V20 changes.
             conn.execute_batch(&format!(
-                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\nPRAGMA user_version = 18;"
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\nPRAGMA user_version = 18;"
             ))
             .unwrap();
             conn.execute(

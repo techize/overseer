@@ -1446,6 +1446,14 @@ impl OverseerApp {
         self.send(Request::Release { key }, cx);
     }
 
+    /// Asks every running slot for a status at once. The answers come back
+    /// as `CoordChanged` events; "No slot is running." shows in the status
+    /// line.
+    pub(crate) fn ask_all_status(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
+        self.send(Request::RequestStatusAll, cx);
+    }
+
     /// Marks a pull request's comments and build as seen. Its attention
     /// item goes when the daemon sends the list again, not here.
     pub(crate) fn pr_seen(&mut self, repo: String, id: u64, cx: &mut Context<Self>) {

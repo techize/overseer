@@ -1545,6 +1545,7 @@ impl OverseerApp {
         let (need_you, your_turn) = crate::attention_view::header_counts(&self.attention);
         let strip = strip_lines(&self.locks, now, local_hhmm, 5);
         let (summary_title, summary_body) = summary_lines(&self.coord, local_hhmm);
+        let status_round = crate::status_round::rows(&self.coord, &self.slots, local_hhmm);
         let plan_line = plan_line(&self.coord);
         let outcome_lines = outcome_lines(&self.coord);
         let (strip_label, strip_tone) = strip_text(&self.brain);
@@ -1718,10 +1719,34 @@ impl OverseerApp {
                     .border_color(rgb(colors::BORDER_COORD))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colors::ACCENT))
-                            .child("COORDINATOR (S0)"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(colors::ACCENT))
+                                    .child("COORDINATOR (S0)"),
+                            )
+                            .child(
+                                div()
+                                    .id("ask-all-status")
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(colors::BUTTON_BORDER))
+                                    .text_xs()
+                                    .text_color(rgb(colors::ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(colors::CARD_HOVER)))
+                                    .child("Get status")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.ask_all_status(cx)),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -1741,6 +1766,23 @@ impl OverseerApp {
                                     .child(summary_body),
                             ),
                     )
+                    .children(status_round.map(|(title, rows)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .text_xs()
+                            .child(div().text_color(rgb(colors::MUTED)).child(title))
+                            .children(rows.into_iter().map(|row| {
+                                div()
+                                    .truncate()
+                                    .text_color(rgb(if row.waiting {
+                                        colors::MUTED
+                                    } else {
+                                        colors::TEXT_DIM
+                                    }))
+                                    .child(row.text)
+                            }))
+                    }))
                     .children(plan_line.map(|line| {
                         div()
                             .id("plan-line")

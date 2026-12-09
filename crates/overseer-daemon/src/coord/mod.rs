@@ -387,9 +387,7 @@ impl CoordService {
             }
         }
         if asked.is_empty() {
-            return Response::Text {
-                text: "No slot is running.".into(),
-            };
+            return error("No slot is running.");
         }
         if let Err(e) = self.ledger.set_status_round(now) {
             return error(format!("ledger: {e:#}"));

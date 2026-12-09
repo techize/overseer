@@ -5123,12 +5123,8 @@ async fn asking_all_asks_each_running_slot_and_answers_skip_s0() {
 async fn asking_all_with_no_slot_running() {
     let d = start_daemon().await;
     let mut c = Client::connect(&d.socket).await;
-    assert_eq!(
-        c.request(Request::RequestStatusAll).await,
-        Response::Text {
-            text: "No slot is running.".into()
-        }
-    );
+    let resp = c.request(Request::RequestStatusAll).await;
+    assert!(is_error(&resp, "No slot is running."), "{resp:?}");
     assert_eq!(c.coord().await.status_round, None);
 }
 
