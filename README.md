@@ -14,6 +14,11 @@ requests. S1 to S6 are worker sessions, one per ticket, each in its own git
 worktree. The board shows the sessions, your sprint tickets by Jira status, and
 open pull requests. Sessions keep running when you close the app.
 
+**Get status** in the S0 panel asks every running worker for a short status at
+once. The panel lists one line per slot as the answers arrive: the answer,
+`waiting...`, or for a paused slot its last report. These answers are not typed
+into S0.
+
 ### Requirements
 
 - macOS 13 or later.

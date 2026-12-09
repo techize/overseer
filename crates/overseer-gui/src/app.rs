@@ -431,6 +431,7 @@ pub fn empty_coord() -> CoordView {
         plans: Vec::new(),
         reports: Vec::new(),
         status_asked: Vec::new(),
+        status_round: None,
         approvals: Vec::new(),
     }
 }
@@ -1443,6 +1444,14 @@ impl OverseerApp {
     pub(crate) fn release_item(&mut self, key: String, cx: &mut Context<Self>) {
         self.status = None;
         self.send(Request::Release { key }, cx);
+    }
+
+    /// Asks every running slot for a status at once. The answers come back
+    /// as `CoordChanged` events; "No slot is running." shows in the status
+    /// line.
+    pub(crate) fn ask_all_status(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
+        self.send(Request::RequestStatusAll, cx);
     }
 
     /// Marks a pull request's comments and build as seen. Its attention

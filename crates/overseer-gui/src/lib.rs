@@ -23,6 +23,7 @@ pub mod sprint_view;
 pub mod start_card;
 pub mod start_dialog;
 pub mod startup_error;
+pub mod status_round;
 pub mod terminal_view;
 pub mod theme;
 pub mod timeline_view;

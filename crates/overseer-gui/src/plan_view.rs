@@ -1093,6 +1093,7 @@ mod tests {
             plans: vec![test_plan(4, PlanState::Pending)],
             reports: Vec::new(),
             status_asked: Vec::new(),
+            status_round: None,
             approvals: Vec::new(),
         };
         e.latest = Some(view.clone());
@@ -1239,6 +1240,7 @@ mod tests {
             plans: vec![test_plan(4, PlanState::Pending)],
             reports: Vec::new(),
             status_asked: Vec::new(),
+            status_round: None,
             approvals: Vec::new(),
         };
         assert_eq!(gone_note(4, &view), None);

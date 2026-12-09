@@ -82,6 +82,15 @@ pub fn approval_relay(id: i64, title: &str, decision: &ApprovalDecision) -> Stri
     }
 }
 
+/// `S1`, `S1 and S4`, `S1, S2 and S4`.
+fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// Refuses anyone but S0 and the user (`from` of `None`, through `ctl`).
 /// `what` completes the refusal, such as `set the board summary`.
 pub fn coordinator_only(from: Option<SlotId>, what: &str) -> Result<(), String> {
@@ -114,6 +123,7 @@ impl CoordService {
             plans: or_default("plans", self.ledger.plans(VIEW_PLANS)),
             reports: or_default("reports", self.ledger.reports(VIEW_REPORTS)),
             status_asked: or_default("status requests", self.ledger.status_asked()),
+            status_round: or_default("status round", self.ledger.status_round()),
             approvals: or_default("approvals", self.ledger.pending_approvals()),
         }
     }
@@ -130,6 +140,7 @@ impl CoordService {
                 Vec::new()
             }),
             status_asked: Vec::new(),
+            status_round: None,
             approvals: Vec::new(),
         }
     }
@@ -144,7 +155,7 @@ impl CoordService {
     /// Its pending approval requests are dropped the same way.
     pub fn session_ended(&self, slot: SlotId) {
         let mut changed = match self.ledger.answer_status(slot) {
-            Ok(answered) => answered,
+            Ok(answered) => answered.is_some(),
             Err(e) => {
                 tracing::warn!("dropping {}'s status request: {e:#}", slot_name(slot));
                 false
@@ -220,7 +231,9 @@ impl CoordService {
             Ok(a) => a,
             Err(e) => return error(format!("ledger: {e:#}")),
         };
-        if answered && live_s0 && slot != 0 {
+        // Only S0's own requests are answered in S0: a round the user
+        // started shows in the panel instead (#238).
+        if answered == Some(false) && live_s0 && slot != 0 {
             let relay = format!("{} reports: {text}", slot_name(slot));
             if let Err(e) = self.tell(locks, 0, &relay, now) {
                 return error(format!("ledger: {e:#}"));
@@ -325,7 +338,8 @@ impl CoordService {
         if !running {
             return error(format!("{} is not running", slot_name(slot)));
         }
-        let before = match self.ledger.ask_status(slot, now) {
+        let by_user = from.is_none();
+        let before = match self.ledger.ask_status(slot, now, by_user) {
             Ok(b) => b,
             Err(e) => return error(format!("ledger: {e:#}")),
         };
@@ -335,8 +349,11 @@ impl CoordService {
                 text: format!("already asked {} at {}", slot_name(slot), local_hhmm(asked)),
             };
         }
-        let ask = "S0 asks for a short status. Answer with the report_progress tool in two or three lines.";
-        if let Err(e) = self.tell(locks, slot, ask, now) {
+        let who = if by_user { "The user" } else { "S0" };
+        let ask = format!(
+            "{who} asks for a short status. Answer with the report_progress tool in two or three lines."
+        );
+        if let Err(e) = self.tell(locks, slot, &ask, now) {
             // Nothing was sent, so nothing is waiting for an answer.
             let _ = self.ledger.answer_status(slot);
             return error(format!("ledger: {e:#}"));
@@ -347,6 +364,37 @@ impl CoordService {
                 "Asked {} for a status. Its answer will be typed in here.",
                 slot_name(slot)
             ),
+        }
+    }
+
+    /// `request_status_all`: the user asks every slot in `running` (S1 to
+    /// S6 with a live session) for a short status, as `request_status`
+    /// does, and the round's time is kept for the panel (#238).
+    pub fn request_status_all(
+        &self,
+        running: &[SlotId],
+        locks: &LockService,
+        now: i64,
+    ) -> Response {
+        let mut asked = Vec::new();
+        for &slot in running.iter().filter(|&&s| s != 0 && valid_id(s)) {
+            match self.request_status(None, slot, true, locks, now) {
+                Response::Text { .. } => asked.push(slot_name(slot)),
+                Response::Error { message } => {
+                    tracing::warn!("asking {} for a status: {message}", slot_name(slot))
+                }
+                _ => {}
+            }
+        }
+        if asked.is_empty() {
+            return error("No slot is running.");
+        }
+        if let Err(e) = self.ledger.set_status_round(now) {
+            return error(format!("ledger: {e:#}"));
+        }
+        self.announce();
+        Response::Text {
+            text: format!("Asked {} for a status.", name_list(&asked)),
         }
     }
 

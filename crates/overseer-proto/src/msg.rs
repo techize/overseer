@@ -1292,6 +1292,8 @@ pub enum Request {
         from: Option<SlotId>,
         slot: SlotId,
     },
+    /// The user asks every running slot (S1 to S6) for a short status.
+    RequestStatusAll,
     /// A slot reports its progress.
     ReportProgress {
         slot: SlotId,
@@ -1509,6 +1511,9 @@ pub struct CoordView {
     pub reports: Vec<Report>,
     /// Slots with an unanswered status request, and when it was asked.
     pub status_asked: Vec<(SlotId, i64)>,
+    /// When the user last asked every running slot for a status at once.
+    #[serde(default)]
+    pub status_round: Option<i64>,
     /// Drafts waiting for the user's approval, oldest first.
     #[serde(default)]
     pub approvals: Vec<Approval>,
@@ -2502,6 +2507,7 @@ mod tests {
             ],
             reports: vec![rep(3, 30, 3), rep(2, 20, 4), rep(1, 10, 3)],
             status_asked: vec![(3, 40)],
+            status_round: None,
             approvals: vec![Approval {
                 id: 7,
                 slot: 3,
@@ -2611,6 +2617,7 @@ mod tests {
                 from: Some(0),
                 slot: 3,
             },
+            Request::RequestStatusAll,
             Request::ReportProgress {
                 slot: 3,
                 text: "done".into(),

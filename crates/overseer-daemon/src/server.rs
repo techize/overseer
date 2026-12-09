@@ -1745,6 +1745,7 @@ fn handle_frame(
                     | Request::StartSlot { .. }
                     | Request::StopSlot { .. }
                     | Request::RequestStatus { .. }
+                    | Request::RequestStatusAll
                     | Request::ProposePlan { .. }
                     | Request::ReportProgress { .. }
                     | Request::DecideApproval { .. }
@@ -2242,6 +2243,17 @@ fn handle_request(
                 );
             ctx.coord
                 .request_status(from, slot, running, locks, unix_now())
+        }
+        Request::RequestStatusAll => {
+            let running: Vec<SlotId> = manager
+                .lock()
+                .unwrap()
+                .list()
+                .iter()
+                .filter(|s| s.id != 0 && matches!(s.state, SlotState::Running { .. }))
+                .map(|s| s.id)
+                .collect();
+            ctx.coord.request_status_all(&running, locks, unix_now())
         }
         Request::ReportProgress { slot, text } => {
             let live_s0 = matches!(

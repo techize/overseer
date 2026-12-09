@@ -5074,6 +5074,61 @@ async fn second_status_request_sends_one_relay() {
 }
 
 #[tokio::test]
+async fn asking_all_asks_each_running_slot_and_answers_skip_s0() {
+    let (s0, s1, s4) = (box_stub("all-s0"), box_stub("all-s1"), box_stub("all-s4"));
+    let d = start_daemon_with(temp_socket(), s0.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(0, &s0).await;
+    c.start_stub(1, &s1).await;
+    c.start_stub(4, &s4).await;
+    for slot in [0, 1, 4] {
+        c.hook(hook(slot, HookKind::SessionStart)).await;
+    }
+    assert_eq!(
+        c.request(Request::RequestStatusAll).await,
+        Response::Text {
+            text: "Asked S1 and S4 for a status.".into()
+        }
+    );
+    let ask = "Overseer: The user asks for a short status. Answer with the report_progress tool in two or three lines.";
+    assert_eq!(s1.read_until(&pasted(ask)).await, pasted(ask));
+    assert_eq!(s4.read_until(&pasted(ask)).await, pasted(ask));
+    let coord = c.coord().await;
+    assert!(coord.status_round.is_some());
+    let asked: Vec<_> = coord.status_asked.iter().map(|(s, _)| *s).collect();
+    assert_eq!(asked, vec![1, 4]);
+    // The user's round is answered on the board, not in S0.
+    assert_eq!(c.report(1, "doing: demo-api tests").await, Response::Ok);
+    // S0 asking too makes the answer S0's.
+    assert!(matches!(
+        c.ask_status(Some(0), 4).await,
+        Response::Text { .. }
+    ));
+    assert_eq!(c.report(4, "next: open the PR").await, Response::Ok);
+    let reply = "Overseer: S4 reports: next: open the PR";
+    assert_eq!(s0.read_until(&pasted(reply)).await, pasted(reply));
+    let to_s0: Vec<_> = c
+        .locks()
+        .await
+        .relays
+        .into_iter()
+        .filter(|r| r.to == 0)
+        .map(|r| r.text)
+        .collect();
+    assert_eq!(to_s0, vec!["S4 reports: next: open the PR".to_string()]);
+    assert!(c.coord().await.status_asked.is_empty());
+}
+
+#[tokio::test]
+async fn asking_all_with_no_slot_running() {
+    let d = start_daemon().await;
+    let mut c = Client::connect(&d.socket).await;
+    let resp = c.request(Request::RequestStatusAll).await;
+    assert!(is_error(&resp, "No slot is running."), "{resp:?}");
+    assert_eq!(c.coord().await.status_round, None);
+}
+
+#[tokio::test]
 async fn a_status_request_goes_when_the_session_ends() {
     let s3 = box_stub("status-gone-s3");
     let d = start_daemon_with(temp_socket(), s3.env()).await;
