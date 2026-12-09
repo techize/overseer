@@ -287,7 +287,17 @@ const V19_SCHEMA: &str = "ALTER TABLE notices ADD COLUMN run_started INTEGER;
 ALTER TABLE notices ADD COLUMN run_ended INTEGER;
 ALTER TABLE notices ADD COLUMN run_worked INTEGER";
 
-const VERSION: i64 = 19;
+/// What version 20 adds: whether the user (not S0) asked for a pending
+/// status, so the answer is not typed into S0, and when the user last asked
+/// every slot at once (#238).
+const V20_SCHEMA: &str =
+    "ALTER TABLE status_requests ADD COLUMN by_user INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS status_round (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    at INTEGER NOT NULL
+)";
+
+const VERSION: i64 = 20;
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -301,7 +311,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 19] = [
+    let steps: [(i64, &str); 20] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -321,6 +331,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (17, V17_SCHEMA),
         (18, V18_SCHEMA),
         (19, V19_SCHEMA),
+        (20, V20_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1614,9 +1625,10 @@ impl Ledger {
         Ok(rows.next().transpose()?)
     }
 
-    /// Records a status request for `slot`. When one is already pending its
-    /// time is replaced and the earlier time returned.
-    pub fn ask_status(&self, slot: SlotId, now: i64) -> Result<Option<i64>> {
+    /// Records a status request for `slot`, `by_user` when the user asked
+    /// rather than S0. When one is already pending its time is replaced and
+    /// the earlier time returned; once S0 has asked, the answer stays S0's.
+    pub fn ask_status(&self, slot: SlotId, now: i64, by_user: bool) -> Result<Option<i64>> {
         self.transaction(|c| {
             let prev = c
                 .query_row(
@@ -1630,20 +1642,57 @@ impl Ledger {
                     e => Err(e),
                 })?;
             c.execute(
-                "INSERT OR REPLACE INTO status_requests (slot, at) VALUES (?1, ?2)",
-                rusqlite::params![slot, now],
+                "INSERT INTO status_requests (slot, at, by_user) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (slot) DO UPDATE SET at = excluded.at,
+                     by_user = status_requests.by_user AND excluded.by_user",
+                rusqlite::params![slot, now, by_user],
             )?;
             Ok(prev)
         })
     }
 
-    /// Clears a pending status request; true when there was one.
-    pub fn answer_status(&self, slot: SlotId) -> Result<bool> {
-        let n = self.conn().execute(
-            "DELETE FROM status_requests WHERE slot = ?1",
-            rusqlite::params![slot],
+    /// Clears a pending status request: `Some(by_user)` when there was one.
+    pub fn answer_status(&self, slot: SlotId) -> Result<Option<bool>> {
+        self.transaction(|c| {
+            let by_user = c
+                .query_row(
+                    "SELECT by_user FROM status_requests WHERE slot = ?1",
+                    rusqlite::params![slot],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(e),
+                })?;
+            c.execute(
+                "DELETE FROM status_requests WHERE slot = ?1",
+                rusqlite::params![slot],
+            )?;
+            Ok(by_user)
+        })
+    }
+
+    /// Records that the user asked every running slot for a status at `now`.
+    pub fn set_status_round(&self, now: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO status_round (id, at) VALUES (1, ?1)",
+            rusqlite::params![now],
         )?;
-        Ok(n > 0)
+        Ok(())
+    }
+
+    /// When the user last asked every running slot for a status.
+    pub fn status_round(&self) -> Result<Option<i64>> {
+        let conn = self.conn();
+        let at = conn
+            .query_row("SELECT at FROM status_round WHERE id = 1", [], |r| r.get(0))
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        Ok(at)
     }
 
     /// Pending status requests as `(slot, asked at)`, by slot.
@@ -2270,12 +2319,38 @@ mod tests {
     #[test]
     fn status_ask_and_answer() {
         let l = Ledger::in_memory();
-        assert_eq!(l.ask_status(3, 100).unwrap(), None);
-        assert_eq!(l.ask_status(3, 200).unwrap(), Some(100));
+        assert_eq!(l.ask_status(3, 100, false).unwrap(), None);
+        assert_eq!(l.ask_status(3, 200, false).unwrap(), Some(100));
         assert_eq!(l.status_asked().unwrap(), vec![(3, 200)]);
-        assert!(l.answer_status(3).unwrap());
-        assert!(!l.answer_status(3).unwrap());
+        assert_eq!(l.answer_status(3).unwrap(), Some(false));
+        assert_eq!(l.answer_status(3).unwrap(), None);
         assert!(l.status_asked().unwrap().is_empty());
+    }
+
+    #[test]
+    fn status_requests_remember_who_asked() {
+        let l = Ledger::in_memory();
+        l.ask_status(3, 100, true).unwrap();
+        assert_eq!(l.answer_status(3).unwrap(), Some(true));
+        l.ask_status(4, 100, false).unwrap();
+        assert_eq!(l.answer_status(4).unwrap(), Some(false));
+        assert_eq!(l.answer_status(5).unwrap(), None);
+        // Once S0 has asked, the answer stays S0's whoever asks next.
+        l.ask_status(6, 100, true).unwrap();
+        l.ask_status(6, 110, false).unwrap();
+        l.ask_status(6, 120, true).unwrap();
+        assert_eq!(l.status_asked().unwrap(), vec![(6, 120)]);
+        assert_eq!(l.answer_status(6).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn status_round_round_trips() {
+        let l = Ledger::in_memory();
+        assert_eq!(l.status_round().unwrap(), None);
+        l.set_status_round(50).unwrap();
+        assert_eq!(l.status_round().unwrap(), Some(50));
+        l.set_status_round(70).unwrap();
+        assert_eq!(l.status_round().unwrap(), Some(70));
     }
 
     #[test]
@@ -3429,6 +3504,27 @@ mod tests {
                 ("waiting", RelayState::Pending, RelayKind::Note, None),
             ]
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn v20_keeps_pending_status_requests_as_s0s() {
+        let path = temp_db("migrate-v20");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\nPRAGMA user_version = 19;"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO status_requests (slot, at) VALUES (2, 100)", [])
+                .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), VERSION);
+        assert_eq!(l.status_round().unwrap(), None);
+        assert_eq!(l.status_asked().unwrap(), vec![(2, 100)]);
+        assert_eq!(l.answer_status(2).unwrap(), Some(false));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

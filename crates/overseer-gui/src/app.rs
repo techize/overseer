@@ -431,6 +431,7 @@ pub fn empty_coord() -> CoordView {
         plans: Vec::new(),
         reports: Vec::new(),
         status_asked: Vec::new(),
+        status_round: None,
         approvals: Vec::new(),
     }
 }

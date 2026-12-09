@@ -2301,6 +2301,7 @@ mod tests {
                     text: "tests green".into(),
                 }],
                 status_asked: vec![(3, 600)],
+                status_round: None,
                 approvals: Vec::new(),
             },
         }
