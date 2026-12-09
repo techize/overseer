@@ -26,6 +26,8 @@ pub struct Row {
     pub id: i64,
     /// `S3`.
     pub who: String,
+    /// `#7`, the number the slot and the queued answer name it by.
+    pub number: String,
     /// `5m`, `2h`, `1d`.
     pub age: String,
     /// `Comment on DEMO-12`, with the kind when it is not `write`.
@@ -81,6 +83,7 @@ pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64
             Row {
                 id: a.id,
                 who: slot_name(a.slot),
+                number: format!("#{}", a.id),
                 age: age_text(now - a.at),
                 title,
                 draft,
@@ -387,6 +390,12 @@ impl OverseerApp {
                         .child(
                             div()
                                 .flex_none()
+                                .text_color(rgb(colors::TEXT_DIM))
+                                .child(r.number),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
                                 .text_color(rgb(colors::MUTED))
                                 .child(r.age),
                         )
@@ -520,6 +529,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, 1);
         assert_eq!(rows[0].who, "S3");
+        assert_eq!(rows[0].number, "#1");
+        assert_eq!(rows[1].number, "#2");
         assert_eq!(rows[0].title, "Comment on DEMO-1");
         assert_eq!(rows[1].title, "Comment on DEMO-2 (merge)");
         assert_eq!(rows[1].age, age_text(300));
