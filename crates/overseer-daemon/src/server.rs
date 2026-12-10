@@ -342,6 +342,11 @@ pub async fn run_until(
         .with_env(env.clone())
         .with_telemetry(telemetry)
         .with_session_note(cfg.settings.session_note.clone())
+        .with_session_transcript(if cfg.settings.brain_writer {
+            cfg.settings.session_transcript.clone()
+        } else {
+            String::new()
+        })
         .with_permission_mode(cfg.settings.permission_mode.clone())
         .with_launch(
             cfg.state_dir,
@@ -554,6 +559,10 @@ pub async fn run_until(
             runs_file: cfg.settings.slot_runs.clone(),
             min_secs: cfg.settings.session_log_min_mins.saturating_mul(60) as i64,
             timeline_nudge: timeline_nudge.clone(),
+            transcript_template: cfg.settings.session_transcript.clone(),
+            projects: crate::launch::claude_projects_dir(&env.get()),
+            notes: Mutex::default(),
+            archived: Mutex::default(),
         },
     ));
     store.start_polling();
@@ -743,6 +752,16 @@ struct LogCheck {
     min_secs: i64,
     /// Poked after each stretch or wait row written.
     timeline_nudge: Arc<Notify>,
+    /// `session_transcript`: where an ended session's transcript is saved.
+    transcript_template: String,
+    /// Claude Code's projects folder, to find a transcript the ledger has
+    /// no path for.
+    projects: Option<PathBuf>,
+    /// Each transcript's session note, read when its first event is seen:
+    /// a `/clear` moves the ledger on to the next session's note.
+    notes: Mutex<std::collections::HashMap<String, String>>,
+    /// Per slot, the run (its start) and the transcripts saved for it.
+    archived: Mutex<std::collections::HashMap<SlotId, (i64, Vec<String>)>>,
 }
 
 /// Stretch rows older than this are deleted at daemon start.
@@ -809,6 +828,7 @@ impl Tracker {
     /// Takes in one hook event: a stretch it ended is stored and checked,
     /// and the slot's open stretch is stored when it is new or has moved on.
     async fn seen(&mut self, c: &LogCheck, s: &crate::stretches::Seen) {
+        remember_note(c, s);
         if let Some(done) = self.stretches.seen(s) {
             self.end(c, &done, s.at);
             stretch_ended(c, &done, true).await;
@@ -944,12 +964,15 @@ async fn watch_session_logs(
                         t.seen(&c, &s).await;
                     }
                     let mut worked_until = None;
+                    let mut last = None;
                     if let Some(done) = t.stretches.ended(info.id) {
                         t.end(&c, &done, at);
                         stretch_ended(&c, &done, false).await;
                         worked_until = Some(done.last);
+                        last = Some(done);
                     }
                     check_session_logs(&c, info.id, at, worked_until).await;
+                    keep_session(&c, info.id, at, last).await;
                 }
                 Ok(_) => {}
                 // A missed exit is not checked: the next one is.
@@ -1041,6 +1064,288 @@ async fn stretch_ended(c: &LogCheck, s: &crate::stretches::Stretch, cleared: boo
     if let Some(b) = record {
         append_run_line(b, s.slot, &file, &logs::stretch_line(s), "activity").await;
     }
+    // A `/clear` ended this transcript: it is saved now, as the next one
+    // will be when it ends.
+    if cleared && s.last - s.first >= c.min_secs {
+        let run_started = match c.ledger.session_times(s.slot) {
+            Ok(Some((started, _))) => started.min(s.first),
+            _ => s.first,
+        };
+        let ended = Ended {
+            slot: s.slot,
+            session: Some(s.session.clone()),
+            run_started,
+            from: s.first,
+            to: s.last,
+            cleared: true,
+        };
+        archive_transcript(c, ended).await;
+    }
+}
+
+/// Notes the session note of a transcript the first time one of its
+/// events is seen, before a `/clear` moves the ledger on to the next.
+fn remember_note(c: &LogCheck, s: &crate::stretches::Seen) {
+    if c.brain.is_none() || c.notes.lock().unwrap().contains_key(&s.session) {
+        return;
+    }
+    if let Ok(Some(note)) = c.ledger.session_note(s.slot) {
+        let mut notes = c.notes.lock().unwrap();
+        // Short sessions are never saved, so their notes are never taken.
+        if notes.len() >= 256 {
+            notes.clear();
+        }
+        notes.insert(s.session.clone(), note);
+    }
+}
+
+/// A transcript whose session ended, to save.
+struct Ended {
+    slot: SlotId,
+    /// The transcript's id, when known; else the ledger's last one.
+    session: Option<String>,
+    /// When the slot's run started: the file is named for it.
+    run_started: i64,
+    /// The span of this transcript's work.
+    from: i64,
+    to: i64,
+    /// A `/clear` ended it, so the ledger's session note is the next one's.
+    cleared: bool,
+}
+
+/// `YYYY-MM-DD HH:MM`, local.
+fn local_stamp(t: i64) -> String {
+    let (d, m) = crate::session_logs::local_minutes(t);
+    format!(
+        "{} {}",
+        crate::session_logs::ymd(&d),
+        crate::session_logs::hhmm(m)
+    )
+}
+
+/// `HH:MM:SS`, local.
+fn local_hms(t: i64) -> String {
+    let (_, m) = crate::session_logs::local_minutes(t);
+    format!("{}:{:02}", crate::session_logs::hhmm(m), t.rem_euclid(60))
+}
+
+/// The JSONL file of transcript `session` in `slot`: the ledger's, one
+/// beside it, or one in any project folder.
+fn transcript_file(
+    ledger: &Ledger,
+    projects: Option<&Path>,
+    slot: SlotId,
+    session: &str,
+) -> Option<PathBuf> {
+    let file = format!("{session}.jsonl");
+    if let Ok(Some((stored, path))) = ledger.transcript(slot) {
+        if stored == session && path.is_file() {
+            return Some(path);
+        }
+        if let Some(beside) = path.parent().map(|d| d.join(&file)) {
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+    std::fs::read_dir(projects?)
+        .ok()?
+        .flatten()
+        .map(|d| d.path().join(&file))
+        .find(|p| p.is_file())
+}
+
+/// Saves a session's whole transcript as markdown in the notes folder,
+/// with the notes writer on and `session_transcript` set. Returns the
+/// vault-relative file written.
+async fn archive_transcript(c: &LogCheck, e: Ended) -> Option<String> {
+    use crate::session_archive as archive;
+    let b = c.brain.as_ref()?;
+    if c.transcript_template.trim().is_empty() {
+        return None;
+    }
+    let session = match e.session {
+        Some(s) => s,
+        None => c.ledger.transcript(e.slot).ok().flatten()?.0,
+    };
+    let remembered = c.notes.lock().unwrap().remove(&session);
+    let note = match remembered {
+        Some(n) => Some(n),
+        None if !e.cleared => c.ledger.session_note(e.slot).ok().flatten(),
+        None => None,
+    };
+    let label = c
+        .ledger
+        .session_label(e.slot)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let (ledger, projects, brain_dir, template) = (
+        c.ledger.clone(),
+        c.projects.clone(),
+        c.brain_dir.clone(),
+        c.transcript_template.clone(),
+    );
+    let slot = e.slot;
+    let made = tokio::task::spawn_blocking(move || {
+        let path = transcript_file(&ledger, projects.as_deref(), slot, &session)?;
+        let main = std::fs::read_to_string(&path).ok()?;
+        let rel = archive::transcript_rel(&template, e.run_started, slot, &label, |r| {
+            brain_dir.join(r).exists()
+        })?;
+        let meta = archive::Meta {
+            slot,
+            label,
+            session: session.clone(),
+            started: local_stamp(e.from),
+            ended: local_stamp(e.to),
+            note,
+            source: path.to_string_lossy().into_owned(),
+        };
+        let subagents = archive::subagents(&path, &session);
+        Some((rel, archive::render(&meta, &main, &subagents, &local_hms)))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((rel, text)) = made else {
+        tracing::info!("S{slot}: no transcript found to save");
+        return None;
+    };
+    let message = format!("{} transcript", slot_name(slot));
+    if let Response::Error { message } = b.add_file(&rel, &text, &message).await {
+        tracing::warn!("S{slot} transcript not saved: {message}");
+        return None;
+    }
+    let mut archived = c.archived.lock().unwrap();
+    let run = archived.entry(slot).or_insert((e.run_started, Vec::new()));
+    if run.0 != e.run_started {
+        *run = (e.run_started, Vec::new());
+    }
+    run.1.push(rel.clone());
+    Some(rel)
+}
+
+/// A slot's session really ended: its last transcript is saved, and a
+/// worker that wrote no journal entry during the run gets one from
+/// Overseer, and a notice. Runs shorter than `session_log_min_mins` are
+/// left alone, as the session-log check leaves them.
+async fn keep_session(
+    c: &LogCheck,
+    slot: SlotId,
+    ended: i64,
+    last: Option<crate::stretches::Stretch>,
+) {
+    let started = match c.ledger.session_times(slot) {
+        Ok(Some((started, _))) => started,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("session end for S{slot}: {e:#}");
+            return;
+        }
+    };
+    if c.brain.is_none() || ended - started < c.min_secs {
+        c.archived.lock().unwrap().remove(&slot);
+        return;
+    }
+    let ended_at = Ended {
+        slot,
+        session: last.as_ref().map(|s| s.session.clone()),
+        run_started: started,
+        from: last.as_ref().map_or(started, |s| s.first.max(started)),
+        to: ended,
+        cleared: false,
+    };
+    archive_transcript(c, ended_at).await;
+    let transcripts = match c.archived.lock().unwrap().remove(&slot) {
+        Some((run, saved)) if run == started => saved,
+        _ => Vec::new(),
+    };
+    check_journal(c, slot, started, ended, transcripts).await;
+}
+
+/// What Overseer knows of `slot`'s run from `started` to `ended`.
+fn run_facts(
+    c: &LogCheck,
+    slot: SlotId,
+    started: i64,
+    ended: i64,
+    transcripts: Vec<String>,
+) -> crate::session_archive::Fallback {
+    use crate::session_archive::one_line;
+    use crate::session_logs::{hhmm, local_minutes};
+    let span = format!(
+        "{}-{}",
+        hhmm(local_minutes(started).1),
+        hhmm(local_minutes(ended).1)
+    );
+    let mut reports: Vec<String> = c
+        .ledger
+        .slot_reports(slot)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.kind == overseer_proto::msg::ReportKind::Report)
+        .filter(|r| r.at >= started && r.at <= ended)
+        .map(|r| format!("{} {}", hhmm(local_minutes(r.at).1), one_line(&r.text, 200)))
+        .collect();
+    // Newest first from the ledger; the entry reads oldest first.
+    reports.truncate(20);
+    reports.reverse();
+    let approvals = c
+        .ledger
+        .slot_approvals_since(slot, started)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(title, kind, state)| format!("{kind}: {} ({state})", one_line(&title, 200)))
+        .collect();
+    crate::session_archive::Fallback {
+        slot,
+        label: c
+            .ledger
+            .session_label(slot)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        span,
+        tickets: c.ledger.slot_keys_since(slot, started).unwrap_or_default(),
+        reports,
+        approvals,
+        note: c.ledger.session_note(slot).ok().flatten(),
+        transcripts,
+    }
+}
+
+/// A worker (not S0, which keeps no session note) that added no journal
+/// entry during its run gets a factual one from Overseer, and the slot's
+/// card and S0 are told.
+async fn check_journal(
+    c: &LogCheck,
+    slot: SlotId,
+    started: i64,
+    ended: i64,
+    transcripts: Vec<String>,
+) {
+    use crate::session_archive as archive;
+    let Some(b) = c.brain.as_ref() else {
+        return;
+    };
+    if slot == 0 || archive::journal_written(b.journal_written_at(slot), started) {
+        return;
+    }
+    let facts = run_facts(c, slot, started, ended, transcripts);
+    let entry = archive::fallback_entry(&facts);
+    if let Response::Error { message } = b
+        .append_journal(overseer_proto::Sender::Overseer, "Work Log", &entry)
+        .await
+    {
+        tracing::warn!("S{slot} journal entry by Overseer not written: {message}");
+    }
+    c.store.notify(
+        slot,
+        Some(0),
+        &archive::journal_notice(slot, &facts.span),
+        unix_now(),
+    );
 }
 
 /// `worked_until` is the last work seen in the session, when its final

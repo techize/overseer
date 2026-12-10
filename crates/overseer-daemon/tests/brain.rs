@@ -441,6 +441,7 @@ async fn commit_of_an_unknown_path_is_an_error() {
 async fn journal_append_commits_the_journal() {
     let v = Vault::new("journal");
     let svc = v.service(Arc::new(Ledger::in_memory()), v.options());
+    assert_eq!(svc.journal_written_at(2), None);
     let r = svc
         .append_journal(
             Sender::Slot { slot: 2 },
@@ -449,6 +450,10 @@ async fn journal_append_commits_the_journal() {
         )
         .await;
     assert!(text(&r).contains("committed"), "{r:?}");
+    // The session-end check reads which slot added an entry, and when.
+    let at = svc.journal_written_at(2).expect("S2's entry is recorded");
+    assert!((now() - at).abs() < 60, "{at}");
+    assert_eq!(svc.journal_written_at(3), None);
     let rel = fill_template(&v.config().journal_path, now(), 0, "");
     let file = std::fs::read_to_string(v.vault.join(&rel)).unwrap();
     assert!(file.starts_with("# Journal - "), "{file}");
@@ -457,6 +462,29 @@ async fn journal_append_commits_the_journal() {
     assert_eq!(subject.trim(), "S2: journal, Work Log");
     let files = sh(&v.vault, &["show", "--name-only", "--format=", "HEAD"]);
     assert_eq!(files.trim(), rel);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_file_commits_a_new_file_and_never_overwrites() {
+    let v = Vault::new("addfile");
+    let svc = v.service(Arc::new(Ledger::in_memory()), v.options());
+    let rel = "Sessions/2026/12-December/2026-12-10-s3-demo-transcript.md";
+    let r = svc.add_file(rel, "# first\n", "S3 transcript").await;
+    assert!(text(&r).contains("committed"), "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(v.vault.join(rel)).unwrap(),
+        "# first\n"
+    );
+    let subject = sh(&v.vault, &["log", "-1", "--format=%s"]);
+    assert_eq!(subject.trim(), "S3 transcript");
+    let before = v.commits();
+    let r = svc.add_file(rel, "# second\n", "S3 transcript").await;
+    assert!(error(&r).contains("already there"), "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(v.vault.join(rel)).unwrap(),
+        "# first\n"
+    );
+    assert_eq!(v.commits(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -212,6 +212,37 @@ Overseer keeps journals, session notes and sprint files in a notes folder
   A daemon restart loses the start of the stretch open at the time. Every
   range on a `**Time**` line counts (`08:02 - 10:35, 10:46 - 12:15`); parts
   in brackets or naming idle time, a break or lunch are skipped.
+- With the notes writer on, Overseer also keeps the whole of each session, so
+  you can check months later what a slot did and why, even when its own note
+  is thin. When a session ends (the slot exits or is stopped, and also when a
+  `/clear` starts a new session in the slot) it renders that session's Claude
+  Code transcript to markdown and commits it next to the session note, at
+  `session_transcript` (default
+  `Sessions/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-{slot}-{label}-transcript.md`,
+  the same placeholders as `session_note`, filled for the run's start). It
+  holds every prompt, reply, thinking block, tool call (name and input) and
+  tool result, each with its local time; a tool call or result longer than 200
+  lines or 20,000 bytes is cut, with a line saying how much. Subagents' own
+  transcripts, which Claude Code keeps beside the session's, follow under a
+  `## Subagent:` heading each. A later session in the slot after a `/clear`
+  gets `-part2`, `-part3`, and an existing file is never overwritten. Runs
+  shorter than `session_log_min_mins` are not saved, as they are not checked.
+  The file's frontmatter has `type: session-transcript`, and the session-log
+  check skips such files even where `session_logs` matches them. Set
+  `session_transcript` to `""` to stop saving transcripts.
+- Each worker's role asks it to add a detailed journal entry with
+  `append_journal` when its ticket is done, and in any case before it ends:
+  what it did, why (each decision and its reason), the outcome, ticket and PR
+  links, and links to its session note and transcript (the role names the
+  transcript file). Overseer records when each slot last added an entry. When
+  a worker's session ends and it added none during the run, Overseer adds one
+  itself to today's journal under `## Work Log`, headed
+  `### S2 demo-api, 09:00-10:30 (written by Overseer)`: the slot, label, times,
+  the tickets it held, its reports, the approvals it asked for and how they
+  went, and links to its session note and transcripts. The slot's panel gets
+  a notice (`Journal check for S2 (09:00-10:30): ...`) and S0 the same text as
+  a relay. S0 is not held to this, and runs shorter than
+  `session_log_min_mins` are not checked.
 
 ### What each optional tool adds
 

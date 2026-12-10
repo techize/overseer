@@ -570,7 +570,8 @@ fn lacks_brain_rules(template: &str, writer_on: bool) -> bool {
 /// `state_dir`, replacing them on every start. The role is copied from
 /// `roles/coordinator.md` for S0 and `roles/worker.md` otherwise (created from the compiled-in default if missing;
 /// an unedited older default is upgraded, an edited file is kept) with `{slot}`, `{label}`, `{overseer}`,
-/// `{brain}`, `{beads}`, `{user}`, `{session_note}` (`note`, vault-relative) and `{current_session}` filled in,
+/// `{brain}`, `{beads}`, `{user}`, `{session_note}` (`note`, vault-relative),
+/// `{session_transcript}` (`transcript`, vault-relative) and `{current_session}` filled in,
 /// and `{brain_rules}` expanded when the 2ndBrain writer is on. With
 /// `dirs.twg` the Teamwork Graph note goes on the end.
 pub fn write_slot_files(
@@ -580,6 +581,7 @@ pub fn write_slot_files(
     overseer_bin: &Path,
     dirs: &RoleDirs,
     note: Option<&str>,
+    transcript: Option<&str>,
 ) -> io::Result<LaunchFiles> {
     let roles = state_dir.join("roles");
     // All defaults are written so the user finds every file to edit.
@@ -629,6 +631,17 @@ pub fn write_slot_files(
         None => template
             .split_inclusive('\n')
             .filter(|l| !l.contains("{session_note}"))
+            .collect(),
+    };
+    // So is the transcript Overseer saves when the session ends.
+    let template = match transcript {
+        Some(rel) => template.replace(
+            "{session_transcript}",
+            &Path::new(&dirs.brain).join(rel).to_string_lossy(),
+        ),
+        None => template
+            .split_inclusive('\n')
+            .filter(|l| !l.contains("{session_transcript}"))
             .collect(),
     };
     let user = match dirs.user.trim() {
@@ -922,7 +935,7 @@ mod tests {
             },
             ..RoleDirs::default()
         };
-        let f = write_slot_files(&dir, 2, "api", Path::new("/o"), &dirs, None).unwrap();
+        let f = write_slot_files(&dir, 2, "api", Path::new("/o"), &dirs, None, None).unwrap();
         let v = json(&f.settings);
         assert_eq!(v["cleanupPeriodDays"], 3650);
         assert_eq!(v["env"]["CLAUDE_CODE_RETRY_WATCHDOG"], "1");
@@ -938,15 +951,23 @@ mod tests {
             },
             ..dirs
         };
-        let f = write_slot_files(&dir, 2, "api", Path::new("/o"), &dirs, None).unwrap();
+        let f = write_slot_files(&dir, 2, "api", Path::new("/o"), &dirs, None, None).unwrap();
         let v = json(&f.settings);
         assert_eq!(v["env"]["CLAUDE_CODE_RETRY_WATCHDOG"], "1");
         assert!(v["env"]
             .get("CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS")
             .is_none());
         // All off: none of them, and no env at all.
-        let f =
-            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            2,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let v = json(&f.settings);
         assert!(v.get("cleanupPeriodDays").is_none());
         assert!(v.get("env").is_none());
@@ -967,7 +988,7 @@ mod tests {
         let block = |v: &serde_json::Value| {
             v["permissions"]["blockWritesOutsideWorkingDirectories"] == true
         };
-        let f = write_slot_files(&dir, 3, "api", Path::new("/o"), &dirs, None).unwrap();
+        let f = write_slot_files(&dir, 3, "api", Path::new("/o"), &dirs, None, None).unwrap();
         assert!(block(&json(&f.settings)));
         assert_eq!(f.add_dirs, [PathBuf::from("/notes")]);
         let argv = claude_argv(
@@ -983,7 +1004,7 @@ mod tests {
         assert_eq!(argv[at + 1], "/notes");
         assert!(at < argv.iter().position(|a| a == "--").unwrap());
         // The coordinator is never held.
-        let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &dirs, None).unwrap();
+        let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &dirs, None, None).unwrap();
         assert!(!block(&json(&f.settings)));
         assert!(f.add_dirs.is_empty());
         // No notes writer: nothing to let through.
@@ -991,12 +1012,20 @@ mod tests {
             brain_writer: false,
             ..dirs.clone()
         };
-        let f = write_slot_files(&dir, 3, "api", Path::new("/o"), &quiet, None).unwrap();
+        let f = write_slot_files(&dir, 3, "api", Path::new("/o"), &quiet, None, None).unwrap();
         assert!(block(&json(&f.settings)));
         assert!(f.add_dirs.is_empty());
         // Off: no block and no extra folders.
-        let f =
-            write_slot_files(&dir, 3, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            3,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!block(&json(&f.settings)));
         assert!(f.add_dirs.is_empty());
     }
@@ -1012,18 +1041,26 @@ mod tests {
             },
             ..RoleDirs::default()
         };
-        let f = write_slot_files(&dir, 4, "api", Path::new("/o"), &on, None).unwrap();
+        let f = write_slot_files(&dir, 4, "api", Path::new("/o"), &on, None, None).unwrap();
         let v = json(&f.settings);
         assert_eq!(v["sandbox"]["enabled"], true);
         assert_eq!(v["sandbox"]["autoAllowBashIfSandboxed"], true);
         // Off: the sandbox is left to your settings, but its prompt is not.
-        let f =
-            write_slot_files(&dir, 4, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            4,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let v = json(&f.settings);
         assert!(v["sandbox"].get("enabled").is_none());
         assert_eq!(v["sandbox"]["autoAllowBashIfSandboxed"], false);
         // The coordinator keeps your settings.
-        let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &on, None).unwrap();
+        let f = write_slot_files(&dir, 0, "lbl", Path::new("/o"), &on, None, None).unwrap();
         assert!(json(&f.settings).get("sandbox").is_none());
     }
 
@@ -1038,18 +1075,26 @@ mod tests {
             ..RoleDirs::default()
         };
         let deny = |slot| {
-            let f = write_slot_files(&dir, slot, "api", Path::new("/o"), &on, None).unwrap();
+            let f = write_slot_files(&dir, slot, "api", Path::new("/o"), &on, None, None).unwrap();
             json(&f.settings)["permissions"]["denyInsteadOfPrompting"] == true
         };
         assert!(deny(5));
         assert!(!deny(0), "the coordinator still asks");
-        let f =
-            write_slot_files(&dir, 5, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            5,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(json(&f.settings)["permissions"]
             .get("denyInsteadOfPrompting")
             .is_none());
         // Overseer's own tools stay allowed beside it.
-        let f = write_slot_files(&dir, 5, "api", Path::new("/o"), &on, None).unwrap();
+        let f = write_slot_files(&dir, 5, "api", Path::new("/o"), &on, None, None).unwrap();
         assert!(json(&f.settings)["permissions"]["allow"].is_array());
     }
 
@@ -1096,7 +1141,7 @@ mod tests {
     fn settings_file_has_fifteen_hooks() {
         let dir = temp("settings");
         let bin = Path::new("/Applications/My App/overseer");
-        let f = write_slot_files(&dir, 3, "api", bin, &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(&dir, 3, "api", bin, &RoleDirs::default(), None, None).unwrap();
         let v = json(&f.settings);
         let hooks = v["hooks"].as_object().unwrap();
         assert_eq!(hooks.len(), 15);
@@ -1149,8 +1194,16 @@ mod tests {
     #[test]
     fn permission_request_hook_is_registered_for_all_tools() {
         let dir = temp("permreq");
-        let f =
-            write_slot_files(&dir, 1, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            1,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let entry = &json(&f.settings)["hooks"]["PermissionRequest"][0];
         assert_eq!(entry["matcher"], "*");
         assert_eq!(entry["hooks"][0]["timeout"], 2);
@@ -1159,8 +1212,16 @@ mod tests {
     #[test]
     fn ask_user_question_has_a_pre_tool_use_entry_that_fails_open() {
         let dir = temp("askq");
-        let f =
-            write_slot_files(&dir, 1, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            1,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let entries = json(&f.settings)["hooks"]["PreToolUse"].clone();
         let ask = entries
             .as_array()
@@ -1178,8 +1239,16 @@ mod tests {
     #[test]
     fn only_the_guard_blocks_when_its_hook_fails() {
         let dir = temp("onfail");
-        let f =
-            write_slot_files(&dir, 1, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            1,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let v = json(&f.settings);
         let mut blocking = Vec::new();
         for (event, entries) in v["hooks"].as_object().unwrap() {
@@ -1209,8 +1278,16 @@ mod tests {
     #[test]
     fn a_worker_guard_covers_the_outward_tools() {
         let dir = temp("outward-guard");
-        let f =
-            write_slot_files(&dir, 3, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            3,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let guard = &json(&f.settings)["hooks"]["PreToolUse"][0];
         assert_eq!(
             guard["matcher"],
@@ -1224,6 +1301,7 @@ mod tests {
             Path::new("/o"),
             &RoleDirs::default(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1235,7 +1313,7 @@ mod tests {
             outward_actions: vec!["Bash(bb pr merge*)".into()],
             ..RoleDirs::default()
         };
-        let f = write_slot_files(&dir, 4, "api", Path::new("/o"), &bash_only, None).unwrap();
+        let f = write_slot_files(&dir, 4, "api", Path::new("/o"), &bash_only, None, None).unwrap();
         assert_eq!(
             json(&f.settings)["hooks"]["PreToolUse"][0]["matcher"],
             GUARDED_TOOLS
@@ -1253,6 +1331,7 @@ mod tests {
                 Path::new("/o"),
                 &RoleDirs::default(),
                 None,
+                None,
             )
             .unwrap();
         }
@@ -1268,8 +1347,16 @@ mod tests {
     #[test]
     fn post_tool_use_failure_observes_every_tool() {
         let dir = temp("ptuf");
-        let f =
-            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            2,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let entry = &json(&f.settings)["hooks"]["PostToolUseFailure"][0];
         assert_eq!(entry["matcher"], "*");
         assert_eq!(entry["hooks"][0]["timeout"], 2);
@@ -1286,20 +1373,37 @@ mod tests {
             Path::new("/o"),
             &RoleDirs::default(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(json(&f.settings)["crossSessionInbound"], "accept");
         // A worker refuses them, never holds them behind a dialog (#220).
-        let f =
-            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            2,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(json(&f.settings)["crossSessionInbound"], "refuse");
     }
 
     #[test]
     fn settings_allow_the_overseer_tools() {
         let dir = temp("allow");
-        let f =
-            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            2,
+            "api",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         let v = json(&f.settings);
         assert_eq!(
             v["permissions"]["allow"],
@@ -1331,7 +1435,7 @@ mod tests {
     fn mcp_file_names_the_slot() {
         let dir = temp("mcp");
         let bin = Path::new("/Applications/My App/overseer");
-        let f = write_slot_files(&dir, 4, "api", bin, &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(&dir, 4, "api", bin, &RoleDirs::default(), None, None).unwrap();
         assert!(f.mcp.ends_with("slots/S4/mcp.json"));
         assert_eq!(
             json(&f.mcp),
@@ -1364,7 +1468,16 @@ mod tests {
     #[test]
     fn edited_role_template_is_kept() {
         let dir = temp("template");
-        write_slot_files(&dir, 1, "a", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        write_slot_files(
+            &dir,
+            1,
+            "a",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         std::fs::write(
             dir.join("roles/worker.md"),
             "mine {slot} {label} {overseer}",
@@ -1376,6 +1489,7 @@ mod tests {
             "{slot}",
             Path::new("/o"),
             &RoleDirs::default(),
+            None,
             None,
         )
         .unwrap();
@@ -1579,11 +1693,28 @@ mod tests {
     #[test]
     fn edited_template_is_not_overwritten() {
         let dir = temp("keep");
-        write_slot_files(&dir, 0, "a", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        write_slot_files(
+            &dir,
+            0,
+            "a",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         std::fs::write(dir.join("roles/coordinator.md"), "my coordinator").unwrap();
         std::fs::write(dir.join("roles/kickoff.md"), "my kickoff").unwrap();
-        let f =
-            write_slot_files(&dir, 0, "a", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            0,
+            "a",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(f.role).unwrap(), "my coordinator");
         assert_eq!(kickoff_prompt(&dir).unwrap(), "my kickoff");
     }
@@ -1593,13 +1724,13 @@ mod tests {
         let dir = temp("which");
         let o = Path::new("/Apps/overseer");
         let c = std::fs::read_to_string(
-            write_slot_files(&dir, 0, "", o, &RoleDirs::default(), None)
+            write_slot_files(&dir, 0, "", o, &RoleDirs::default(), None, None)
                 .unwrap()
                 .role,
         )
         .unwrap();
         let w = std::fs::read_to_string(
-            write_slot_files(&dir, 4, "x", o, &RoleDirs::default(), None)
+            write_slot_files(&dir, 4, "x", o, &RoleDirs::default(), None, None)
                 .unwrap()
                 .role,
         )
@@ -1613,7 +1744,7 @@ mod tests {
     fn overseer_path_with_a_space_is_quoted() {
         let dir = temp("space");
         let o = Path::new("/Applications/My App/overseer");
-        let f = write_slot_files(&dir, 1, "", o, &RoleDirs::default(), None).unwrap();
+        let f = write_slot_files(&dir, 1, "", o, &RoleDirs::default(), None, None).unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         assert!(
             role.contains("\"/Applications/My App/overseer\" ctl items"),
@@ -1631,6 +1762,7 @@ mod tests {
             Path::new("/Apps/overseer"),
             &RoleDirs::default(),
             None,
+            None,
         )
         .unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
@@ -1646,7 +1778,16 @@ mod tests {
             beads: PathBuf::from("/tmp/demo-beads"),
             ..RoleDirs::default()
         };
-        let f = write_slot_files(&dir, 0, "lbl", Path::new("/Apps/overseer"), &dirs, None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            0,
+            "lbl",
+            Path::new("/Apps/overseer"),
+            &dirs,
+            None,
+            None,
+        )
+        .unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         assert!(
             role.contains("Your working folder is /tmp/demo-brain."),
@@ -1671,7 +1812,8 @@ mod tests {
             ..brain_dirs(true)
         };
         for slot in [0, 2] {
-            let f = write_slot_files(&dir, slot, "x", Path::new("/o"), &dirs, Some(NOTE)).unwrap();
+            let f = write_slot_files(&dir, slot, "x", Path::new("/o"), &dirs, Some(NOTE), None)
+                .unwrap();
             let role = std::fs::read_to_string(f.role).unwrap();
             assert!(
                 !role.contains("Jonathan") && !role.contains("{user}"),
@@ -1684,10 +1826,10 @@ mod tests {
             user: String::new(),
             ..RoleDirs::default()
         };
-        let f = write_slot_files(&dir, 0, "x", Path::new("/o"), &nameless, None).unwrap();
+        let f = write_slot_files(&dir, 0, "x", Path::new("/o"), &nameless, None, None).unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         assert!(role.contains("you runs up to six"), "{role}");
-        let f = write_slot_files(&dir, 0, "x", Path::new("/o"), &dirs, None).unwrap();
+        let f = write_slot_files(&dir, 0, "x", Path::new("/o"), &dirs, None, None).unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         assert!(role.contains("once Demo approves"), "{role}");
         assert!(role.contains("Notes rules."), "{role}");
@@ -1701,7 +1843,7 @@ mod tests {
         );
         // The tool names are unchanged.
         assert!(role.contains("`commit_2ndbrain`"), "{role}");
-        let f = write_slot_files(&dir, 3, "x", Path::new("/o"), &dirs, Some(NOTE)).unwrap();
+        let f = write_slot_files(&dir, 3, "x", Path::new("/o"), &dirs, Some(NOTE), None).unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         assert!(role.contains("ask Demo."), "{role}");
     }
@@ -1718,7 +1860,16 @@ mod tests {
         let roles = dir.join("roles");
         std::fs::create_dir_all(&roles).unwrap();
         std::fs::write(roles.join("assignment.md"), old).unwrap();
-        write_slot_files(&dir, 1, "x", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        write_slot_files(
+            &dir,
+            1,
+            "x",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(roles.join("assignment.md")).unwrap(),
             ASSIGNMENT
@@ -1734,12 +1885,30 @@ mod tests {
         std::fs::create_dir_all(&roles).unwrap();
         std::fs::write(roles.join("worker.md"), BEFORE_USER_WORKER).unwrap();
         std::fs::write(roles.join("coordinator.md"), BEFORE_USER_COORDINATOR).unwrap();
-        write_slot_files(&dir, 1, "x", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        write_slot_files(
+            &dir,
+            1,
+            "x",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(roles.join("worker.md")).unwrap(),
             WORKER_ROLE
         );
-        write_slot_files(&dir, 0, "x", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        write_slot_files(
+            &dir,
+            0,
+            "x",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(roles.join("coordinator.md")).unwrap(),
             COORDINATOR_ROLE
@@ -1767,6 +1936,7 @@ mod tests {
             Path::new("/Apps/overseer"),
             &RoleDirs::default(),
             None,
+            None,
         )
         .unwrap();
         write_slot_files(
@@ -1775,6 +1945,7 @@ mod tests {
             "lbl",
             Path::new("/Apps/overseer"),
             &RoleDirs::default(),
+            None,
             None,
         )
         .unwrap();
@@ -1799,6 +1970,7 @@ mod tests {
             "lbl",
             Path::new("/Apps/overseer"),
             &RoleDirs::default(),
+            None,
             None,
         )
         .unwrap();
@@ -2090,6 +2262,7 @@ mod tests {
                 Path::new("/o"),
                 &RoleDirs::default(),
                 None,
+                None,
             )
             .unwrap();
         }
@@ -2105,7 +2278,16 @@ mod tests {
         // An edited phase 4 file is kept and the new default lands beside it.
         let edited = format!("{PHASE_4_WORKER}\nMy own rule.\n");
         std::fs::write(roles.join("worker.md"), &edited).unwrap();
-        write_slot_files(&dir, 1, "lbl", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        write_slot_files(
+            &dir,
+            1,
+            "lbl",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(roles.join("worker.md")).unwrap(),
             edited
@@ -2144,6 +2326,7 @@ mod tests {
             Path::new("/o"),
             &brain_dirs(true),
             Some(NOTE),
+            None,
         )
         .unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
@@ -2172,6 +2355,7 @@ mod tests {
             Path::new("/o"),
             &brain_dirs(false),
             None,
+            None,
         )
         .unwrap();
         let off = std::fs::read_to_string(f.role).unwrap();
@@ -2192,13 +2376,64 @@ mod tests {
     #[test]
     fn no_note_leaves_the_session_note_line_out() {
         let dir = temp("nonote");
-        let f = write_slot_files(&dir, 3, "x", Path::new("/o"), &brain_dirs(true), None).unwrap();
+        let f =
+            write_slot_files(&dir, 3, "x", Path::new("/o"), &brain_dirs(true), None, None).unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         assert!(
             !role.contains("Your session note") && !role.contains("{session_note}"),
             "{role}"
         );
         assert!(role.contains("`commit_2ndbrain`"), "{role}");
+    }
+
+    #[test]
+    fn worker_role_asks_for_a_journal_entry_and_names_the_transcript() {
+        let dir = temp("transcript-role");
+        let rel = "Sessions/2026-12-10-s3-x-transcript.md";
+        let f = write_slot_files(
+            &dir,
+            3,
+            "x",
+            Path::new("/o"),
+            &brain_dirs(true),
+            Some(NOTE),
+            Some(rel),
+        )
+        .unwrap();
+        let role = std::fs::read_to_string(f.role).unwrap();
+        assert!(
+            role.contains("detailed entry to the journal with `append_journal`"),
+            "{role}"
+        );
+        assert!(
+            role.contains("why (each decision and its reason)"),
+            "{role}"
+        );
+        assert!(
+            role.contains(&format!(
+                "whole transcript as /tmp/demo-brain/{rel} (with -part2"
+            )),
+            "{role}"
+        );
+        assert!(!role.contains('\u{2014}'), "no em dashes");
+        // With no transcript named, its line goes but the journal one stays.
+        let f = write_slot_files(
+            &dir,
+            3,
+            "x",
+            Path::new("/o"),
+            &brain_dirs(true),
+            Some(NOTE),
+            None,
+        )
+        .unwrap();
+        let role = std::fs::read_to_string(f.role).unwrap();
+        assert!(!role.contains("{session_transcript}"), "{role}");
+        assert!(!role.contains("whole transcript as"), "{role}");
+        assert!(
+            role.contains("`append_journal` (section Work Log)"),
+            "{role}"
+        );
     }
 
     #[test]
@@ -2211,8 +2446,16 @@ mod tests {
     #[test]
     fn coordinator_role_gets_the_shared_file_rules_only() {
         let dir = temp("coordbrain");
-        let f =
-            write_slot_files(&dir, 0, "x", Path::new("/o"), &brain_dirs(true), Some(NOTE)).unwrap();
+        let f = write_slot_files(
+            &dir,
+            0,
+            "x",
+            Path::new("/o"),
+            &brain_dirs(true),
+            Some(NOTE),
+            None,
+        )
+        .unwrap();
         let role = std::fs::read_to_string(f.role).unwrap();
         for t in ["commit_2ndbrain", "append_journal", "edit_shared_file"] {
             assert!(role.contains(&format!("`{t}`")), "{t}: {role}");
@@ -2221,7 +2464,16 @@ mod tests {
         assert!(!role.contains("session note"), "{role}");
         assert!(!role.contains("{brain_rules}"), "{role}");
         assert!(!role.contains('\u{2014}'), "no em dashes");
-        let f = write_slot_files(&dir, 0, "x", Path::new("/o"), &brain_dirs(false), None).unwrap();
+        let f = write_slot_files(
+            &dir,
+            0,
+            "x",
+            Path::new("/o"),
+            &brain_dirs(false),
+            None,
+            None,
+        )
+        .unwrap();
         let off = std::fs::read_to_string(f.role).unwrap();
         assert!(
             !off.contains("append_journal") && !off.contains("{brain_rules}"),
@@ -2238,7 +2490,8 @@ mod tests {
                 twg: true,
                 ..brain_dirs(true)
             };
-            let f = write_slot_files(&dir, slot, "lbl", Path::new("/o"), &on, Some(NOTE)).unwrap();
+            let f = write_slot_files(&dir, slot, "lbl", Path::new("/o"), &on, Some(NOTE), None)
+                .unwrap();
             let role = std::fs::read_to_string(f.role).unwrap();
             assert!(role.contains("Teamwork Graph CLI, `twg`"), "{role}");
             assert!(role.contains("Rovo credits"), "{role}");
@@ -2252,6 +2505,7 @@ mod tests {
                 Path::new("/o"),
                 &brain_dirs(true),
                 Some(NOTE),
+                None,
             )
             .unwrap();
             let role = std::fs::read_to_string(f.role).unwrap();

@@ -22,6 +22,7 @@ pub mod reentry;
 pub mod relay;
 pub mod ring;
 pub mod server;
+pub mod session_archive;
 pub mod session_logs;
 pub mod settings;
 pub mod slot;

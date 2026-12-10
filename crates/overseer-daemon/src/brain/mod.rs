@@ -76,6 +76,12 @@ fn deny_owned(rel: &str, slot: SlotId, what: &str, user: &str) -> String {
 /// it is, so a restart before the drain still runs it.
 const BD_PENDING: &str = "bd_pending";
 
+/// The `brain_runs` row that holds when slot `slot` last added a journal
+/// entry, and to which journal file.
+fn journal_kind(slot: SlotId) -> String {
+    format!("journal:S{slot}")
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -709,8 +715,56 @@ impl BrainService {
                 return err(format!("cannot write {rel}: {e}"));
             }
         }
+        // The journal text does not say which slot wrote an entry, so the
+        // session-end check reads when each slot last added one from here.
+        if let Sender::Slot { slot } = from {
+            if let Err(e) = self
+                .ledger
+                .set_brain_run(&journal_kind(slot), now, true, &rel)
+            {
+                tracing::warn!("S{slot} journal entry not recorded: {e:#}");
+            }
+        }
         let message = format!("{}journal, {section}", prefix(from));
         self.enqueue(from, vec![rel], message).await
+    }
+
+    /// When slot `slot` last added a journal entry with `append_journal`.
+    pub fn journal_written_at(&self, slot: SlotId) -> Option<i64> {
+        match self.ledger.brain_run(&journal_kind(slot)) {
+            Ok(found) => found.map(|(at, _, _)| at),
+            Err(e) => {
+                tracing::warn!("S{slot} journal record not read: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// Writes the new vault file `rel` and commits it as Overseer. Fails,
+    /// writing nothing, when the file is already there.
+    pub async fn add_file(&self, rel: &str, text: &str, message: &str) -> Response {
+        let err = |message: String| Response::Error { message };
+        let rel = match vault_rel(&self.cfg.brain, None, Path::new(rel), &self.opts.home) {
+            Ok(r) => r,
+            Err(e) => return err(e),
+        };
+        let abs = self.cfg.brain.join(&rel);
+        {
+            let _g = self.files.lock(&canon(&abs)).await;
+            if abs.exists() {
+                return err(format!("{rel} is already there"));
+            }
+            if let Some(dir) = abs.parent() {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    return err(format!("cannot create the folder for {rel}: {e}"));
+                }
+            }
+            if let Err(e) = shared::write_atomic(&abs, text) {
+                return err(format!("cannot write {rel}: {e}"));
+            }
+        }
+        self.enqueue(Sender::Overseer, vec![rel], message.to_string())
+            .await
     }
 
     /// Appends `line` to the vault file `rel` and commits it as Overseer:

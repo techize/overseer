@@ -367,7 +367,8 @@ fn fill(pattern: &str, d: &LocalDate, slot: SlotId) -> String {
 }
 
 /// The files `patterns` (vault-relative globs) match for day `d` and
-/// `slot`, each once, in the order found.
+/// `slot`, each once, in the order found. A transcript Overseer saved is
+/// not a log, though the same patterns may match it.
 fn matching(
     brain: &Path,
     home: &Path,
@@ -378,7 +379,7 @@ fn matching(
     let mut found: Vec<PathBuf> = Vec::new();
     for p in patterns {
         for path in glob(&fill(p, d, slot), brain, home) {
-            if !found.contains(&path) {
+            if !found.contains(&path) && !crate::session_archive::is_transcript_file(&path) {
                 found.push(path);
             }
         }
@@ -788,5 +789,36 @@ mod tests {
                 ranges: vec![(9 * 60, Some(10 * 60))],
             }]
         );
+    }
+
+    #[test]
+    fn a_saved_transcript_is_not_a_log() {
+        let brain = tempfile::tempdir().unwrap();
+        let now = 1_795_000_000;
+        let d = local_date(now);
+        let dir = brain.path().join("Sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{}-s1-demo.md", ymd(&d))),
+            "**Time**: 09:00 - 10:00\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{}-s1-demo-transcript.md", ymd(&d))),
+            "---\ntype: session-transcript\nslot: S1\n---\n\n**Time**: 01:00\n",
+        )
+        .unwrap();
+        let patterns = ["Sessions/{yyyy}-{mm}-{dd}-{slot}-*.md".to_string()];
+        let found = today_logs(brain.path(), brain.path(), &patterns, 1, now);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, format!("{}-s1-demo", ymd(&d)));
+        let run = Run {
+            slot: 1,
+            started: 0,
+            ended: now,
+            worked_until: None,
+        };
+        let logs = find_logs(brain.path(), brain.path(), &patterns, &run);
+        assert_eq!(logs.len(), 1, "{logs:?}");
     }
 }

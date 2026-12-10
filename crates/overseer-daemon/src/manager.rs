@@ -200,6 +200,9 @@ pub struct SlotManager {
     /// `session_note` from the config: a fresh start fixes the slot's note
     /// from it in the ledger; a resume keeps the one it had.
     session_note: Option<String>,
+    /// `session_transcript` from the config: the role names the file the
+    /// session's transcript is saved to when it ends.
+    session_transcript: Option<String>,
     /// `--permission-mode` for Claude sessions; empty passes none.
     permission_mode: String,
     /// The daemon's telemetry receiver port: Claude slots send their
@@ -376,6 +379,7 @@ impl SlotManager {
             shutting_down: Default::default(),
             restored: Default::default(),
             session_note: None,
+            session_transcript: None,
             permission_mode: String::new(),
             telemetry: None,
             holder: None,
@@ -719,6 +723,13 @@ impl SlotManager {
         self
     }
 
+    /// Names, in each session's role, the file its transcript is saved to
+    /// when it ends, from `template` (vault-relative); empty names none.
+    pub fn with_session_transcript(mut self, template: String) -> Self {
+        self.session_transcript = Some(template).filter(|t| !t.trim().is_empty());
+        self
+    }
+
     /// Starts every Claude session from now on in `mode`; empty passes no
     /// `--permission-mode`.
     pub fn with_permission_mode(mut self, mode: String) -> Self {
@@ -907,6 +918,13 @@ impl SlotManager {
                 .map(|t| crate::brain::paths::fill_template(t, start_time, id, &label)),
             _ => None,
         };
+        // The transcript is named for this run's start, as the ledger's
+        // start time is what the daemon fills it from when the session ends.
+        let transcript = self
+            .session_transcript
+            .as_ref()
+            .filter(|_| note.is_some())
+            .map(|t| crate::brain::paths::fill_template(t, start_time, id, &label));
         // Claude gets Overseer's hooks, role prompt and a session id of our
         // choosing; anything else runs as given and has no session id.
         let mut session_id = String::new();
@@ -933,6 +951,7 @@ impl SlotManager {
                 &launch.hook_program,
                 &dirs,
                 note.as_deref(),
+                transcript.as_deref(),
             )
             .map_err(|e| format!("cannot write {} launch files: {e}", slot_name(id)))?;
             let how = match &resume {
