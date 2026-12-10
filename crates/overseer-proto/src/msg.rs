@@ -1832,6 +1832,20 @@ pub struct Ask {
     pub round_at: i64,
 }
 
+/// The kickoff steps by name (#244), step 1 first.
+pub const STEP_NAMES: [&str; 10] = [
+    "ownership",
+    "context",
+    "prep",
+    "done checks",
+    "outward actions",
+    "targets",
+    "scope",
+    "go",
+    "in progress",
+    "worktree",
+];
+
 /// A kickoff step's state, as the slot reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

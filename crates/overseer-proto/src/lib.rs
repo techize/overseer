@@ -32,6 +32,6 @@ pub use msg::{
     ReportKind, Request, Response, SelfReport, Sender, SideRemark, SlotCoord, SlotId, SlotInfo,
     SlotState, SourceStatus, Span, SpanKind, SprintDay, Stage, Stamped, StartDraft, StepState,
     Summary, TicketMinutes, TicketUsage, TokenKind, Wait, WorkItem, WorkView, WriteCheck,
-    CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF, UNKNOWN_STATUS,
+    CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF, STEP_NAMES, UNKNOWN_STATUS,
 };
 pub use usage::{Limit, Usage};

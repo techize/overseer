@@ -81,18 +81,7 @@ pub fn steer_relay(key: &str, text: &str) -> String {
 }
 
 /// The kickoff steps by number (index 0 is step 1).
-pub const STEP_NAMES: [&str; 10] = [
-    "ownership",
-    "context",
-    "prep",
-    "done checks",
-    "outward actions",
-    "targets",
-    "scope",
-    "go",
-    "in progress",
-    "worktree",
-];
+pub use overseer_proto::msg::STEP_NAMES;
 
 /// The name of kickoff step `step` (1 to 10), or `step N` outside that.
 pub fn step_name(step: u8) -> String {

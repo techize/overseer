@@ -9,11 +9,15 @@ use std::collections::HashSet;
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight, Keystroke, Window};
 use overseer_proto::{
-    age_text, slot_name, Approval, ApprovalDecision, CoordView, LockView, RelayState, Request,
+    age_text, slot_name, Approval, ApprovalDecision, CoordView, KickoffDecision, LockView,
+    RelayState, Request, SlotId,
 };
 
 use crate::app::{colors, OverseerApp};
 use crate::start_dialog::{edit_key, DialogKey, TextField};
+
+/// The approval kind of a kickoff's In Progress move.
+pub const KICKOFF_KIND: &str = "kickoff";
 
 /// Lines of a draft shown before it is opened.
 pub const PREVIEW_LINES: usize = 3;
@@ -77,10 +81,11 @@ pub fn preview(draft: &str) -> (String, bool) {
 /// (`sent`) that the daemon has not taken off yet; those in `open` show
 /// their whole draft.
 pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64) -> Vec<Row> {
+    // A kickoff's In Progress move shows on its kickoff card (#244).
     let mut list: Vec<&Approval> = view
         .approvals
         .iter()
-        .filter(|a| !sent.contains(&a.id))
+        .filter(|a| !sent.contains(&a.id) && a.kind != KICKOFF_KIND)
         .collect();
     list.sort_by_key(|a| (a.at, a.id));
     list.into_iter()
@@ -149,6 +154,8 @@ pub fn decide(id: i64, decision: ApprovalDecision) -> Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalEdit {
     pub id: i64,
+    /// The slot whose kickoff comment this is: Send says go with it.
+    pub kickoff: Option<SlotId>,
     pub field: TextField,
     /// Why Send was refused, shown under the box.
     pub error: Option<String>,
@@ -169,6 +176,7 @@ impl ApprovalEdit {
     pub fn new(a: &Approval) -> Self {
         ApprovalEdit {
             id: a.id,
+            kickoff: (a.kind == KICKOFF_KIND).then_some(a.slot),
             field: TextField::new(&a.draft),
             error: None,
         }
@@ -214,12 +222,13 @@ impl ApprovalEdit {
         if text.is_empty() {
             return Err("The text is empty; use Skip to say no".into());
         }
-        Ok(decide(
-            self.id,
-            ApprovalDecision::Edit {
-                text: text.to_string(),
-            },
-        ))
+        let text = text.to_string();
+        Ok(match self.kickoff {
+            Some(slot) => {
+                crate::s0_view::decide_kickoff(slot, KickoffDecision::EditComment { text })
+            }
+            None => decide(self.id, ApprovalDecision::Edit { text }),
+        })
     }
 }
 
@@ -228,7 +237,11 @@ pub fn edit_still_pending(edit: &ApprovalEdit, view: &CoordView) -> bool {
     view.approvals.iter().any(|a| a.id == edit.id)
 }
 
-fn button(id: (&'static str, usize), label: &'static str, tone: u32) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn button(
+    id: (&'static str, usize),
+    label: &'static str,
+    tone: u32,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()
@@ -296,9 +309,17 @@ impl OverseerApp {
         match edit.request() {
             Ok(req) => {
                 let id = edit.id;
+                let kickoff = edit.kickoff;
                 self.close_approval_edit(window, cx);
                 self.status = None;
-                self.approvals_sent.insert(id);
+                match kickoff {
+                    Some(slot) => {
+                        self.kickoffs_sent.insert(slot);
+                    }
+                    None => {
+                        self.approvals_sent.insert(id);
+                    }
+                }
                 self.send(req, cx);
             }
             Err(why) => edit.error = Some(why),
@@ -338,15 +359,38 @@ impl OverseerApp {
     ) -> Option<impl IntoElement> {
         let rows = rows(&self.coord, &self.approval_open, &self.approvals_sent, now);
         let queued = queued(&self.locks, now);
-        if rows.is_empty() && queued.is_empty() {
+        // S0's part (#244): asks sent on to you, kickoff cards, the log.
+        let escalations = crate::s0_view::escalation_rows(&self.coord, &self.asks_sent, now);
+        let cards = crate::s0_view::kickoff_cards(
+            &self.coord,
+            &self.locks,
+            &self.kickoff_open,
+            &self.kickoffs_sent,
+            now,
+        );
+        let log = crate::s0_view::log_lines(
+            &self.coord,
+            &crate::s0_view::live_slots(&self.slots),
+            overseer_proto::build::local_hhmm,
+        );
+        if rows.is_empty()
+            && queued.is_empty()
+            && escalations.is_empty()
+            && cards.is_empty()
+            && log.is_empty()
+        {
             return None;
         }
+        let waiting = rows.len() + escalations.len() + cards.len();
         let header = div()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(colors::ORANGE))
-            .child(format!("WAITING FOR YOUR APPROVAL \u{b7} {}", rows.len()));
-        let rows_left = !rows.is_empty();
+            .child(format!("WAITING FOR YOUR APPROVAL \u{b7} {waiting}"));
+        let rows_left = waiting > 0;
+        let escalations = self.render_escalations(escalations, cx);
+        let cards = self.render_kickoff_cards(cards, cx);
+        let log = self.render_s0_log(log, cx);
         let lines: Vec<_> = rows
             .into_iter()
             .enumerate()
@@ -464,6 +508,8 @@ impl OverseerApp {
                     colors::BORDER
                 }))
                 .child(header)
+                .children(escalations)
+                .children(cards)
                 .children(lines)
                 .children(queued.into_iter().map(|q| {
                     div()
@@ -471,11 +517,16 @@ impl OverseerApp {
                         .text_color(rgb(colors::TEXT_DIM))
                         .whitespace_normal()
                         .child(q)
-                })),
+                }))
+                .children(log),
         )
     }
 
-    fn render_approval_edit(&self, edit: &ApprovalEdit, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn render_approval_edit(
+        &self,
+        edit: &ApprovalEdit,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let focused = self.approval_focus.clone();
         div()
             .flex()
@@ -776,5 +827,28 @@ mod tests {
         let e = ApprovalEdit::new(&a);
         assert!(edit_still_pending(&e, &view(vec![a])));
         assert!(!edit_still_pending(&e, &view(vec![])));
+    }
+
+    #[test]
+    fn a_kickoff_move_shows_on_its_card_and_its_edit_says_go() {
+        let a = approval(9, 3, 0, KICKOFF_KIND, "Picked up.");
+        let v = view(vec![a.clone(), approval(2, 4, 0, "", "Fixed.")]);
+        let ids: Vec<_> = rows(&v, &HashSet::new(), &HashSet::new(), 0)
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, [2]);
+        let mut e = ApprovalEdit::new(&a);
+        assert_eq!(e.kickoff, Some(3));
+        e.insert(" Thanks.");
+        assert_eq!(
+            e.request(),
+            Ok(Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::EditComment {
+                    text: "Picked up. Thanks.".into()
+                }
+            })
+        );
     }
 }
