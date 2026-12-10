@@ -5159,6 +5159,23 @@ impl Client {
             title: title.into(),
             kind: String::new(),
             draft: draft.into(),
+            target: String::new(),
+            notify: String::new(),
+            commands: vec![],
+        })
+        .await
+    }
+
+    /// `ask_approval` for an outward action: a Jira comment on DEMO-12.
+    async fn ask_outward(&mut self, slot: u8, draft: &str, command: &str) -> Response {
+        self.request(Request::RequestApproval {
+            slot,
+            title: "Comment on DEMO-12".into(),
+            kind: "comment".into(),
+            draft: draft.into(),
+            target: "DEMO-12 comment".into(),
+            notify: "watchers of DEMO-12".into(),
+            commands: vec![command.into()],
         })
         .await
     }
@@ -5230,6 +5247,114 @@ async fn approvals_show_on_the_board_and_each_answer_reaches_its_slot() {
     assert!(is_error(&resp, "no approval #1 is waiting"), "{resp:?}");
     let resp = c.decide(42, ApprovalDecision::Approve).await;
     assert!(is_error(&resp, "no approval #42 is waiting"), "{resp:?}");
+}
+
+const COMMENT_CMD: &str = "acli jira workitem comment create --key DEMO-12 --body-file {text_file}";
+
+#[tokio::test]
+async fn approved_commands_come_back_filled() {
+    let s3 = box_stub("approval-filled-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    assert!(matches!(
+        c.ask_outward(3, "Fixed.", COMMENT_CMD).await,
+        Response::Text { .. }
+    ));
+    let pending = c.coord().await.approvals;
+    assert_eq!(pending[0].target, "DEMO-12 comment");
+    assert_eq!(pending[0].notify, "watchers of DEMO-12");
+    assert_eq!(pending[0].commands, [COMMENT_CMD]);
+    assert_eq!(c.decide(1, ApprovalDecision::Approve).await, Response::Ok);
+    let got = s3.read_until("Run exactly this, once:").await;
+    assert!(got.contains("--body-file '"), "{got:?}");
+    assert!(got.contains("approvals/1.txt'"), "{got:?}");
+}
+
+/// The not-approved refusal the guard gives an outward action (#242).
+const NOT_APPROVED_START: &str = "This is an outward action. Put it on the board";
+
+impl Client {
+    async fn permission(&mut self, slot: u8, command: &str) -> bool {
+        let req = Request::AnswerPermission {
+            slot,
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": command}),
+            cwd: Some(PathBuf::from("/tmp")),
+        };
+        match self.request(req).await {
+            Response::Permission { allow } => allow,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The approved command the relay to `slot` names, once it is typed in.
+    async fn delivered_command(&mut self, slot: u8) -> String {
+        let v = self
+            .locks_until(|v| {
+                v.relays.iter().any(|r| {
+                    r.to == slot && r.delivered_at.is_some() && r.text.contains("Run exactly")
+                })
+            })
+            .await;
+        let relay = v
+            .relays
+            .iter()
+            .find(|r| r.to == slot && r.text.contains("Run exactly"))
+            .unwrap();
+        relay.text.lines().last().unwrap().to_string()
+    }
+}
+
+#[tokio::test]
+async fn approve_check_and_permission_through_the_socket() {
+    let s3 = box_stub("approval-pass-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    c.ask_outward(3, "Fixed.", COMMENT_CMD).await;
+    assert_eq!(c.decide(1, ApprovalDecision::Approve).await, Response::Ok);
+    let command = c.delivered_command(3).await;
+    assert!(command.ends_with("approvals/1.txt'"), "{command}");
+    assert_eq!(c.check(3, "tu-1", &command).await, None);
+    assert!(c.permission(3, &command).await);
+    c.hook(post_tool_use(3, "tu-1")).await;
+    let deny = c.check(3, "tu-2", &command).await.unwrap();
+    assert!(deny.starts_with(NOT_APPROVED_START), "{deny}");
+    assert!(!c.permission(3, &command).await);
+    let reports = c.coord().await.reports;
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.slot == 3 && r.text == "Ran approved #1: DEMO-12 comment"),
+        "{reports:?}"
+    );
+}
+
+#[tokio::test]
+async fn unapproved_and_skipped_are_denied() {
+    let s3 = box_stub("approval-nopass-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    let raw = "acli jira workitem comment create --key DEMO-12 --body-file x";
+    let deny = c.check(3, "tu-1", raw).await.unwrap();
+    assert!(deny.starts_with(NOT_APPROVED_START), "{deny}");
+    // Reads are never touched.
+    assert_eq!(
+        c.check(3, "tu-2", "acli jira workitem view DEMO-12").await,
+        None
+    );
+    c.ask_outward(3, "Fixed.", COMMENT_CMD).await;
+    assert_eq!(c.decide(1, ApprovalDecision::Skip).await, Response::Ok);
+    let skip = "Overseer: Skipped: Comment on DEMO-12 (#1). Do not do it.";
+    s3.read_until(&pasted(skip)).await;
+    let deny = c.check(3, "tu-3", raw).await.unwrap();
+    assert!(deny.starts_with(NOT_APPROVED_START), "{deny}");
+    assert!(!c.permission(3, raw).await);
 }
 
 #[tokio::test]

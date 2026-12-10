@@ -56,6 +56,10 @@ pub struct Config {
     /// Unattended: a worker slot's call that would ask for permission is
     /// denied and the turn goes on, rather than waiting for you (#185).
     pub workers_unattended: bool,
+    /// Commands and tools that send something out, in Claude Code's rule
+    /// syntax. In worker slots they run only once approved on the board,
+    /// and then without a second prompt (#242).
+    pub outward_actions: Vec<String>,
     /// Claude slots send their cost, token and active time figures to the
     /// daemon over OpenTelemetry, kept per ticket by day (#184). Left off
     /// for a slot when you already set up telemetry of your own.
@@ -203,6 +207,7 @@ impl Default for Config {
             workers_sandbox: false,
             workers_sandbox_auto_allow: false,
             workers_unattended: false,
+            outward_actions: strings(&crate::outward::DEFAULT_OUTWARD),
             slot_telemetry: true,
             compact_warn_pct: overseer_proto::usage::DEFAULT_COMPACT_WARN_PCT,
             notes_owned: false,
@@ -789,6 +794,17 @@ mod tests {
         assert_eq!(c.pr_project, "DEMO");
         assert_eq!(c.pr_active_days, 0);
         assert_eq!(c.pr_repos_command, ["fake-bb", "{workspace}"]);
+    }
+
+    #[test]
+    fn outward_actions_default_and_load() {
+        let h = vault_home();
+        let (c, _) = Config::load(&missing(), &h.0);
+        assert_eq!(c.outward_actions, crate::outward::DEFAULT_OUTWARD);
+        let (_d, p) = write("outward_actions = [\"Bash(bb pr merge*)\"]\n");
+        let (c, err) = Config::load(&p, &h.0);
+        assert!(err.is_none());
+        assert_eq!(c.outward_actions, ["Bash(bb pr merge*)"]);
     }
 
     fn fresh_home() -> tempdir::Dir {

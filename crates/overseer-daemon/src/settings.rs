@@ -297,6 +297,15 @@ pub const CATALOGUE: &[Spec] = &[
         |c| SettingValue::Bool(c.workers_unattended),
     ),
     daemon_note(
+        "outward_actions",
+        SESSIONS,
+        SettingKind::List,
+        "Commands and tools that send something out (a Jira comment, a PR, a Slack \
+         message). In worker slots they run only after you approve them on the board, and \
+         then without a second prompt. Uses Claude Code's rule syntax.",
+        |c| list(&c.outward_actions),
+    ),
+    daemon_note(
         "slot_telemetry",
         SESSIONS,
         SettingKind::Bool,

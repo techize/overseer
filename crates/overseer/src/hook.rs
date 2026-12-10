@@ -2,13 +2,15 @@
 //!
 //! Claude runs this on every hook, so it must be fast and silent. Stdout of
 //! some hook events is fed back into the conversation, so nothing is
-//! printed, except the deny decision of `PreToolUse`. Every failure exits 0
-//! so a hook problem never disturbs a session.
+//! printed, except the deny decision of `PreToolUse` and the allow decision
+//! of a `PermissionRequest` for an approved outward action (#242). Every
+//! failure exits 0 so a hook problem never disturbs a session.
 
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use overseer_daemon::outward::{read_slot_file, Outward};
 use overseer_proto::handback;
 use overseer_proto::msg::{PromptInfo, Question};
 use overseer_proto::{
@@ -28,6 +30,12 @@ const CHECK_WITHIN: Duration = Duration::from_secs(1);
 pub const DAEMON_DOWN: &str = "Overseer's daemon is not running, so this slot's locks and \
 2ndBrain writes cannot be checked, and this call was not run. Wait for Overseer to start \
 again, then retry. Do not work around this check.";
+/// Why an outward action (#242) is refused when the daemon is there but
+/// did not answer: it could not be checked against the approvals, and an
+/// outward action never goes out unchecked.
+pub const OUTWARD_UNCHECKED: &str = "Overseer's daemon did not answer, so this outward action \
+could not be checked against your approvals and was not run. Retry in a moment. Do not ask in \
+the terminal and do not work around this check.";
 const DETAIL_MAX: usize = 80;
 /// Auto mode's reason for a refusal is kept to this many chars.
 const REASON_MAX: usize = 200;
@@ -44,6 +52,7 @@ fn kind(name: &str) -> Option<HookKind> {
         "Notification" => HookKind::Notification,
         "Stop" => HookKind::Stop,
         "PostToolUse" => HookKind::PostToolUse,
+        "PostToolUseFailure" => HookKind::PostToolUseFailure,
         "PreToolUse" => HookKind::PreToolUse,
         "PermissionRequest" => HookKind::PermissionRequest,
         "SubagentStop" => HookKind::SubagentStop,
@@ -280,8 +289,10 @@ pub fn failure_text(error: Option<&str>, details: Option<&str>) -> String {
 
 /// The check for a `PreToolUse` event, or `None` when the daemon need not
 /// be asked: a Bash command is a `CheckBash`; the file tools are a
-/// `CheckWrite` of their `file_path` (`notebook_path` for `NotebookEdit`).
-/// This is the one place that decides which tools are checked.
+/// `CheckWrite` of their `file_path` (`notebook_path` for `NotebookEdit`);
+/// an MCP tool other than Overseer's own is a `CheckTool`, which the daemon
+/// answers for outward actions (#242). This is the one place that decides
+/// which tools are checked.
 pub fn parse_pre_tool_use(
     slot_env: &str,
     stdin: &[u8],
@@ -309,6 +320,14 @@ pub fn parse_pre_tool_use(
         }
         "Edit" | "Write" | "MultiEdit" => "file_path",
         "NotebookEdit" => "notebook_path",
+        t if t.starts_with("mcp__") && !t.starts_with("mcp__overseer__") => {
+            return Some(Request::CheckTool {
+                slot,
+                tool_use_id: text("tool_use_id"),
+                input: input.clone(),
+                tool,
+            });
+        }
         _ => return None,
     };
     let path = input.get(path_key)?.as_str().filter(|p| !p.is_empty())?;
@@ -425,12 +444,168 @@ pub fn connect_failure(e: &std::io::Error) -> CheckOutcome {
 
 /// What the hook prints for a check's outcome: the daemon's deny or
 /// rewrite, a deny when no daemon is running, and nothing for a slow or
-/// confused daemon.
-pub fn outcome_json(outcome: &CheckOutcome, input: Option<&serde_json::Value>) -> Option<String> {
+/// confused daemon, unless the call is an `outward` action, which a slow
+/// or confused daemon denies too (fail closed).
+pub fn outcome_json(
+    outcome: &CheckOutcome,
+    input: Option<&serde_json::Value>,
+    outward: bool,
+) -> Option<String> {
     match outcome {
         CheckOutcome::Down => Some(deny_json(DAEMON_DOWN)),
+        CheckOutcome::NoAnswer if outward => Some(deny_json(OUTWARD_UNCHECKED)),
         CheckOutcome::NoAnswer => None,
-        CheckOutcome::Answer(a) => decision_json(a, input),
+        CheckOutcome::Answer(a) => match a.as_ref() {
+            Response::Verdict { .. } => decision_json(a, input),
+            // An older daemon's error for `CheckTool`, or any other answer.
+            _ if outward => Some(deny_json(OUTWARD_UNCHECKED)),
+            _ => None,
+        },
+    }
+}
+
+/// True when the checked call `req` is an outward action by the slot's
+/// own patterns, read without the daemon.
+pub fn is_outward(req: &Request, outward: &Outward) -> bool {
+    match req {
+        Request::CheckBash(c) => !outward
+            .bash_hits(&c.command, c.cwd.as_deref().unwrap_or(Path::new("/")))
+            .is_empty(),
+        Request::CheckTool { tool, .. } => outward.tool_matches(tool),
+        _ => false,
+    }
+}
+
+/// True when a hook's `tool_name` and `tool_input` (and `cwd`) in `json`
+/// make an outward action by `outward`.
+fn json_is_outward(json: &serde_json::Value, outward: &Outward) -> bool {
+    let Some(tool) = json.get("tool_name").and_then(|t| t.as_str()) else {
+        return false;
+    };
+    if tool == "Bash" {
+        let command = json
+            .get("tool_input")
+            .and_then(|i| i.get("command"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        let cwd = json.get("cwd").and_then(|c| c.as_str()).unwrap_or("/");
+        !outward.bash_hits(command, Path::new(cwd)).is_empty()
+    } else {
+        outward.tool_matches(tool)
+    }
+}
+
+/// The slot's outward patterns, from the file the daemon wrote at launch.
+fn slot_outward(slot_env: &str) -> Outward {
+    slot(slot_env).map_or_else(Outward::default, |s| read_slot_file(&paths::state_dir(), s))
+}
+
+/// Claude Code's `PermissionRequest` decision allowing the call without
+/// asking.
+pub fn permission_allow_json() -> String {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "allow"},
+        }
+    })
+    .to_string()
+}
+
+/// What the hook prints for the daemon's answer to `AnswerPermission`:
+/// the allow decision only for `Permission { allow: true }`, else nothing,
+/// so the user sees Claude Code's prompt as before.
+pub fn permission_json(answer: &Response) -> Option<String> {
+    matches!(answer, Response::Permission { allow: true }).then(permission_allow_json)
+}
+
+/// How long the hook waits to deliver `ev`: a call that ran or was
+/// refused uses or frees an approval pass, so for an outward call it gets
+/// the check's budget rather than the observer's.
+fn deliver_within(ev: &HookEvent, json: &serde_json::Value, outward: &Outward) -> Duration {
+    if ends_outward_call(ev, json, outward) {
+        CHECK_WITHIN
+    } else {
+        DELIVER_WITHIN
+    }
+}
+
+/// True when `ev` is the end (ran, failed or refused) of an outward call.
+fn ends_outward_call(ev: &HookEvent, json: &serde_json::Value, outward: &Outward) -> bool {
+    let ends_a_call = matches!(
+        ev.event,
+        HookKind::PostToolUse | HookKind::PostToolUseFailure | HookKind::PermissionDenied
+    );
+    ends_a_call && json_is_outward(json, outward)
+}
+
+/// How a hook event's delivery went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Delivery {
+    Delivered,
+    /// No daemon is listening.
+    Unreachable,
+    /// A daemon was reached but did not answer in time.
+    TimedOut,
+}
+
+/// True when the event is left in the spool for the next daemon: none
+/// listened, or it is an outward call's end that a slow daemon may have
+/// missed (its pass must still be used or freed).
+fn spool_after(delivery: Delivery, ends_outward: bool) -> bool {
+    match delivery {
+        Delivery::Delivered => false,
+        Delivery::Unreachable => true,
+        Delivery::TimedOut => ends_outward,
+    }
+}
+
+/// Sends `req` and waits up to `CHECK_WITHIN` for the answer.
+fn ask_daemon(rt: &tokio::runtime::Runtime, req: Request) -> CheckOutcome {
+    rt.block_on(async {
+        tokio::time::timeout(CHECK_WITHIN, async {
+            match Client::connect(paths::socket_path()).await {
+                Err(e) => connect_failure(&e),
+                Ok(client) => client
+                    .request(req)
+                    .await
+                    .map_or(CheckOutcome::NoAnswer, |a| {
+                        CheckOutcome::Answer(Box::new(a))
+                    }),
+            }
+        })
+        .await
+        .unwrap_or(CheckOutcome::NoAnswer)
+    })
+}
+
+/// For a `PermissionRequest` of an outward call: asks the daemon whether
+/// its approval pass is armed and prints the allow decision if so. Any
+/// other answer, or none in time, prints nothing.
+fn answer_permission(slot_env: &str, json: &serde_json::Value, outward: &Outward) {
+    let Some(slot) = slot(slot_env) else { return };
+    if !json_is_outward(json, outward) {
+        return;
+    }
+    let Some(tool) = json.get("tool_name").and_then(|t| t.as_str()) else {
+        return;
+    };
+    let req = Request::AnswerPermission {
+        slot,
+        tool: tool.to_string(),
+        input: json
+            .get("tool_input")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        cwd: json.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from),
+    };
+    let Some(rt) = runtime() else { return };
+    if let CheckOutcome::Answer(a) = ask_daemon(&rt, req) {
+        if let Some(out) = permission_json(&a) {
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{out}");
+            let _ = stdout.flush();
+        }
     }
 }
 
@@ -442,34 +617,27 @@ fn pre_tool_use(slot_env: &str, stdin: &[u8]) {
     let Some(check) = parse_pre_tool_use(slot_env, &stdin, |k| std::env::var(k).ok()) else {
         return;
     };
+    let outward = is_outward(&check, &slot_outward(slot_env));
     let input = serde_json::from_slice::<serde_json::Value>(&stdin)
         .ok()
         .and_then(|j| j.get("tool_input").cloned());
-    let Some(rt) = runtime() else { return };
-    let outcome = rt.block_on(async {
-        tokio::time::timeout(CHECK_WITHIN, async {
-            match Client::connect(paths::socket_path()).await {
-                Err(e) => connect_failure(&e),
-                Ok(client) => client
-                    .request(check)
-                    .await
-                    .map_or(CheckOutcome::NoAnswer, |a| {
-                        CheckOutcome::Answer(Box::new(a))
-                    }),
-            }
-        })
-        .await
-        .unwrap_or(CheckOutcome::NoAnswer)
-    });
-    if let Some(out) = outcome_json(&outcome, input.as_ref()) {
+    let Some(rt) = runtime() else {
+        // No runtime, no check: an outward action is still refused.
+        if outward {
+            println!("{}", deny_json(OUTWARD_UNCHECKED));
+        }
+        return;
+    };
+    let outcome = ask_daemon(&rt, check);
+    if let Some(out) = outcome_json(&outcome, input.as_ref(), outward) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{out}");
         let _ = stdout.flush();
     }
 }
 
-/// Runs the hook. Prints nothing (but a `PreToolUse` deny) and always
-/// returns, so the caller exits 0.
+/// Runs the hook. Prints nothing (but a `PreToolUse` deny or a
+/// `PermissionRequest` allow) and always returns, so the caller exits 0.
 pub fn run(event: &str) {
     let Ok(slot_env) = std::env::var("OVERSEER_SLOT") else {
         return;
@@ -486,9 +654,18 @@ pub fn run(event: &str) {
             return;
         }
     }
+    let json = serde_json::from_slice::<serde_json::Value>(&stdin).unwrap_or_default();
+    let outward = slot_outward(&slot_env);
+    // An approved outward action's second prompt is answered here (#242);
+    // the event is still reported below, as for every call.
+    if event == "PermissionRequest" {
+        answer_permission(&slot_env, &json, &outward);
+    }
     let Some(ev) = parse_hook(event, &slot_env, &stdin) else {
         return;
     };
+    let within = deliver_within(&ev, &json, &outward);
+    let ends_outward = ends_outward_call(&ev, &json, &outward);
     let Some(rt) = runtime() else {
         return;
     };
@@ -496,8 +673,8 @@ pub fn run(event: &str) {
     // The timeout is built inside the async block: it needs the runtime's
     // timer, which only exists once `block_on` is running.
     let mut said = None;
-    let unreachable = rt.block_on(async {
-        tokio::time::timeout(DELIVER_WITHIN, async {
+    let delivery = rt.block_on(async {
+        tokio::time::timeout(within, async {
             match Client::connect(paths::socket_path()).await {
                 Ok(client) => {
                     said = client
@@ -506,13 +683,13 @@ pub fn run(event: &str) {
                         .ok()
                         .as_ref()
                         .and_then(session_start_json);
-                    false
+                    Delivery::Delivered
                 }
-                Err(_) => true,
+                Err(_) => Delivery::Unreachable,
             }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Delivery::TimedOut)
     });
     if let Some(out) = said.filter(|_| ev.event == HookKind::SessionStart) {
         let mut stdout = std::io::stdout().lock();
@@ -520,8 +697,10 @@ pub fn run(event: &str) {
         let _ = stdout.flush();
     }
     // No daemon is listening: leave the event for the next one to apply. A
-    // daemon that answered too slowly was reached, so nothing is spooled.
-    if unreachable {
+    // daemon that answered too slowly was reached, so nothing else is
+    // spooled; an outward call's end is, as its pass depends on it (the
+    // ledger uses a pass once, so a second delivery is harmless).
+    if spool_after(delivery, ends_outward) {
         let _ = spool::append(&paths::state_dir(), &ev);
     }
 }
@@ -914,18 +1093,141 @@ mod tests {
         assert!(matches!(connect_failure(&refused), CheckOutcome::Down));
         assert!(matches!(connect_failure(&busy), CheckOutcome::NoAnswer));
         assert_eq!(
-            outcome_json(&CheckOutcome::Down, None).as_deref(),
+            outcome_json(&CheckOutcome::Down, None, false).as_deref(),
             Some(deny_json(DAEMON_DOWN).as_str())
         );
-        assert_eq!(outcome_json(&CheckOutcome::NoAnswer, None), None);
+        assert_eq!(outcome_json(&CheckOutcome::NoAnswer, None, false), None);
         let allow = Response::Verdict {
             deny: None,
             rewrite: None,
         };
         assert_eq!(
-            outcome_json(&CheckOutcome::Answer(Box::new(allow)), None),
+            outcome_json(&CheckOutcome::Answer(Box::new(allow)), None, false),
             None
         );
+    }
+
+    fn defaults() -> Outward {
+        Outward::new(&overseer_daemon::outward::DEFAULT_OUTWARD.map(String::from))
+    }
+
+    #[test]
+    fn kind_reads_post_tool_use_failure() {
+        let json = br#"{"tool_name":"Bash","tool_use_id":"tu-9","tool_input":{"command":"bb pr merge 4"}}"#;
+        let ev = parse_hook("PostToolUseFailure", "S2", json).unwrap();
+        assert_eq!(ev.event, HookKind::PostToolUseFailure);
+        assert_eq!(ev.tool_use_id.as_deref(), Some("tu-9"));
+    }
+
+    #[test]
+    fn pre_tool_use_checks_mcp_tools_but_not_overseers() {
+        let env = |_: &str| None;
+        let slack = br#"{"tool_name":"mcp__demo_slack__slack_send_message","tool_use_id":"tu-1","tool_input":{"channel_id":"C1","message":"Hi"}}"#;
+        let Some(Request::CheckTool {
+            slot,
+            tool,
+            tool_use_id,
+            input,
+        }) = parse_pre_tool_use("S3", slack, env)
+        else {
+            panic!("not a tool check");
+        };
+        assert_eq!(slot, 3);
+        assert_eq!(tool, "mcp__demo_slack__slack_send_message");
+        assert_eq!(tool_use_id.as_deref(), Some("tu-1"));
+        assert_eq!(
+            input,
+            serde_json::json!({"channel_id": "C1", "message": "Hi"})
+        );
+        let ours = br#"{"tool_name":"mcp__overseer__report_progress","tool_input":{"text":"x"}}"#;
+        assert!(parse_pre_tool_use("S3", ours, env).is_none());
+    }
+
+    #[test]
+    fn outward_calls_fail_closed() {
+        assert_eq!(
+            outcome_json(&CheckOutcome::NoAnswer, None, true),
+            Some(deny_json(OUTWARD_UNCHECKED))
+        );
+        assert_eq!(outcome_json(&CheckOutcome::NoAnswer, None, false), None);
+        for outward in [true, false] {
+            assert_eq!(
+                outcome_json(&CheckOutcome::Down, None, outward),
+                Some(deny_json(DAEMON_DOWN))
+            );
+        }
+        let old = Response::Error {
+            message: "unknown variant `CheckTool`".into(),
+        };
+        assert_eq!(
+            outcome_json(&CheckOutcome::Answer(Box::new(old.clone())), None, true),
+            Some(deny_json(OUTWARD_UNCHECKED))
+        );
+        assert_eq!(
+            outcome_json(&CheckOutcome::Answer(Box::new(old)), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn permission_allow_is_claude_codes_shape() {
+        let v: serde_json::Value = serde_json::from_str(&permission_allow_json()).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["hookEventName"],
+            "PermissionRequest"
+        );
+        assert_eq!(v["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        assert_eq!(
+            permission_json(&Response::Permission { allow: true }),
+            Some(permission_allow_json())
+        );
+        assert_eq!(
+            permission_json(&Response::Permission { allow: false }),
+            None
+        );
+        assert_eq!(permission_json(&Response::Ok), None);
+    }
+
+    #[test]
+    fn is_outward_reads_the_slot_patterns() {
+        let env = |_: &str| None;
+        let check = |cmd: &str| {
+            let json = serde_json::json!({"tool_name": "Bash", "tool_use_id": "t", "tool_input": {"command": cmd}});
+            parse_pre_tool_use("S3", json.to_string().as_bytes(), env).unwrap()
+        };
+        assert!(is_outward(&check("bb pr merge 4"), &defaults()));
+        assert!(!is_outward(&check("bb pr view 4"), &defaults()));
+        assert!(!is_outward(&check("bb pr merge 4"), &Outward::default()));
+        let slack = br#"{"tool_name":"mcp__demo_slack__slack_send_message","tool_input":{}}"#;
+        assert!(is_outward(
+            &parse_pre_tool_use("S3", slack, env).unwrap(),
+            &defaults()
+        ));
+    }
+
+    #[test]
+    fn outward_post_tool_use_waits_longer() {
+        let run = |event: &str, cmd: &str| {
+            let json = serde_json::json!({"tool_name": "Bash", "tool_use_id": "t", "cwd": "/w", "tool_input": {"command": cmd}});
+            let ev = parse_hook(event, "S3", json.to_string().as_bytes()).unwrap();
+            deliver_within(&ev, &json, &defaults())
+        };
+        // The command is past the 80 chars `detail` keeps.
+        let long = format!("cd demo-api && bb pr create --title {}", "t".repeat(100));
+        assert_eq!(run("PostToolUse", &long), CHECK_WITHIN);
+        assert_eq!(run("PostToolUseFailure", "bb pr merge 4"), CHECK_WITHIN);
+        assert_eq!(run("PermissionDenied", "bb pr merge 4"), CHECK_WITHIN);
+        assert_eq!(run("PostToolUse", "ls"), DELIVER_WITHIN);
+        assert_eq!(run("Stop", "bb pr merge 4"), DELIVER_WITHIN);
+    }
+
+    #[test]
+    fn an_outward_end_is_spooled_when_the_daemon_is_slow() {
+        assert!(spool_after(Delivery::Unreachable, false));
+        assert!(spool_after(Delivery::Unreachable, true));
+        assert!(spool_after(Delivery::TimedOut, true));
+        assert!(!spool_after(Delivery::TimedOut, false));
+        assert!(!spool_after(Delivery::Delivered, true));
     }
 
     #[test]

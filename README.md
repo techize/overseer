@@ -453,6 +453,16 @@ changed since the view read it, and says to close and reopen Settings.
 The About block shows the app's build and the running daemon's, and says when
 they differ.
 
+### Outward actions
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `outward_actions` | `Bash(acli jira workitem comment create*)`, `Bash(acli jira workitem comment update*)`, `Bash(acli jira workitem comment delete*)`, `Bash(acli jira workitem transition*)`, `Bash(acli jira workitem create*)`, `Bash(acli jira workitem edit*)`, `Bash(acli jira workitem assign*)`, `Bash(bb pr create*)`, `Bash(bb pr merge*)`, `Bash(bb pr approve*)`, `Bash(bb pr decline*)`, `mcp__*slack*__slack_send_message`, `mcp__*slack*__slack_schedule_message` | Commands and tools that send something out, in Claude Code's rule syntax: `Bash(prefix*)` matches one command of a Bash line by its start, and a tool name may use `*`. In worker slots (S1 to S6) they run only after you approve them on the board, and then without a second prompt; S0 and sessions outside Overseer are not changed. Reads such as `acli jira workitem view` are never touched. |
+
+The check keeps a cooperating slot on track; it is not a sandbox. If the
+daemon is down or does not answer, an outward action is refused rather than
+let through.
+
 ## Jira and notes keys
 
 These live in `config.toml`, and most show in Settings (Jira group, and Notes
@@ -591,9 +601,19 @@ trimming):
 - The `WAITING FOR YOUR APPROVAL` list under it shows the drafts slots
   asked you to approve with the `request_approval` tool before an
   outward-facing write (a ticket comment, a chat message, a merge, a deploy
-  step): slot, age, title and the draft (click a long one to see it all).
-  Approve, Skip, or Edit to change the text and Send it; the row leaves at
-  once and the answer is typed into that slot as a relay. Until the slot
+  step): slot, age, title, then `To:` (where it goes), `Notifies:` (who is
+  notified) and the exact commands the slot will run, with `{text}` where
+  the approved text goes, then the draft (click a long one to see it all).
+  Check the commands: they are what runs, so a wrong ticket key or an extra
+  reviewer shows there. Approve, Skip, or Edit to change the text and Send
+  it; the row leaves at once and the answer is typed into that slot as a
+  relay. An approved command then runs in that worker slot with no second
+  prompt, once, within 15 minutes of the slot reading the answer, and its
+  timeline says `Ran approved #7: DEMO-12 comment`. An outward action (see
+  `outward_actions` below) a worker runs without an approval is refused and
+  the worker is told to put it on the board. The approved text is written
+  to `approvals/<id>.txt` in the state folder, readable only by you, and
+  the command reads it from there, so your edits are what goes out. Until the slot
   takes it (a working slot gets it when its turn ends), a line under the
   list says so: `S4: Approved: ... Queued 1m: session is working`. A slot whose session ends drops its requests.
   `overseer ctl approvals` lists them, `overseer ctl approve <id>` (with

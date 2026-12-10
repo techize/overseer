@@ -36,6 +36,20 @@ pub struct Row {
     pub draft: String,
     /// More of the draft than `draft` shows; a click shows it all.
     pub more: bool,
+    /// `To: DEMO-12 comment`, where it goes (#242).
+    pub to: Option<String>,
+    /// `Notifies: watchers of DEMO-12`.
+    pub notifies: Option<String>,
+    /// The exact commands the slot will run, `{text_file}` shown as
+    /// `{text}`: what actually runs, so a wrong key or an extra reviewer
+    /// shows.
+    pub commands: Vec<String>,
+}
+
+/// `prefix` and the trimmed `text`, or `None` when it is empty.
+fn labelled(prefix: &str, text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| format!("{prefix}{text}"))
 }
 
 /// The first `PREVIEW_LINES` lines of `draft`, each cut to
@@ -88,6 +102,13 @@ pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64
                 title,
                 draft,
                 more,
+                to: labelled("To: ", &a.target),
+                notifies: labelled("Notifies: ", &a.notify),
+                commands: a
+                    .commands
+                    .iter()
+                    .map(|c| c.replace("{text_file}", "{text}"))
+                    .collect(),
             }
         })
         .collect()
@@ -375,6 +396,17 @@ impl OverseerApp {
                             },
                         )),
                     );
+                let mono = self.theme.font_family.clone();
+                let scope = div()
+                    .pl_3()
+                    .flex()
+                    .flex_col()
+                    .text_color(rgb(colors::MUTED))
+                    .children(r.to.map(|t| div().whitespace_normal().child(t)))
+                    .children(r.notifies.map(|t| div().whitespace_normal().child(t)))
+                    .children(r.commands.into_iter().map(move |c| {
+                        div().font_family(mono.clone()).whitespace_normal().child(c)
+                    }));
                 let row = div().flex().flex_col().gap_1().text_xs().child(
                     div()
                         .flex()
@@ -410,6 +442,7 @@ impl OverseerApp {
                         )
                         .child(buttons),
                 );
+                let row = row.child(scope);
                 match editing {
                     Some(edit) => row.child(self.render_approval_edit(edit, cx)),
                     None => row.child(draft),
@@ -510,6 +543,9 @@ mod tests {
             kind: kind.into(),
             draft: draft.into(),
             at,
+            target: String::new(),
+            notify: String::new(),
+            commands: vec![],
         }
     }
 
@@ -535,6 +571,44 @@ mod tests {
         assert_eq!(rows[1].title, "Comment on DEMO-2 (merge)");
         assert_eq!(rows[1].age, age_text(300));
         assert!(rows.iter().all(|r| !r.more));
+    }
+
+    #[test]
+    fn rows_show_where_it_goes_and_who_it_notifies() {
+        let a = Approval {
+            target: "DEMO-12 comment".into(),
+            notify: "watchers of DEMO-12".into(),
+            commands: vec![
+                "acli jira workitem comment create --key DEMO-12 --body-file {text_file}".into(),
+            ],
+            ..approval(1, 3, 0, "comment", "Fixed.")
+        };
+        let row = &rows(&view(vec![a]), &HashSet::new(), &HashSet::new(), 0)[0];
+        assert_eq!(row.to.as_deref(), Some("To: DEMO-12 comment"));
+        assert_eq!(
+            row.notifies.as_deref(),
+            Some("Notifies: watchers of DEMO-12")
+        );
+        assert_eq!(
+            row.commands,
+            ["acli jira workitem comment create --key DEMO-12 --body-file {text}"]
+        );
+        assert_eq!(row.draft, "Fixed.");
+    }
+
+    #[test]
+    fn an_old_approval_has_no_extra_lines() {
+        let row = &rows(
+            &view(vec![approval(1, 3, 0, "", "Fixed.\nThanks.")]),
+            &HashSet::new(),
+            &HashSet::new(),
+            0,
+        )[0];
+        assert_eq!(row.to, None);
+        assert_eq!(row.notifies, None);
+        assert!(row.commands.is_empty());
+        assert_eq!(row.draft, "Fixed.\nThanks.");
+        assert!(!row.more);
     }
 
     #[test]

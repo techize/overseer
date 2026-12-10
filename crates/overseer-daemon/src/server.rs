@@ -312,6 +312,8 @@ pub async fn run_until(
         ledger.clone(),
         events.clone(),
         cfg.settings.user().to_string(),
+        cfg.state_dir.join("approvals"),
+        crate::outward::Outward::new(&cfg.settings.outward_actions),
     );
     let reentry = ReentryService::new(ledger.clone(), events.clone(), locks.patterns());
     let timeline = coord.watch(events.subscribe());
@@ -361,6 +363,7 @@ pub async fn run_until(
                     sandbox_auto_allow: cfg.settings.workers_sandbox_auto_allow,
                     unattended: cfg.settings.workers_unattended,
                 },
+                outward_actions: cfg.settings.outward_actions.clone(),
             },
         );
     if let Some(program) = holder_program {
@@ -479,6 +482,7 @@ pub async fn run_until(
             }
             for ev in &events {
                 // A spooled event's session has long started: nothing to tell it.
+                coord.pass_hook(ev, unix_now());
                 let _ = apply_hook(&manager, &locks, &conversation, &reentry, &announcer, ev);
             }
         }
@@ -1653,27 +1657,53 @@ fn handle_frame(
             seq,
             req: Request::CheckBash(check),
         } => {
-            // The writer's own checks come first and need no lookups; a
-            // rewrite or deny answers at once.
+            // The outward check comes first (#242), then the writer's own
+            // checks; none needs a lookup, and a rewrite or deny answers at
+            // once.
             let refused = guard_refusal(
                 check.slot,
                 "Bash",
                 &check.command,
                 check.tool_use_id.clone(),
             );
+            let call = crate::coord::Call::Bash {
+                command: check.command.clone(),
+                cwd: check.cwd.clone().unwrap_or_default(),
+            };
+            if let crate::coord::OutwardVerdict::Deny(reason) =
+                ctx.coord
+                    .check_outward(check.slot, &call, check.tool_use_id.as_deref(), unix_now())
+            {
+                let resp = Response::Verdict {
+                    deny: Some(reason),
+                    rewrite: None,
+                };
+                note_guard_refusal(ctx.reentry, ctx.announcer, &refused, &resp);
+                outbox.send(Frame::Response { seq, resp });
+                return;
+            }
+            // A later deny means the call never runs, so a pass the outward
+            // check armed is freed for the retry.
+            let (slot, call_id) = (check.slot, check.tool_use_id.clone());
             if let Some(b) = ctx.brain {
                 if let Some(resp) = b.check_bash(&check, &b.context().owners) {
+                    if is_deny(&resp) {
+                        ctx.coord.free_call(slot, call_id.as_deref());
+                    }
                     note_guard_refusal(ctx.reentry, ctx.announcer, &refused, &resp);
                     outbox.send(Frame::Response { seq, resp });
                     return;
                 }
             }
             let owned = owned_items(&store.view(), check.slot);
-            let locks = ctx.locks.clone();
+            let (locks, coord) = (ctx.locks.clone(), ctx.coord.clone());
             let outbox = outbox.clone();
             let (reentry, announcer) = (ctx.reentry.clone(), ctx.announcer.clone());
             store.spawn(async move {
                 let resp = locks.check_bash(check, owned).await;
+                if is_deny(&resp) {
+                    coord.free_call(slot, call_id.as_deref());
+                }
                 note_guard_refusal(&reentry, &announcer, &refused, &resp);
                 outbox.send(Frame::Response { seq, resp });
             });
@@ -1872,6 +1902,11 @@ fn guard_refusal(
     )
 }
 
+/// True when the guard's answer refuses the call.
+fn is_deny(resp: &Response) -> bool {
+    matches!(resp, Response::Verdict { deny: Some(_), .. })
+}
+
 /// A refused command is kept to this many chars, as a hook's detail is.
 const GUARD_LINE_MAX: usize = 80;
 
@@ -2065,6 +2100,40 @@ fn handle_request(
             deny: None,
             rewrite: None,
         },
+        Request::CheckTool {
+            slot,
+            tool,
+            tool_use_id,
+            input,
+        } => {
+            let call = crate::coord::Call::of(&tool, &input, None);
+            let deny =
+                match ctx
+                    .coord
+                    .check_outward(slot, &call, tool_use_id.as_deref(), unix_now())
+                {
+                    crate::coord::OutwardVerdict::Deny(reason) => Some(reason),
+                    _ => None,
+                };
+            let resp = Response::Verdict {
+                deny,
+                rewrite: None,
+            };
+            let refused = guard_refusal(slot, &tool, &tool, tool_use_id);
+            note_guard_refusal(ctx.reentry, ctx.announcer, &refused, &resp);
+            resp
+        }
+        Request::AnswerPermission {
+            slot,
+            tool,
+            input,
+            cwd,
+        } => {
+            let call = crate::coord::Call::of(&tool, &input, cwd);
+            Response::Permission {
+                allow: ctx.coord.answer_permission(slot, &call, unix_now()),
+            }
+        }
         // Answered in `handle_frame` from a task; this arm only keeps the
         // match whole.
         Request::Commit { .. }
@@ -2267,9 +2336,20 @@ fn handle_request(
             title,
             kind,
             draft,
-        } => ctx
-            .coord
-            .request_approval(slot, &title, &kind, &draft, unix_now()),
+            target,
+            notify,
+            commands,
+        } => {
+            let ask = crate::coord::ApprovalAsk {
+                title,
+                kind,
+                draft,
+                target,
+                notify,
+                commands,
+            };
+            ctx.coord.request_approval(slot, &ask, unix_now())
+        }
         Request::DecideApproval { id, decision } => {
             ctx.coord.decide_approval(id, &decision, locks, unix_now())
         }
@@ -2289,17 +2369,21 @@ fn handle_request(
         // because of the daemon's state.
         // Ok, or on a `SessionStart` after a `/clear`, the text the hook
         // gives the new session (#211).
-        Request::Hook(ev) => match apply_hook(
-            manager,
-            locks,
-            ctx.conversation,
-            ctx.reentry,
-            ctx.announcer,
-            &ev,
-        ) {
-            Some(text) => Response::Text { text },
-            None => Response::Ok,
-        },
+        // A call that ran uses its approval pass; a refused one frees it.
+        Request::Hook(ev) => {
+            ctx.coord.pass_hook(&ev, unix_now());
+            match apply_hook(
+                manager,
+                locks,
+                ctx.conversation,
+                ctx.reentry,
+                ctx.announcer,
+                &ev,
+            ) {
+                Some(text) => Response::Text { text },
+                None => Response::Ok,
+            }
+        }
         // Always Ok, as a hook.
         Request::StatusLine { slot, run, usage } => {
             let warn = manager.lock().unwrap().status_line(

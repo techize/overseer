@@ -4,11 +4,13 @@
 //! Plans live in `plan`. Every change is announced with
 //! `Event::CoordChanged`.
 
+pub mod passes;
 pub mod plan;
 pub mod start;
 pub mod worktree;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use overseer_proto::msg::{
@@ -18,10 +20,14 @@ use overseer_proto::msg::{
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::ledger::Ledger;
+use crate::ledger::{add_passes_on, Ledger, NewApproval};
 use crate::locks::table::queue_kind_on;
+use crate::locks::targets::segments;
 use crate::locks::{local_hhmm, LockService};
 use crate::manager::valid_id;
+
+use crate::outward::{parse_command, Outward, Planned};
+pub use passes::{Call, OutwardVerdict, NOT_APPROVED};
 
 /// The longest summary or report, in characters.
 pub const MAX_TEXT: usize = 2000;
@@ -33,6 +39,24 @@ const VIEW_PLANS: usize = 20;
 pub const MAX_APPROVAL_TITLE: usize = 200;
 /// The longest approval draft, in characters.
 pub const MAX_APPROVAL_DRAFT: usize = 4000;
+/// The longest approval target or notify line, in characters.
+pub const MAX_APPROVAL_LINE: usize = 200;
+/// The most commands one approval may carry.
+pub const MAX_COMMANDS: usize = 3;
+
+/// A slot's `request_approval`.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalAsk {
+    pub title: String,
+    pub kind: String,
+    pub draft: String,
+    /// Where it goes, in one line.
+    pub target: String,
+    /// Who it notifies, in one line; may be empty.
+    pub notify: String,
+    /// The exact commands the slot will run once approved (#242).
+    pub commands: Vec<String>,
+}
 
 pub struct CoordService {
     ledger: Arc<Ledger>,
@@ -44,6 +68,10 @@ pub struct CoordService {
     /// Held while a dropped ticket starts, so two drops on one slot cannot
     /// both find it free.
     starting: tokio::sync::Mutex<()>,
+    /// Where approved texts are written, `<state>/approvals`.
+    approvals_dir: PathBuf,
+    /// The outward actions an approval's commands must be.
+    outward: Outward,
 }
 
 fn error(message: impl Into<String>) -> Response {
@@ -71,15 +99,128 @@ pub fn clean_text_up_to(text: &str, what: &str, max: usize) -> Result<String, St
     Ok(text.to_string())
 }
 
-/// The relay that tells a slot the user's answer to approval `id`.
-pub fn approval_relay(id: i64, title: &str, decision: &ApprovalDecision) -> String {
-    match decision {
-        ApprovalDecision::Approve => format!("Approved: {title} (#{id}). Go ahead."),
-        ApprovalDecision::Edit { text } => {
-            format!("Approved with changes: {title} (#{id}). Use this text instead:\n{text}")
-        }
-        ApprovalDecision::Skip => format!("Skipped: {title} (#{id}). Do not do it."),
+/// The relay that tells a slot the user's answer to approval `id`. With
+/// `filled` commands (their text path or text filled in) it tells the slot
+/// to run exactly those, once, and names the text file `path` if any.
+pub fn approval_relay(
+    id: i64,
+    title: &str,
+    decision: &ApprovalDecision,
+    filled: &[String],
+    path: Option<&Path>,
+) -> String {
+    if filled.is_empty() || *decision == ApprovalDecision::Skip {
+        return match decision {
+            ApprovalDecision::Approve => format!("Approved: {title} (#{id}). Go ahead."),
+            ApprovalDecision::Edit { text } => {
+                format!("Approved with changes: {title} (#{id}). Use this text instead:\n{text}")
+            }
+            ApprovalDecision::Skip => format!("Skipped: {title} (#{id}). Do not do it."),
+        };
     }
+    let (head, which) = match decision {
+        ApprovalDecision::Edit { .. } => ("Approved with changes", "The edited text"),
+        _ => ("Approved", "The text"),
+    };
+    let text = match (path, decision) {
+        (Some(p), _) => format!(" {which} is in {}. ", p.display()),
+        // No command reads the text file, so the edit goes in the relay.
+        (None, ApprovalDecision::Edit { text }) => format!(" Use this text instead:\n{text}\n"),
+        (None, _) => " ".into(),
+    };
+    format!(
+        "{head}: {title} (#{id}).{text}Run exactly this, once:\n{}",
+        filled.join("\n")
+    )
+}
+
+/// `line` trimmed and checked to be one line of at most
+/// [`MAX_APPROVAL_LINE`] characters; empty only when `may_be_empty`.
+fn clean_line(line: &str, what: &str, may_be_empty: bool) -> Result<String, String> {
+    let line = line.replace('\u{2014}', "-");
+    let line = line.trim();
+    if line.contains('\n') {
+        return Err(format!("the {what} must be one line"));
+    }
+    if line.is_empty() && !may_be_empty {
+        return Err(format!("the {what} is empty"));
+    }
+    if line.chars().count() > MAX_APPROVAL_LINE {
+        return Err(format!(
+            "the {what} is longer than {MAX_APPROVAL_LINE} characters"
+        ));
+    }
+    Ok(line.to_string())
+}
+
+/// The commands of a `request_approval`, parsed and checked against the
+/// outward actions.
+fn check_commands(commands: &[String], outward: &Outward) -> Result<Vec<Planned>, String> {
+    if commands.len() > MAX_COMMANDS {
+        return Err(format!("give at most {MAX_COMMANDS} commands"));
+    }
+    let mut planned = Vec::with_capacity(commands.len());
+    for (i, c) in commands.iter().enumerate() {
+        let n = i + 1;
+        let p = parse_command(c).map_err(|e| format!("command {n}: {e}"))?;
+        let outward_one = match &p {
+            Planned::Bash { command } => {
+                if segments(command, Path::new("/")).len() != 1 {
+                    return Err(format!(
+                        "command {n} runs more than one command; give each one on its own"
+                    ));
+                }
+                !outward.bash_hits(command, Path::new("/")).is_empty()
+            }
+            Planned::Tool { tool, .. } => outward.tool_matches(tool),
+        };
+        if !outward_one {
+            return Err(format!("command {n} does not match any outward action"));
+        }
+        planned.push(p);
+    }
+    Ok(planned)
+}
+
+/// The pass a filled command gives: `("Bash", the command as its one
+/// segment reads)` or `(tool, input JSON)`; and the line the relay shows.
+fn pass_of(filled: &Planned) -> ((String, String), String) {
+    match filled {
+        Planned::Bash { command } => {
+            let seg = segments(command, Path::new("/"))
+                .into_iter()
+                .next()
+                .map_or_else(|| command.trim().to_string(), |s| s.text.trim().to_string());
+            (("Bash".to_string(), seg), command.clone())
+        }
+        Planned::Tool { tool, input } => {
+            let json = input.to_string();
+            ((tool.clone(), json.clone()), format!("{tool} {json}"))
+        }
+    }
+}
+
+/// Writes `text` to `path`, readable by the user only, in a folder only
+/// the user can open.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
 }
 
 /// `S1`, `S1 and S4`, `S1, S2 and S4`.
@@ -101,14 +242,32 @@ pub fn coordinator_only(from: Option<SlotId>, what: &str) -> Result<(), String> 
 }
 
 impl CoordService {
-    pub fn new(ledger: Arc<Ledger>, events: broadcast::Sender<Event>, user: String) -> Arc<Self> {
+    pub fn new(
+        ledger: Arc<Ledger>,
+        events: broadcast::Sender<Event>,
+        user: String,
+        approvals_dir: PathBuf,
+        outward: Outward,
+    ) -> Arc<Self> {
         Arc::new(CoordService {
             ledger,
             events,
             user,
             last_repo: std::sync::Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
+            approvals_dir,
+            outward,
         })
+    }
+
+    /// The file approval `id`'s approved text is written to.
+    pub fn text_path(&self, id: i64) -> PathBuf {
+        self.approvals_dir.join(format!("{id}.txt"))
+    }
+
+    /// The outward actions this daemon checks.
+    pub fn outward(&self) -> &Outward {
+        &self.outward
     }
 
     pub fn view(&self) -> CoordView {
@@ -174,9 +333,10 @@ impl CoordService {
     /// Queues a relay from Overseer for `to`; announced as a lock change.
     fn tell(&self, locks: &LockService, to: SlotId, text: &str, now: i64) -> anyhow::Result<()> {
         self.tell_as(locks, to, text, &RelayKind::Note, now)
+            .map(|_| ())
     }
 
-    /// `tell`, for a relay of `kind`.
+    /// `tell`, for a relay of `kind`; returns the relay's id.
     fn tell_as(
         &self,
         locks: &LockService,
@@ -184,9 +344,9 @@ impl CoordService {
         text: &str,
         kind: &RelayKind,
         now: i64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i64> {
         locks.change("coordinator relay", |conn| {
-            queue_kind_on(conn, &Sender::Overseer, to, text, None, kind, now).map(|_| ())
+            queue_kind_on(conn, &Sender::Overseer, to, text, None, kind, now)
         })
     }
 
@@ -244,41 +404,76 @@ impl CoordService {
     }
 
     /// `request_approval`: records `slot`'s draft for the user to approve.
-    pub fn request_approval(
-        &self,
-        slot: SlotId,
-        title: &str,
-        kind: &str,
-        draft: &str,
-        now: i64,
-    ) -> Response {
-        if !valid_id(slot) {
-            return error(format!("invalid slot id {slot}"));
-        }
-        let title = match clean_text_up_to(title, "title", MAX_APPROVAL_TITLE) {
-            Ok(t) => t,
-            Err(message) => return error(message),
-        };
-        let draft = match clean_text_up_to(draft, "draft", MAX_APPROVAL_DRAFT) {
-            Ok(t) => t,
-            Err(message) => return error(message),
-        };
-        let kind = match kind.trim() {
-            "" => "write".to_string(),
-            k => k.chars().take(40).collect(),
-        };
-        let id = match self.ledger.add_approval(slot, &title, &kind, &draft, now) {
-            Ok(id) => id,
-            Err(e) => return error(format!("ledger: {e:#}")),
-        };
-        self.announce();
-        Response::Text {
-            text: format!("approval #{id} is on the board; wait for the answer"),
+    /// With `commands`, each must be one outward action, and a draft must
+    /// be referenced as `{text_file}` by one of them.
+    pub fn request_approval(&self, slot: SlotId, ask: &ApprovalAsk, now: i64) -> Response {
+        match self.check_ask(slot, ask) {
+            Ok((title, kind, draft, target, notify)) => {
+                let new = NewApproval {
+                    slot,
+                    title: &title,
+                    kind: &kind,
+                    draft: &draft,
+                    target: &target,
+                    notify: &notify,
+                    commands: &ask.commands,
+                };
+                let id = match self.ledger.add_approval(&new, now) {
+                    Ok(id) => id,
+                    Err(e) => return error(format!("ledger: {e:#}")),
+                };
+                self.announce();
+                Response::Text {
+                    text: format!("approval #{id} is on the board; wait for the answer"),
+                }
+            }
+            Err(message) => error(message),
         }
     }
 
+    /// The ask's title, kind, draft, target and notify line, cleaned.
+    #[allow(clippy::type_complexity)]
+    fn check_ask(
+        &self,
+        slot: SlotId,
+        ask: &ApprovalAsk,
+    ) -> Result<(String, String, String, String, String), String> {
+        if !valid_id(slot) {
+            return Err(format!("invalid slot id {slot}"));
+        }
+        let title = clean_text_up_to(&ask.title, "title", MAX_APPROVAL_TITLE)?;
+        let with_commands = !ask.commands.is_empty();
+        // An older `overseer mcp` sends no target; one with commands must.
+        let target = clean_line(&ask.target, "target", !with_commands)?;
+        let notify = clean_line(&ask.notify, "notify line", true)?;
+        let draft = if with_commands && ask.draft.trim().is_empty() {
+            String::new()
+        } else {
+            clean_text_up_to(&ask.draft, "draft", MAX_APPROVAL_DRAFT)?
+        };
+        if with_commands {
+            let planned = check_commands(&ask.commands, &self.outward)?;
+            let uses_text = planned.iter().any(Planned::uses_text);
+            if !draft.is_empty() && !uses_text {
+                return Err(
+                    "the draft is not used: reference it in a command as {text_file}".into(),
+                );
+            }
+            if draft.is_empty() && uses_text {
+                return Err("a command uses {text_file} but the draft is empty".into());
+            }
+        }
+        let kind = match ask.kind.trim() {
+            "" => "write".to_string(),
+            k => k.chars().take(40).collect(),
+        };
+        Ok((title, kind, draft, target, notify))
+    }
+
     /// `decide_approval`: relays the user's answer to approval `id` to its
-    /// slot and takes it off the board.
+    /// slot and takes it off the board. An approval with commands gets its
+    /// final text written to [`Self::text_path`] and one pass per command,
+    /// queued in the same transaction as the relay.
     pub fn decide_approval(
         &self,
         id: i64,
@@ -306,14 +501,74 @@ impl CoordService {
             Ok(None) => return error(format!("no approval #{id} is waiting")),
             Err(e) => return error(format!("ledger: {e:#}")),
         };
-        let relay = approval_relay(id, &approval.title, &decision);
-        if let Err(e) = self.tell(locks, approval.slot, &relay, now) {
+        let sent = if approval.commands.is_empty() || decision == ApprovalDecision::Skip {
+            let relay = approval_relay(id, &approval.title, &decision, &[], None);
+            self.tell(locks, approval.slot, &relay, now)
+                .map_err(|e| anyhow::anyhow!("ledger: {e:#}"))
+        } else {
+            self.relay_with_passes(&approval, &decision, locks, now)
+        };
+        if let Err(e) = sent {
             // Nothing was sent: leave it on the board.
             let _ = self.ledger.reopen_approval(id);
-            return error(format!("ledger: {e:#}"));
+            return error(format!("{e:#}"));
         }
         self.announce();
         Response::Ok
+    }
+
+    /// Writes the approved text, then queues the relay and the passes for
+    /// `approval`'s commands together.
+    fn relay_with_passes(
+        &self,
+        approval: &overseer_proto::msg::Approval,
+        decision: &ApprovalDecision,
+        locks: &LockService,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        let planned = approval
+            .commands
+            .iter()
+            .map(|c| parse_command(c))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|e| anyhow::anyhow!("approval #{}: {e}", approval.id))?;
+        let text = match decision {
+            ApprovalDecision::Edit { text } => text.as_str(),
+            _ => approval.draft.as_str(),
+        };
+        let path = self.text_path(approval.id);
+        let uses_text = planned.iter().any(Planned::uses_text);
+        let edited = matches!(decision, ApprovalDecision::Edit { .. });
+        if uses_text || edited {
+            write_private(&path, text)
+                .map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
+        }
+        let (passes, lines): (Vec<_>, Vec<_>) = planned
+            .iter()
+            .map(|p| pass_of(&p.fill(&path, text)))
+            .unzip();
+        let relay = approval_relay(
+            approval.id,
+            &approval.title,
+            decision,
+            &lines,
+            uses_text.then_some(path.as_path()),
+        );
+        let (id, slot) = (approval.id, approval.slot);
+        locks
+            .change("approval relay", |conn| {
+                let relay = queue_kind_on(
+                    conn,
+                    &Sender::Overseer,
+                    slot,
+                    &relay,
+                    None,
+                    &RelayKind::Note,
+                    now,
+                )?;
+                add_passes_on(conn, id, slot, relay, &passes)
+            })
+            .map_err(|e| anyhow::anyhow!("ledger: {e:#}"))
     }
 
     /// `request_status`: asks `slot` (`running` says it has a live session)
@@ -493,7 +748,7 @@ mod tests {
             },
             ApprovalDecision::Skip,
         ] {
-            let text = approval_relay(7, "Merge demo-api #12", &d);
+            let text = approval_relay(7, "Merge demo-api #12", &d, &[], None);
             assert!(
                 relay(Sender::Overseer, text.clone()).is_approval_answer(),
                 "{text}"
@@ -501,5 +756,258 @@ mod tests {
             assert!(!relay(Sender::Slot { slot: 0 }, text).is_approval_answer());
         }
         assert!(!relay(Sender::Overseer, "Approved: no id".into()).is_approval_answer());
+        let with = approval_relay(
+            7,
+            "Comment on DEMO-12",
+            &ApprovalDecision::Approve,
+            &["bb pr merge 4".into()],
+            None,
+        );
+        assert!(relay(Sender::Overseer, with).is_approval_answer());
+    }
+
+    /// A coordinator and a lock service over one ledger, with the default
+    /// outward actions and approvals written under a temp folder.
+    pub(crate) struct Rig {
+        pub coord: Arc<CoordService>,
+        pub locks: Arc<LockService>,
+        pub ledger: Arc<Ledger>,
+        pub dir: tempfile::TempDir,
+    }
+
+    pub(crate) fn rig() -> Rig {
+        let ledger = Arc::new(Ledger::in_memory());
+        let (events, _) = broadcast::channel(64);
+        let dir = tempfile::tempdir().unwrap();
+        let outward = Outward::new(&crate::outward::DEFAULT_OUTWARD.map(String::from));
+        let coord = CoordService::new(
+            ledger.clone(),
+            events.clone(),
+            "Demo".into(),
+            dir.path().join("approvals"),
+            outward,
+        );
+        let locks = LockService::new(
+            ledger.clone(),
+            Vec::new(),
+            events,
+            crate::env::BaseEnv::ready(Vec::new()),
+            std::time::Duration::from_secs(3600),
+            85,
+            "Demo".into(),
+        );
+        Rig {
+            coord,
+            locks,
+            ledger,
+            dir,
+        }
+    }
+
+    pub(crate) const COMMENT: &str =
+        "acli jira workitem comment create --key DEMO-12 --body-file {text_file}";
+
+    pub(crate) fn ask(draft: &str, commands: &[&str]) -> ApprovalAsk {
+        ApprovalAsk {
+            title: "Comment on DEMO-12".into(),
+            kind: "comment".into(),
+            draft: draft.into(),
+            target: "DEMO-12 comment".into(),
+            notify: "watchers of DEMO-12".into(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    fn refusal(r: Response) -> String {
+        match r {
+            Response::Error { message } => message,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commands_must_be_outward_actions() {
+        let r = rig();
+        assert_eq!(
+            refusal(r.coord.request_approval(3, &ask("", &["bb pr list"]), 10)),
+            "command 1 does not match any outward action"
+        );
+        assert_eq!(
+            refusal(r.coord.request_approval(
+                3,
+                &ask(
+                    "",
+                    &[
+                        "bb pr merge 1",
+                        "bb pr merge 2",
+                        "bb pr merge 3",
+                        "bb pr merge 4"
+                    ]
+                ),
+                10
+            )),
+            "give at most 3 commands"
+        );
+        assert_eq!(
+            refusal(r.coord.request_approval(
+                3,
+                &ask("", &["bb pr merge 1", "cd x && bb pr create --title t"]),
+                10
+            )),
+            "command 2 runs more than one command; give each one on its own"
+        );
+        assert_eq!(
+            refusal(
+                r.coord
+                    .request_approval(3, &ask("Fixed.", &["bb pr merge 4"]), 10)
+            ),
+            "the draft is not used: reference it in a command as {text_file}"
+        );
+        let no_target = ApprovalAsk {
+            target: " ".into(),
+            ..ask("Fixed.", &[COMMENT])
+        };
+        assert_eq!(
+            refusal(r.coord.request_approval(3, &no_target, 10)),
+            "the target is empty"
+        );
+        let two_lines = ApprovalAsk {
+            notify: "alex\nsam".into(),
+            ..ask("Fixed.", &[COMMENT])
+        };
+        assert_eq!(
+            refusal(r.coord.request_approval(3, &two_lines, 10)),
+            "the notify line must be one line"
+        );
+        assert!(r.ledger.pending_approvals().unwrap().is_empty());
+        // A merge has no text.
+        assert!(matches!(
+            r.coord
+                .request_approval(3, &ask("", &["bb pr merge 4"]), 10),
+            Response::Text { .. }
+        ));
+    }
+
+    #[test]
+    fn an_ask_without_commands_works_as_today() {
+        let r = rig();
+        let plain = ApprovalAsk {
+            target: String::new(),
+            notify: String::new(),
+            ..ask("Deploy demo-api to staging.", &[])
+        };
+        assert_eq!(
+            r.coord.request_approval(3, &plain, 10),
+            Response::Text {
+                text: "approval #1 is on the board; wait for the answer".into()
+            }
+        );
+        assert_eq!(
+            refusal(r.coord.request_approval(3, &ask(" ", &[]), 10)),
+            "the draft is empty"
+        );
+        assert_eq!(
+            r.coord
+                .decide_approval(1, &ApprovalDecision::Approve, &r.locks, 20),
+            Response::Ok
+        );
+        let pending = r.ledger.lock_view(10, 3600).unwrap().relays;
+        assert_eq!(
+            pending[0].text,
+            "Approved: Comment on DEMO-12 (#1). Go ahead."
+        );
+        assert!(!r.dir.path().join("approvals").exists());
+    }
+
+    #[test]
+    fn approving_writes_the_text_and_makes_passes() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = rig();
+        r.coord.request_approval(3, &ask("Fixed.", &[COMMENT]), 10);
+        assert_eq!(r.ledger.pending_approvals().unwrap()[0].commands, [COMMENT]);
+        let edit = ApprovalDecision::Edit {
+            text: "Fixed in demo-api.".into(),
+        };
+        assert_eq!(
+            r.coord.decide_approval(1, &edit, &r.locks, 20),
+            Response::Ok
+        );
+        let path = r.coord.text_path(1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Fixed in demo-api."
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+        let relays = r.ledger.lock_view(10, 3600).unwrap().relays;
+        let relay = &relays[0];
+        assert_eq!(relay.to, 3);
+        let filled = format!(
+            "acli jira workitem comment create --key DEMO-12 --body-file '{}'",
+            path.display()
+        );
+        assert_eq!(
+            relay.text,
+            format!(
+                "Approved with changes: Comment on DEMO-12 (#1). The edited text is in {}. \
+                 Run exactly this, once:\n{filled}",
+                path.display()
+            )
+        );
+        assert!(r.ledger.usable_passes(3, "Bash", 30).unwrap().is_empty());
+        r.ledger.mark_relays_delivered(&[relay.id], 30).unwrap();
+        let passes = r.ledger.usable_passes(3, "Bash", 30).unwrap();
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].command, filled);
+        assert_eq!(passes[0].label, "DEMO-12 comment");
+    }
+
+    #[test]
+    fn an_edit_with_no_text_file_still_relays_the_text() {
+        let r = rig();
+        r.coord
+            .request_approval(3, &ask("", &["bb pr merge 4"]), 10);
+        let edit = ApprovalDecision::Edit {
+            text: "Merging after the build.".into(),
+        };
+        assert_eq!(
+            r.coord.decide_approval(1, &edit, &r.locks, 20),
+            Response::Ok
+        );
+        let path = r.coord.text_path(1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Merging after the build."
+        );
+        let relays = r.ledger.lock_view(10, 3600).unwrap().relays;
+        assert_eq!(
+            relays[0].text,
+            "Approved with changes: Comment on DEMO-12 (#1). Use this text instead:\n\
+             Merging after the build.\nRun exactly this, once:\nbb pr merge 4"
+        );
+    }
+
+    #[test]
+    fn skip_makes_no_pass_and_no_file() {
+        let r = rig();
+        r.coord.request_approval(3, &ask("Fixed.", &[COMMENT]), 10);
+        assert_eq!(
+            r.coord
+                .decide_approval(1, &ApprovalDecision::Skip, &r.locks, 20),
+            Response::Ok
+        );
+        assert!(!r.coord.text_path(1).exists());
+        let relays = r.ledger.lock_view(10, 3600).unwrap().relays;
+        assert_eq!(
+            relays[0].text,
+            "Skipped: Comment on DEMO-12 (#1). Do not do it."
+        );
+        r.ledger.mark_relays_delivered(&[relays[0].id], 30).unwrap();
+        assert!(r.ledger.usable_passes(3, "Bash", 30).unwrap().is_empty());
     }
 }

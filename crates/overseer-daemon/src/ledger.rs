@@ -297,7 +297,103 @@ CREATE TABLE IF NOT EXISTS status_round (
     at INTEGER NOT NULL
 )";
 
-const VERSION: i64 = 20;
+/// What version 21 adds: where an approval goes, who it notifies and the
+/// commands the slot will run (#242), and one pass per approved command.
+/// A pass is usable for [`PASS_SECS`] from the delivery of its approval's
+/// relay (`relay`), is armed by the guard for one call, and is used once
+/// that call ran. An armed pass is freed only when its call is refused. `commands` is a JSON array.
+const V21_SCHEMA: &str = "ALTER TABLE approvals ADD COLUMN target TEXT NOT NULL DEFAULT '';
+ALTER TABLE approvals ADD COLUMN notify TEXT NOT NULL DEFAULT '';
+ALTER TABLE approvals ADD COLUMN commands TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE IF NOT EXISTS passes (
+    id INTEGER PRIMARY KEY, approval INTEGER NOT NULL, slot INTEGER NOT NULL,
+    tool TEXT NOT NULL, command TEXT NOT NULL, relay INTEGER NOT NULL,
+    armed_at INTEGER, armed_tool_use TEXT, used_at INTEGER);
+CREATE INDEX IF NOT EXISTS passes_slot ON passes (slot, used_at)";
+
+const VERSION: i64 = 21;
+
+/// How long a pass stays usable after its approval's relay was delivered.
+pub const PASS_SECS: i64 = 900;
+/// How long after the guard armed a pass its `PermissionRequest` may be
+/// answered. The pass itself stays armed until its call ends.
+pub const ARMED_SECS: i64 = 60;
+
+/// An approved outward command the slot may run once (#242).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pass {
+    pub id: i64,
+    pub approval: i64,
+    pub slot: SlotId,
+    /// `Bash`, or the MCP tool's name.
+    pub tool: String,
+    /// The Bash command with its text path filled in, or the tool's input
+    /// as JSON with the text filled in.
+    pub command: String,
+    /// The approval's target, else its title.
+    pub label: String,
+}
+
+/// A new approval request.
+pub struct NewApproval<'a> {
+    pub slot: SlotId,
+    pub title: &'a str,
+    pub kind: &'a str,
+    pub draft: &'a str,
+    pub target: &'a str,
+    pub notify: &'a str,
+    pub commands: &'a [String],
+}
+
+const APPROVAL_COLS: &str = "id, slot, title, kind, draft, at, target, notify, commands";
+
+fn approval_row(r: &rusqlite::Row) -> rusqlite::Result<Approval> {
+    let commands: String = r.get(8)?;
+    Ok(Approval {
+        id: r.get(0)?,
+        slot: r.get(1)?,
+        title: r.get(2)?,
+        kind: r.get(3)?,
+        draft: r.get(4)?,
+        at: r.get(5)?,
+        target: r.get(6)?,
+        notify: r.get(7)?,
+        commands: serde_json::from_str(&commands).unwrap_or_default(),
+    })
+}
+
+const PASS_COLS: &str = "p.id, p.approval, p.slot, p.tool, p.command,
+    CASE WHEN a.target != '' THEN a.target ELSE a.title END";
+
+fn pass_row(r: &rusqlite::Row) -> rusqlite::Result<Pass> {
+    Ok(Pass {
+        id: r.get(0)?,
+        approval: r.get(1)?,
+        slot: r.get(2)?,
+        tool: r.get(3)?,
+        command: r.get(4)?,
+        label: r.get(5)?,
+    })
+}
+
+/// Adds one pass per `(tool, command)` for approval `approval`, usable once
+/// relay `relay` is delivered to `slot`. Runs inside the caller's
+/// transaction, beside the relay it waits on.
+pub(crate) fn add_passes_on(
+    conn: &Connection,
+    approval: i64,
+    slot: SlotId,
+    relay: i64,
+    passes: &[(String, String)],
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO passes (approval, slot, tool, command, relay) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (tool, command) in passes {
+        stmt.execute(rusqlite::params![approval, slot, tool, command, relay])?;
+    }
+    Ok(())
+}
 
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
@@ -311,7 +407,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 20] = [
+    let steps: [(i64, &str); 21] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -332,6 +428,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (18, V18_SCHEMA),
         (19, V19_SCHEMA),
         (20, V20_SCHEMA),
+        (21, V21_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1704,18 +1801,13 @@ impl Ledger {
     }
 
     /// Records a pending approval request; returns its id.
-    pub fn add_approval(
-        &self,
-        slot: SlotId,
-        title: &str,
-        kind: &str,
-        draft: &str,
-        now: i64,
-    ) -> Result<i64> {
+    pub fn add_approval(&self, a: &NewApproval, now: i64) -> Result<i64> {
         let conn = self.conn();
+        let commands = serde_json::to_string(a.commands)?;
         conn.execute(
-            "INSERT INTO approvals (slot, title, kind, draft, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![slot, title, kind, draft, now],
+            "INSERT INTO approvals (slot, title, kind, draft, at, target, notify, commands)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![a.slot, a.title, a.kind, a.draft, now, a.target, a.notify, commands],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -1723,20 +1815,11 @@ impl Ledger {
     /// Pending approval requests, oldest first.
     pub fn pending_approvals(&self) -> Result<Vec<Approval>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, slot, title, kind, draft, at FROM approvals
-             WHERE state = 'pending' ORDER BY at, id",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Approval {
-                id: r.get(0)?,
-                slot: r.get(1)?,
-                title: r.get(2)?,
-                kind: r.get(3)?,
-                draft: r.get(4)?,
-                at: r.get(5)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {APPROVAL_COLS} FROM approvals
+             WHERE state = 'pending' ORDER BY at, id"
+        ))?;
+        let rows = stmt.query_map([], approval_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1746,19 +1829,12 @@ impl Ledger {
         self.transaction(|c| {
             let found = c
                 .query_row(
-                    "SELECT id, slot, title, kind, draft, at FROM approvals
-                     WHERE id = ?1 AND state = 'pending'",
+                    &format!(
+                        "SELECT {APPROVAL_COLS} FROM approvals
+                         WHERE id = ?1 AND state = 'pending'"
+                    ),
                     rusqlite::params![id],
-                    |r| {
-                        Ok(Approval {
-                            id: r.get(0)?,
-                            slot: r.get(1)?,
-                            title: r.get(2)?,
-                            kind: r.get(3)?,
-                            draft: r.get(4)?,
-                            at: r.get(5)?,
-                        })
-                    },
+                    approval_row,
                 )
                 .map(Some)
                 .or_else(|e| match e {
@@ -1773,6 +1849,81 @@ impl Ledger {
             }
             Ok(found)
         })
+    }
+
+    /// `slot`'s passes for `tool` that a call may arm at `now`: unused, its
+    /// relay delivered less than [`PASS_SECS`] ago, and not armed by a call.
+    pub fn usable_passes(&self, slot: SlotId, tool: &str, now: i64) -> Result<Vec<Pass>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PASS_COLS} FROM passes p
+             JOIN relays r ON r.id = p.relay
+             JOIN approvals a ON a.id = p.approval
+             WHERE p.slot = ?1 AND p.tool = ?2 AND p.used_at IS NULL
+               AND r.delivered_at IS NOT NULL AND r.dropped_at IS NULL
+               AND r.delivered_at + {PASS_SECS} > ?3
+               AND p.armed_at IS NULL
+             ORDER BY p.id"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![slot, tool, now], pass_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Arms pass `id` for the call `tool_use_id`. False when another call
+    /// armed or used it first.
+    pub fn arm_pass(&self, id: i64, tool_use_id: Option<&str>, now: i64) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE passes SET armed_at = ?3, armed_tool_use = ?2
+             WHERE id = ?1 AND used_at IS NULL AND armed_at IS NULL",
+            rusqlite::params![id, tool_use_id, now],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// `slot`'s passes for `tool` armed in the last [`ARMED_SECS`] and not
+    /// used.
+    pub fn armed_passes(&self, slot: SlotId, tool: &str, now: i64) -> Result<Vec<Pass>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PASS_COLS} FROM passes p
+             JOIN approvals a ON a.id = p.approval
+             WHERE p.slot = ?1 AND p.tool = ?2 AND p.used_at IS NULL
+               AND p.armed_at IS NOT NULL AND p.armed_at > ?3 - {ARMED_SECS}
+             ORDER BY p.id"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![slot, tool, now], pass_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Marks `slot`'s passes armed by the call `tool_use_id` used at `now`;
+    /// returns them. The call ran, whatever its outcome.
+    pub fn use_pass(&self, slot: SlotId, tool_use_id: &str, now: i64) -> Result<Vec<Pass>> {
+        self.transaction(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {PASS_COLS} FROM passes p
+                 JOIN approvals a ON a.id = p.approval
+                 WHERE p.slot = ?1 AND p.armed_tool_use = ?2 AND p.used_at IS NULL
+                 ORDER BY p.id"
+            ))?;
+            let used = stmt
+                .query_map(rusqlite::params![slot, tool_use_id], pass_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut mark = c.prepare("UPDATE passes SET used_at = ?2 WHERE id = ?1")?;
+            for p in &used {
+                mark.execute(rusqlite::params![p.id, now])?;
+            }
+            Ok(used)
+        })
+    }
+
+    /// Frees `slot`'s passes armed by the call `tool_use_id`, which did not
+    /// run; returns how many.
+    pub fn disarm_pass(&self, slot: SlotId, tool_use_id: &str) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE passes SET armed_at = NULL, armed_tool_use = NULL
+             WHERE slot = ?1 AND armed_tool_use = ?2 AND used_at IS NULL",
+            rusqlite::params![slot, tool_use_id],
+        )?)
     }
 
     /// Puts decided approval `id` back to pending.
@@ -3179,17 +3330,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
+    fn ask<'a>(slot: SlotId, title: &'a str, kind: &'a str, draft: &'a str) -> NewApproval<'a> {
+        NewApproval {
+            slot,
+            title,
+            kind,
+            draft,
+            target: "",
+            notify: "",
+            commands: &[],
+        }
+    }
+
     #[test]
     fn approvals_are_listed_decided_and_dropped() {
         let l = Ledger::in_memory();
         let a = l
-            .add_approval(3, "comment on DEMO-12", "comment", "Fixed.", 200)
+            .add_approval(&ask(3, "comment on DEMO-12", "comment", "Fixed."), 200)
             .unwrap();
         let b = l
-            .add_approval(4, "merge demo-api", "merge", "Merge it.", 100)
+            .add_approval(&ask(4, "merge demo-api", "merge", "Merge it."), 100)
             .unwrap();
         let c = l
-            .add_approval(3, "deploy", "write", "Deploy.", 300)
+            .add_approval(&ask(3, "deploy", "write", "Deploy."), 300)
             .unwrap();
         let ids: Vec<i64> = l
             .pending_approvals()
@@ -3214,6 +3377,152 @@ mod tests {
             .map(|a| a.id)
             .collect();
         assert_eq!(ids, vec![b]);
+    }
+
+    #[test]
+    fn approvals_keep_target_notify_and_commands() {
+        let l = Ledger::in_memory();
+        let commands = vec![
+            "acli jira workitem comment create --key DEMO-12 --body-file {text_file}".to_string(),
+            "acli jira workitem transition --key DEMO-12 --status Done".to_string(),
+        ];
+        l.add_approval(
+            &NewApproval {
+                target: "DEMO-12 comment",
+                notify: "watchers of DEMO-12",
+                commands: &commands,
+                ..ask(3, "comment on DEMO-12", "comment", "Fixed.")
+            },
+            200,
+        )
+        .unwrap();
+        let got = &l.pending_approvals().unwrap()[0];
+        assert_eq!(got.target, "DEMO-12 comment");
+        assert_eq!(got.notify, "watchers of DEMO-12");
+        assert_eq!(got.commands, commands);
+    }
+
+    #[test]
+    fn v21_gives_old_approvals_empty_fields() {
+        let path = temp_db("migrate-v21");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\n{V6_SCHEMA};\n{V7_SCHEMA};\n{V8_SCHEMA};\n{V9_SCHEMA};\n{V10_SCHEMA};\n{V11_SCHEMA};\n{V12_SCHEMA};\n{V13_SCHEMA};\n{V14_SCHEMA};\n{V15_SCHEMA};\n{V16_SCHEMA};\n{V17_SCHEMA};\n{V18_SCHEMA};\n{V19_SCHEMA};\n{V20_SCHEMA};\nINSERT INTO approvals (slot, title, kind, draft, at) VALUES (3, 'comment', 'write', 'Fixed.', 100);\nPRAGMA user_version = 20;"
+            ))
+            .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), VERSION);
+        let old = &l.pending_approvals().unwrap()[0];
+        assert_eq!(old.title, "comment");
+        assert_eq!(old.target, "");
+        assert_eq!(old.notify, "");
+        assert!(old.commands.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// Approval `id` for slot 3 with one Bash pass, waiting on a relay to
+    /// slot 3; returns `(approval, relay, pass)`.
+    fn approved_pass(l: &Ledger, target: &str) -> (i64, i64, i64) {
+        let a = l
+            .add_approval(
+                &NewApproval {
+                    target,
+                    ..ask(3, "comment on DEMO-12", "comment", "Fixed.")
+                },
+                50,
+            )
+            .unwrap();
+        let relay = l
+            .transaction(|c| {
+                let relay = table::queue_kind_on(
+                    c,
+                    &Sender::You,
+                    3,
+                    "Approved",
+                    None,
+                    &overseer_proto::msg::RelayKind::Note,
+                    60,
+                )?;
+                add_passes_on(c, a, 3, relay, &[("Bash".into(), "bb pr merge 4".into())])?;
+                Ok(relay)
+            })
+            .unwrap();
+        let pass = l.conn().last_insert_rowid();
+        (a, relay, pass)
+    }
+
+    #[test]
+    fn a_pass_is_usable_only_after_delivery_and_for_15_minutes() {
+        let l = Ledger::in_memory();
+        let (_, relay, _) = approved_pass(&l, "demo-api merge");
+        assert!(l.usable_passes(3, "Bash", 100).unwrap().is_empty());
+        l.mark_relays_delivered(&[relay], 100).unwrap();
+        let got = l.usable_passes(3, "Bash", 100).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].command, "bb pr merge 4");
+        assert_eq!(got[0].label, "demo-api merge");
+        assert_eq!(l.usable_passes(3, "Bash", 999).unwrap().len(), 1);
+        assert!(l.usable_passes(3, "Bash", 1000).unwrap().is_empty());
+        assert!(l.usable_passes(4, "Bash", 100).unwrap().is_empty());
+        assert!(l
+            .usable_passes(3, "mcp__demo_slack__slack_send_message", 100)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_dropped_relay_never_gives_a_pass() {
+        let l = Ledger::in_memory();
+        let (_, relay, _) = approved_pass(&l, "");
+        l.transaction(|c| table::drop_relay_on(c, relay, None, "session ended", 70).map(|_| ()))
+            .unwrap();
+        for now in [70, 100, 500, 5000] {
+            assert!(l.usable_passes(3, "Bash", now).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn arming_uses_and_freeing() {
+        let l = Ledger::in_memory();
+        let (_, relay, pass) = approved_pass(&l, "");
+        l.mark_relays_delivered(&[relay], 100).unwrap();
+        assert!(l.arm_pass(pass, Some("t1"), 200).unwrap());
+        assert!(!l.arm_pass(pass, Some("t2"), 210).unwrap());
+        assert!(l.usable_passes(3, "Bash", 210).unwrap().is_empty());
+        assert_eq!(l.armed_passes(3, "Bash", 210).unwrap().len(), 1);
+        assert_eq!(l.disarm_pass(3, "t1").unwrap(), 1);
+        assert_eq!(l.usable_passes(3, "Bash", 210).unwrap().len(), 1);
+        assert!(l.arm_pass(pass, Some("t1"), 215).unwrap());
+        let used = l.use_pass(3, "t1", 220).unwrap();
+        assert_eq!(used.len(), 1);
+        assert_eq!(
+            used[0].label, "comment on DEMO-12",
+            "the title without a target"
+        );
+        for now in [230, 400] {
+            assert!(l.usable_passes(3, "Bash", now).unwrap().is_empty());
+            assert!(l.armed_passes(3, "Bash", now).unwrap().is_empty());
+        }
+        assert!(l.use_pass(3, "t1", 240).unwrap().is_empty(), "once only");
+    }
+
+    #[test]
+    fn an_armed_pass_stays_armed_until_used_or_freed() {
+        let l = Ledger::in_memory();
+        let (_, relay, pass) = approved_pass(&l, "");
+        l.mark_relays_delivered(&[relay], 100).unwrap();
+        assert!(l.arm_pass(pass, Some("t1"), 200).unwrap());
+        // Its call may still be running: no new call may arm it.
+        for now in [260, 900] {
+            assert!(l.usable_passes(3, "Bash", now).unwrap().is_empty());
+            assert!(!l.arm_pass(pass, Some("t2"), now).unwrap());
+        }
+        // The prompt is answered only right after the guard armed it.
+        assert!(l.armed_passes(3, "Bash", 260).unwrap().is_empty());
+        assert_eq!(l.use_pass(3, "t1", 900).unwrap().len(), 1, "a late end");
     }
 
     #[test]
@@ -3514,7 +3823,7 @@ mod tests {
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(&format!(
-                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\nPRAGMA user_version = 19;"
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\n{V18_SCHEMA};\nPRAGMA user_version = 19;"
             ))
             .unwrap();
             conn.execute("INSERT INTO status_requests (slot, at) VALUES (2, 100)", [])
@@ -3535,9 +3844,10 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         {
             let conn = Connection::open(&path).unwrap();
-            // V5 too: a real version 18 file has the status_requests V20 changes.
+            // V5 and V18 too: a real version 18 file has the status_requests
+            // V20 changes and the approvals V21 changes.
             conn.execute_batch(&format!(
-                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\nPRAGMA user_version = 18;"
+                "{SESSIONS_SCHEMA};\n{V2_SCHEMA};\n{V3_SCHEMA};\n{V4_SCHEMA};\n{V5_SCHEMA};\n{V18_SCHEMA};\nPRAGMA user_version = 18;"
             ))
             .unwrap();
             conn.execute(

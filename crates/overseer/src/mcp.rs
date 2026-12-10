@@ -286,15 +286,23 @@ fn tools() -> Value {
         },
         {
             "name": "request_approval",
-            "description": "Ask the user to approve an outward-facing write before you do it: a ticket comment, a chat message, a merge or a deploy step. It goes on the board with Approve, Edit and Skip; the answer is typed in here. Wait for it, and do not also ask in the terminal.",
+            "description": "Ask the user to approve an outward-facing write before you do it: a ticket comment, a chat message, a merge or a deploy step. It goes on the board with Approve, Edit and Skip; the answer is typed in here. Wait for it, and do not also ask in the terminal. Once approved, run exactly the commands the answer gives, once.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "A short title, for example Comment on DEMO-12."},
-                    "draft": {"type": "string", "description": "The exact text or step to approve."},
+                    "target": {"type": "string", "description": "Where it goes, in one line: DEMO-12 comment, #team-demo, demo-api PR into main."},
+                    "notify": {"type": "string", "description": "Who is notified, in one line, or empty."},
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 3,
+                        "description": "Up to 3 exact commands you will run after approval, with {text_file} where the approved text goes. For an MCP tool: its name, a space, then the input JSON."
+                    },
+                    "draft": {"type": "string", "description": "The exact text or step to approve. May be empty when a command needs no text, such as a merge."},
                     "kind": {"type": "string", "description": "What it is: comment, message, merge, deploy. Defaults to write."}
                 },
-                "required": ["title", "draft"]
+                "required": ["title", "target", "notify", "draft"]
             }
         }
     ])
@@ -586,6 +594,12 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
             title: str_arg(args, "title")?.to_owned(),
             kind: opt_str_arg(args, "kind")?.unwrap_or_default(),
             draft: str_arg(args, "draft")?.to_owned(),
+            target: str_arg(args, "target")?.to_owned(),
+            notify: str_arg(args, "notify")?.to_owned(),
+            commands: match args.get("commands") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => str_list_arg(args, "commands")?,
+            },
         }),
         other => return Err(format!("unknown tool `{other}`")),
     })
@@ -1641,7 +1655,13 @@ mod tests {
 
     #[test]
     fn request_approval_is_from_the_calling_slot() {
-        let args = json!({"title": "Comment on DEMO-12", "draft": "Fixed in demo-api."});
+        let args = json!({
+            "title": "Comment on DEMO-12",
+            "target": "DEMO-12 comment",
+            "notify": "watchers of DEMO-12",
+            "commands": ["acli jira workitem comment create --key DEMO-12 --body-file {text_file}"],
+            "draft": "Fixed in demo-api."
+        });
         let answer = "approval #7 is on the board; wait for the answer";
         let (out, seen) = call_with(
             &tool("request_approval", args),
@@ -1652,15 +1672,58 @@ mod tests {
         );
         assert!(matches!(
             &seen[0],
-            Request::RequestApproval { slot: 3, title, kind, draft }
+            Request::RequestApproval { slot: 3, title, kind, draft, target, notify, commands }
                 if title == "Comment on DEMO-12" && kind.is_empty() && draft == "Fixed in demo-api."
+                    && target == "DEMO-12 comment" && notify == "watchers of DEMO-12"
+                    && commands.len() == 1 && commands[0].ends_with("{text_file}")
         ));
         assert_eq!(text_of(&out.unwrap()), (answer, false));
-        let args = json!({"title": "t", "draft": "d", "kind": "merge"});
+        let args =
+            json!({"title": "t", "target": "x", "notify": "", "draft": "d", "kind": "merge"});
         let (_, seen) = call_with(&tool("request_approval", args), Some(0), Ok(Response::Ok));
-        assert!(
-            matches!(&seen[0], Request::RequestApproval { slot: 0, kind, .. } if kind == "merge")
-        );
+        assert!(matches!(
+            &seen[0],
+            Request::RequestApproval { slot: 0, kind, commands, .. }
+                if kind == "merge" && commands.is_empty()
+        ));
+        // `target` and `notify` are required; `commands` must be strings.
+        for args in [
+            json!({"title": "t", "notify": "", "draft": "d"}),
+            json!({"title": "t", "target": "x", "draft": "d"}),
+            json!({"title": "t", "target": "x", "notify": "", "draft": "d", "commands": [1]}),
+        ] {
+            let (out, seen) = call_with(&tool("request_approval", args), Some(3), Ok(Response::Ok));
+            assert!(seen.is_empty());
+            assert_eq!(out.unwrap()["error"]["code"], -32602);
+        }
+    }
+
+    #[test]
+    fn request_approval_schema_has_target_notify_and_commands() {
+        let (out, _) = call_with(&rpc("tools/list", json!({})), Some(1), Ok(Response::Ok));
+        let out = out.unwrap();
+        let tool = out["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "request_approval")
+            .unwrap()
+            .clone();
+        let schema = &tool["inputSchema"];
+        for field in ["target", "notify", "commands"] {
+            assert!(schema["properties"][field].is_object(), "{field}");
+        }
+        assert_eq!(schema["properties"]["commands"]["type"], "array");
+        assert_eq!(schema["properties"]["commands"]["items"]["type"], "string");
+        assert_eq!(schema["properties"]["commands"]["maxItems"], 3);
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(required.contains(&"target") && required.contains(&"notify"));
+        assert!(!required.contains(&"commands"));
     }
 
     #[test]
@@ -1673,7 +1736,10 @@ mod tests {
         assert!(seen.is_empty());
         assert_eq!(out.unwrap()["error"]["code"], -32602);
         let (out, seen) = call_with(
-            &tool("request_approval", json!({"title": "t", "draft": "d"})),
+            &tool(
+                "request_approval",
+                json!({"title": "t", "target": "x", "notify": "", "draft": "d"}),
+            ),
             None,
             Ok(Response::Ok),
         );
