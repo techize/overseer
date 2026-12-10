@@ -103,6 +103,8 @@ pub struct CoordService {
     /// Each worker's last main-session `Stop`, for idle pickup. In memory
     /// only: after a restart a slot is picked up after its next `Stop`.
     stops: std::sync::Mutex<HashMap<SlotId, idle::StopMemo>>,
+    /// Each worker's idle reason from the last tick, for the board.
+    reasons: std::sync::Mutex<HashMap<SlotId, String>>,
 }
 
 fn error(message: impl Into<String>) -> Response {
@@ -291,6 +293,7 @@ impl CoordService {
             outward,
             limits,
             stops: std::sync::Mutex::new(HashMap::new()),
+            reasons: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -408,9 +411,13 @@ impl CoordService {
         let lock_view = locks.view();
         let asks = self.ledger.live_asks().unwrap_or_default();
         let approvals = self.ledger.pending_approvals().unwrap_or_default();
+        let mut reasons: HashMap<SlotId, String> = HashMap::new();
         for info in slots.iter().filter(|s| (1..=6).contains(&s.id)) {
-            let w = self.waits(info, &lock_view, &asks, &approvals, work, now);
+            let mut w = self.waits(info, &lock_view, &asks, &approvals, work, now);
             if !idle::pickup_due(&w, now) {
+                if let Some(r) = idle::idle_reason(&w, now) {
+                    reasons.insert(info.id, r);
+                }
                 continue;
             }
             let slot = info.id;
@@ -441,13 +448,19 @@ impl CoordService {
                 .ledger
                 .idle_pickups_since(slot, now - idle::LOOP_WINDOW)
                 .unwrap_or_default();
-            let filed = if idle::to_user(&pickups, report.map(|(at, _)| at), now) {
+            let off_track = idle::to_user(&pickups, report.map(|(at, _)| at), now);
+            let filed = if off_track {
                 self.file_off_track(&new, locks, now)
             } else {
                 self.file_ask(&new, s0_live, locks, now)
             };
-            if let Err(e) = filed {
-                tracing::warn!("picking up idle {}: {e:#}", slot_name(slot));
+            match filed {
+                Ok(id) if off_track || !s0_live => w.escalated_ask = Some(id),
+                Ok(id) => w.idle_ask = Some((id, now)),
+                Err(e) => tracing::warn!("picking up idle {}: {e:#}", slot_name(slot)),
+            }
+            if let Some(r) = idle::idle_reason(&w, now) {
+                reasons.insert(slot, r);
             }
             if let Some(m) = self
                 .stops
@@ -457,6 +470,15 @@ impl CoordService {
             {
                 m.picked = true;
             }
+        }
+        let changed = {
+            let mut kept = self.reasons.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *kept != reasons;
+            *kept = reasons;
+            changed
+        };
+        if changed {
+            self.announce();
         }
     }
 
@@ -516,7 +538,12 @@ impl CoordService {
                 .map(|slot| SlotCoord {
                     slot,
                     last_decision: or_default("last decision", self.ledger.last_decision(slot)),
-                    idle_reason: None,
+                    idle_reason: self
+                        .reasons
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&slot)
+                        .cloned(),
                 })
                 .collect(),
         }

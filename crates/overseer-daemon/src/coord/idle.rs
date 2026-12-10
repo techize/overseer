@@ -5,6 +5,8 @@
 
 use overseer_proto::msg::{age_text, slot_name, Kickoff, SlotId, StepState};
 
+use super::kickoff::STEP_NAMES;
+
 /// Seconds a worker must stay idle after its `Stop` before it is picked up.
 pub const IDLE_AFTER: i64 = 60;
 /// Pickups in [`LOOP_WINDOW`] with no progress report between them after
@@ -14,20 +16,6 @@ pub const LOOP_PICKUPS: usize = 3;
 pub const LOOP_WINDOW: i64 = 1800;
 /// Lines of the slot's last message an idle ask carries.
 pub const LAST_WORDS_LINES: usize = 20;
-
-/// The kickoff steps by name, step 1 first.
-const STEP_NAMES: [&str; 10] = [
-    "ownership",
-    "context",
-    "prep",
-    "done checks",
-    "outward actions",
-    "targets",
-    "scope",
-    "go",
-    "in progress",
-    "worktree",
-];
 
 /// Everything that decides whether a slot is waiting on someone, and why
 /// it is idle. `(id, since)` pairs name an ask or approval and when it
@@ -157,6 +145,46 @@ pub fn idle_question(
         lines.extend(words.lines().take(LAST_WORDS_LINES).map(String::from));
     }
     lines.join("\n")
+}
+
+/// Why a running worker is not working, in one line for its card, or
+/// `None` while it works or has no session. The first that applies:
+/// someone it waits on, then S0, then what it last said.
+pub fn idle_reason(w: &SlotWaits, now: i64) -> Option<String> {
+    if !w.running || w.working {
+        return None;
+    }
+    let age = |since: i64| age_text(now - since);
+    Some(if w.asked {
+        "asked a question".into()
+    } else if w.permission {
+        "waiting on you: permission prompt".into()
+    } else if let Some(id) = w.approval {
+        format!("waiting on you: approval #{id}")
+    } else if w.kickoff_waiting {
+        "waiting on you: kickoff go".into()
+    } else if let Some(id) = w.escalated_ask {
+        format!("waiting on you: ask #{id}")
+    } else if let Some((_, since)) = w.idle_ask {
+        format!("waiting on S0 (idle pickup, {})", age(since))
+    } else if let Some((id, since)) = w.blocking_ask {
+        format!("waiting on S0 (ask #{id}, {})", age(since))
+    } else if let Some(done) = &w.done {
+        if done.starts_with("PR #") {
+            format!("done, {done}")
+        } else {
+            format!("done: {done}")
+        }
+    } else if let Some(first) = w
+        .last_words
+        .as_deref()
+        .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
+    {
+        let cut: String = first.chars().take(80).collect();
+        format!("ended turn: {cut}")
+    } else {
+        "idle".into()
+    })
 }
 
 /// What the daemon remembers of a worker's last main-session `Stop`.
@@ -427,6 +455,34 @@ mod tests {
     }
 
     #[test]
+    fn view_carries_the_idle_reason() {
+        let r = rig();
+        stop(&r, 3, "Tests pass.", 100);
+        let slots = [slot(0, 100), slot(3, 100)];
+        r.coord.tick(&slots, &r.locks, &work(), 130);
+        let reason = |r: &crate::coord::tests::Rig| {
+            r.coord
+                .view()
+                .slots
+                .into_iter()
+                .find(|s| s.slot == 3)
+                .unwrap()
+                .idle_reason
+        };
+        assert_eq!(reason(&r).as_deref(), Some("ended turn: Tests pass."));
+        r.coord.tick(&slots, &r.locks, &work(), 160);
+        assert_eq!(
+            reason(&r).as_deref(),
+            Some("waiting on S0 (idle pickup, 0m)")
+        );
+        r.coord.tick(&slots, &r.locks, &work(), 290);
+        assert_eq!(
+            reason(&r).as_deref(),
+            Some("waiting on S0 (idle pickup, 2m)")
+        );
+    }
+
+    #[test]
     fn s0_not_running_sends_the_pickup_to_the_user() {
         let r = rig();
         stop(&r, 3, "Done for now.", 100);
@@ -519,6 +575,73 @@ mod tests {
         assert_eq!(
             idle_question(3, &idle(100), None, None, None, 130),
             "S3 ended its turn and has been idle 0m."
+        );
+    }
+
+    #[test]
+    fn idle_reason_examples() {
+        let base = idle(100);
+        let at = 220;
+        let with = |f: &dyn Fn(&mut SlotWaits)| {
+            let mut w = base.clone();
+            f(&mut w);
+            idle_reason(&w, at)
+        };
+        assert_eq!(with(&|w| w.running = false), None);
+        assert_eq!(with(&|w| w.working = true), None);
+        assert_eq!(
+            with(&|w| w.asked = true).as_deref(),
+            Some("asked a question")
+        );
+        assert_eq!(
+            with(&|w| w.permission = true).as_deref(),
+            Some("waiting on you: permission prompt")
+        );
+        assert_eq!(
+            with(&|w| w.approval = Some(7)).as_deref(),
+            Some("waiting on you: approval #7")
+        );
+        assert_eq!(
+            with(&|w| w.kickoff_waiting = true).as_deref(),
+            Some("waiting on you: kickoff go")
+        );
+        assert_eq!(
+            with(&|w| w.escalated_ask = Some(7)).as_deref(),
+            Some("waiting on you: ask #7")
+        );
+        assert_eq!(
+            with(&|w| w.idle_ask = Some((8, 100))).as_deref(),
+            Some("waiting on S0 (idle pickup, 2m)")
+        );
+        assert_eq!(
+            with(&|w| w.blocking_ask = Some((7, 100))).as_deref(),
+            Some("waiting on S0 (ask #7, 2m)")
+        );
+        assert_eq!(
+            with(&|w| w.done = Some("PR #44 up".into())).as_deref(),
+            Some("done, PR #44 up")
+        );
+        assert_eq!(
+            with(&|w| w.done = Some("merged and deployed".into())).as_deref(),
+            Some("done: merged and deployed")
+        );
+        assert_eq!(
+            with(&|w| w.last_words = Some("\nShall I go on with the docs?\nMore.".into()))
+                .as_deref(),
+            Some("ended turn: Shall I go on with the docs?")
+        );
+        let long = "x".repeat(100);
+        let cut = with(&|w| w.last_words = Some(long.clone())).unwrap();
+        assert_eq!(cut.chars().count(), "ended turn: ".len() + 80);
+        assert_eq!(idle_reason(&base, at).as_deref(), Some("idle"));
+        // Someone waiting on you comes before S0.
+        assert_eq!(
+            with(&|w| {
+                w.approval = Some(7);
+                w.blocking_ask = Some((8, 100));
+            })
+            .as_deref(),
+            Some("waiting on you: approval #7")
         );
     }
 }

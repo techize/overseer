@@ -2252,6 +2252,10 @@ pub enum AttentionKind {
     PrQuiet,
     /// A slot's branch is many commits behind the remote's main branch.
     BehindMain,
+    /// An ask S0 could not settle, or that reached you without it (#244).
+    S0Ask,
+    /// A kickoff card waiting for your go (#244).
+    Kickoff,
     /// A kind this build does not know, so a newer daemon cannot break an
     /// older client. Clients leave these out of what they show.
     #[serde(other)]
@@ -2637,6 +2641,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.items[0].kind, AttentionKind::Other);
+    }
+
+    #[test]
+    fn older_clients_read_the_new_kinds_as_other() {
+        // The kinds as a client from before #244 knew them.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Before {
+            NeedsYou,
+            #[serde(other)]
+            Other,
+        }
+        for (kind, name) in [
+            (AttentionKind::S0Ask, "\"s0_ask\""),
+            (AttentionKind::Kickoff, "\"kickoff\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), name);
+            assert_eq!(serde_json::from_str::<Before>(name).unwrap(), Before::Other);
+        }
+        assert_eq!(
+            serde_json::from_str::<Before>("\"needs_you\"").unwrap(),
+            Before::NeedsYou
+        );
     }
 
     #[test]
