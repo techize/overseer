@@ -7,10 +7,11 @@ use bytes::Bytes;
 use overseer_daemon::locks::targets::{default_patterns, load_patterns, Pattern};
 use overseer_daemon::{run, DaemonConfig};
 use overseer_proto::{
-    read_frame, write_frame, Activity, ActivityKind, ApprovalDecision, BashCheck, BoardView,
-    ClaimKind, CoordView, Event, Frame, HookEvent, HookKind, ItemKind, LockView, Plan,
-    PlanDecision, PlanSlot, PlanState, PlanTarget, PlanWorktree, RelayKind, RelayState, ReportKind,
-    Request, Response, Sender, SlotInfo, SlotState, SourceStatus, WorkItem, WorkView,
+    read_frame, write_frame, Activity, ActivityKind, ApprovalDecision, AskKind, AskReply, AskState,
+    BashCheck, BoardView, ClaimKind, CoordView, Event, Frame, HookEvent, HookKind, ItemKind,
+    LockView, Plan, PlanDecision, PlanSlot, PlanState, PlanTarget, PlanWorktree, RelayKind,
+    RelayState, ReportKind, Request, Response, Sender, SlotInfo, SlotState, SourceStatus, WorkItem,
+    WorkView,
 };
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
@@ -5402,6 +5403,92 @@ async fn approvals_go_when_the_session_ends() {
     assert!(cleared, "approval still shown after S3 exited");
     let resp = c.decide(1, ApprovalDecision::Approve).await;
     assert!(is_error(&resp, "no approval #1 is waiting"), "{resp:?}");
+}
+
+// ---- Asks (#244) ----
+
+impl Client {
+    async fn ask_s0(&mut self, slot: u8, question: &str) -> Response {
+        self.request(Request::AskS0 {
+            slot,
+            question: question.into(),
+            kind: AskKind::Approach,
+            blocking: true,
+            item: Some("DEMO-12".into()),
+        })
+        .await
+    }
+
+    async fn answer_ask(&mut self, id: i64, reply: AskReply) -> Response {
+        self.request(Request::AnswerAsk { id, reply }).await
+    }
+}
+
+#[tokio::test]
+async fn ask_answer_through_the_socket() {
+    let (s0, s3) = (box_stub("ask-s0"), box_stub("ask-s3"));
+    let d = start_daemon_with(temp_socket(), s0.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(0, &s0).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(0, HookKind::SessionStart)).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    assert_eq!(
+        c.ask_s0(3, "Which retry?").await,
+        Response::Text {
+            text: "ask #1 is with S0; the answer will be typed in here".into()
+        }
+    );
+    s0.read_until("Overseer: S3 asks (ask #1").await;
+    let resp = c
+        .request(Request::AnswerSlot {
+            from: Some(0),
+            ask: 1,
+            answer: "Use backoff.".into(),
+            source: "ticket description".into(),
+        })
+        .await;
+    assert_eq!(resp, Response::Ok);
+    s3.read_until("Overseer: S0 answers ask #1:").await;
+    let asks = c.board().await.coord.asks;
+    assert_eq!(asks[0].state, AskState::Answered);
+    assert_eq!(asks[0].answer.as_deref(), Some("Use backoff."));
+}
+
+#[tokio::test]
+async fn escalation_answered_by_the_user() {
+    let s3 = box_stub("escalate-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    let resp = c.ask_s0(3, "Which retry?").await;
+    assert!(matches!(resp, Response::Text { .. }), "{resp:?}");
+    let asks = c.coord().await.asks;
+    assert_eq!(asks[0].state, AskState::Escalated);
+    s3.read_until("Overseer: ask #1 is with the user.").await;
+    let resp = c.answer_ask(1, AskReply::GoWithYours).await;
+    assert!(is_error(&resp, "ask #1 has no default"), "{resp:?}");
+    let reply = AskReply::Answer {
+        text: "Use backoff.".into(),
+    };
+    assert_eq!(c.answer_ask(1, reply.clone()).await, Response::Ok);
+    // Typed in once S3 is idle again; here it is queued for it.
+    let to_s3: Vec<String> = c
+        .locks()
+        .await
+        .relays
+        .into_iter()
+        .filter(|r| r.to == 3)
+        .map(|r| r.text)
+        .collect();
+    assert!(
+        to_s3.contains(&"The user answers ask #1: Use backoff.".to_string()),
+        "{to_s3:?}"
+    );
+    let resp = c.answer_ask(1, reply).await;
+    assert!(is_error(&resp, "ask #1 is not waiting"), "{resp:?}");
+    assert_eq!(c.coord().await.asks[0].state, AskState::Settled);
 }
 
 #[tokio::test]

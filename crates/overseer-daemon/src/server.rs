@@ -1785,6 +1785,11 @@ fn handle_frame(
                     | Request::ProposePlan { .. }
                     | Request::ReportProgress { .. }
                     | Request::DecideApproval { .. }
+                    | Request::AskS0 { .. }
+                    | Request::AnswerSlot { .. }
+                    | Request::EscalateToUser { .. }
+                    | Request::AnswerAsk { .. }
+                    | Request::OverruleAsk { .. }
                     | Request::Hook(_)
             );
             let mut pending_attach = None;
@@ -2359,6 +2364,63 @@ fn handle_request(
         Request::DecideApproval { id, decision } => {
             ctx.coord.decide_approval(id, &decision, locks, unix_now())
         }
+        Request::AskS0 {
+            slot,
+            question,
+            kind,
+            blocking,
+            item,
+        } => {
+            let s0_live = slot_running(manager, 0);
+            let q = crate::coord::asks::AskQuestion {
+                question,
+                kind,
+                blocking,
+                item,
+            };
+            ctx.coord.ask_s0(slot, &q, s0_live, locks, unix_now())
+        }
+        Request::AnswerSlot {
+            from,
+            ask,
+            answer,
+            source,
+        } => ctx
+            .coord
+            .answer_slot(from, ask, &answer, &source, locks, unix_now()),
+        Request::EscalateToUser {
+            from,
+            ask,
+            need,
+            checked,
+            default,
+        } => {
+            let e = crate::coord::asks::EscalationAsk {
+                need,
+                checked,
+                default,
+            };
+            ctx.coord.escalate(from, ask, &e, locks, unix_now())
+        }
+        Request::AnswerAsk { id, reply } => {
+            let s0_live = slot_running(manager, 0);
+            ctx.coord.answer_ask(id, &reply, s0_live, locks, unix_now())
+        }
+        Request::OverruleAsk { id, text } => {
+            // Running or resumable: the slot's session can still be told.
+            let slot_live = match ctx.ledger.ask(id) {
+                Ok(Some(a)) => {
+                    valid_id(a.slot)
+                        && matches!(
+                            manager.lock().unwrap().list()[a.slot as usize].state,
+                            SlotState::Running { .. } | SlotState::Resumable { .. }
+                        )
+                }
+                _ => true,
+            };
+            ctx.coord
+                .overrule_ask(id, &text, slot_live, locks, unix_now())
+        }
         Request::ProposePlan { from, plan } => {
             let owned = ctx.coord.gather(ctx.plans);
             ctx.coord.propose(from, plan, &owned.facts(), unix_now())
@@ -2404,6 +2466,15 @@ fn handle_request(
             Response::Ok
         }
     }
+}
+
+/// True when slot `id` has a running session.
+fn slot_running(manager: &Manager, id: SlotId) -> bool {
+    valid_id(id)
+        && matches!(
+            manager.lock().unwrap().list()[id as usize].state,
+            SlotState::Running { .. }
+        )
 }
 
 /// What a slot near auto-compact is asked to do (#222).

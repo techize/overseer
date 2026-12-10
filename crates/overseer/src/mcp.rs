@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use overseer_proto::{
-    paths, slot_name, Client, ItemDetail, Plan, PlanSlot, Request, Response, SlotId,
+    paths, slot_name, AskKind, Client, ItemDetail, Plan, PlanSlot, Request, Response, SlotId,
 };
 use serde_json::{json, Value};
 
@@ -56,7 +56,7 @@ const NOT_IN_A_SLOT: &str = "This session is not in an Overseer slot.";
 type Call<'a> = dyn FnMut(Request) -> Result<Response, String> + 'a;
 
 fn tools() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "claim_target",
             "description": "Claim a shared target (for example repo:demo-api:main, uat/root, or an ArgoCD app) before changing it. If another session holds it you are queued and told when it is yours.",
@@ -305,7 +305,82 @@ fn tools() -> Value {
                 "required": ["title", "target", "notify", "draft"]
             }
         }
+    ]);
+    if let (Some(list), Value::Array(more)) = (tools.as_array_mut(), ask_tools()) {
+        list.extend(more);
+    }
+    tools
+}
+
+/// The tools for asking S0 and for S0's answers (#244), kept apart so one
+/// `json!` stays within the macro's recursion limit.
+fn ask_tools() -> Value {
+    json!([
+        {
+            "name": "ask_s0",
+            "description": "Ask S0, the coordinator, when you need to know what to do next, which approach to take, missing context, or whether you may take the ticket. Use kind scope for adding or dropping work, changing acceptance criteria or a Jira split; that goes to the user. The answer is typed in here. With blocking false, carry on meanwhile. Never covers an outward action.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The question, with what you already know."},
+                    "kind": {"type": "string", "enum": ["next", "approach", "context", "ownership", "scope"], "description": "What it is about."},
+                    "blocking": {"type": "boolean", "description": "True when you cannot go on without the answer."},
+                    "item": {"type": "string", "description": "The ticket or bead it is about, for example DEMO-12."}
+                },
+                "required": ["question", "kind", "blocking"]
+            }
+        },
+        {
+            "name": "answer_slot",
+            "description": "Coordinator only. Answer a slot's ask. The answer goes to the slot and into the decisions log the user reads. source is one line: where the answer came from.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ask": {"type": "integer", "description": "The ask number, 7 for ask #7."},
+                    "answer": {"type": "string", "description": "The answer. Empty only for an idle pickup you leave idle on purpose."},
+                    "source": {"type": "string", "description": "Where it came from, in one line: ticket description, #platform thread 9 Dec, my judgement."}
+                },
+                "required": ["ask", "answer", "source"]
+            }
+        },
+        {
+            "name": "escalate_to_user",
+            "description": "Coordinator only. Send an ask you cannot settle to the user as one item: need (one line), checked (up to 5 short lines of what you looked at and found) and default (what you would do). Once per ask.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ask": {"type": "integer", "description": "The ask number, 7 for ask #7."},
+                    "need": {"type": "string", "description": "What the slot needs, in one line."},
+                    "checked": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "What you looked at and found, one short line each."},
+                    "default": {"type": "string", "description": "What you would do. Required unless the kind is scope and you have no view."}
+                },
+                "required": ["ask", "need", "checked"]
+            }
+        }
     ])
+}
+
+/// An ask number: `7`, or `"7"` or `"#7"`.
+fn ask_arg(args: &Value) -> Result<i64, String> {
+    let bad = || "`ask` must be an ask number like 7".to_string();
+    match args.get("ask") {
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(bad),
+        Some(Value::String(s)) => s.trim().trim_start_matches('#').parse().map_err(|_| bad()),
+        Some(_) => Err(bad()),
+        None => Err("missing `ask`".into()),
+    }
+}
+
+/// The `kind` of an `ask_s0`.
+fn ask_kind_arg(args: &Value) -> Result<AskKind, String> {
+    Ok(match str_arg(args, "kind")? {
+        "next" => AskKind::Next,
+        "approach" => AskKind::Approach,
+        "context" => AskKind::Context,
+        "ownership" => AskKind::Ownership,
+        "scope" => AskKind::Scope,
+        _ => return Err("kind must be next, approach, context, ownership or scope".into()),
+    })
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
@@ -601,6 +676,33 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
                 Some(_) => str_list_arg(args, "commands")?,
             },
         }),
+        "ask_s0" => ToolPlan::Send(Request::AskS0 {
+            slot: own,
+            question: str_arg(args, "question")?.to_owned(),
+            kind: ask_kind_arg(args)?,
+            blocking: opt_bool_arg(args, "blocking")?
+                .ok_or_else(|| "missing `blocking`".to_string())?,
+            item: opt_str_arg(args, "item")?,
+        }),
+        "answer_slot" => ToolPlan::Send(Request::AnswerSlot {
+            from: slot,
+            ask: ask_arg(args)?,
+            answer: str_arg(args, "answer")?.to_owned(),
+            source: str_arg(args, "source")?.to_owned(),
+        }),
+        "escalate_to_user" => {
+            let checked = str_list_arg(args, "checked")?;
+            if checked.len() > 5 {
+                return Err("`checked` has at most 5 lines".into());
+            }
+            ToolPlan::Send(Request::EscalateToUser {
+                from: slot,
+                ask: ask_arg(args)?,
+                need: str_arg(args, "need")?.to_owned(),
+                checked,
+                default: opt_str_arg(args, "default")?,
+            })
+        }
         other => return Err(format!("unknown tool `{other}`")),
     })
 }
@@ -1133,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_nineteen_tools() {
+    fn tools_list_has_twenty_two_tools() {
         let (out, _) = call_with(&rpc("tools/list", json!({})), Some(1), Ok(Response::Ok));
         let out = out.unwrap();
         let names: Vec<&str> = out["result"]["tools"]
@@ -1163,10 +1265,83 @@ mod tests {
                 "request_status",
                 "report_progress",
                 "set_board_summary",
-                "request_approval"
+                "request_approval",
+                "ask_s0",
+                "answer_slot",
+                "escalate_to_user"
             ]
         );
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 22);
+    }
+
+    #[test]
+    fn ask_s0_is_from_the_calling_slot() {
+        let args = json!({
+            "question": "Which retry?",
+            "kind": "approach",
+            "blocking": true,
+            "item": "DEMO-12"
+        });
+        let (_, seen) = call_with(&tool("ask_s0", args), Some(3), Ok(Response::Ok));
+        assert_eq!(
+            seen[0],
+            Request::AskS0 {
+                slot: 3,
+                question: "Which retry?".into(),
+                kind: AskKind::Approach,
+                blocking: true,
+                item: Some("DEMO-12".into()),
+            }
+        );
+        let later = json!({"question": "q", "kind": "later", "blocking": false});
+        let (out, seen) = call_with(&tool("ask_s0", later), Some(3), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        let out = out.unwrap();
+        assert_eq!(out["error"]["code"], -32602);
+        assert!(out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("kind must be next, approach, context, ownership or scope"));
+        let no_blocking = json!({"question": "q", "kind": "next"});
+        let (out, seen) = call_with(&tool("ask_s0", no_blocking), Some(3), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn answer_and_escalate_send_the_caller() {
+        let args = json!({"ask": 7, "answer": "Use backoff.", "source": "ticket description"});
+        let (_, seen) = call_with(&tool("answer_slot", args), Some(0), Ok(Response::Ok));
+        assert_eq!(
+            seen[0],
+            Request::AnswerSlot {
+                from: Some(0),
+                ask: 7,
+                answer: "Use backoff.".into(),
+                source: "ticket description".into(),
+            }
+        );
+        let args =
+            json!({"ask": "#7", "need": "A retry policy", "checked": ["ticket description"]});
+        let (_, seen) = call_with(&tool("escalate_to_user", args), Some(0), Ok(Response::Ok));
+        assert_eq!(
+            seen[0],
+            Request::EscalateToUser {
+                from: Some(0),
+                ask: 7,
+                need: "A retry policy".into(),
+                checked: vec!["ticket description".into()],
+                default: None,
+            }
+        );
+        let six = json!({"ask": 7, "need": "n", "checked": ["1", "2", "3", "4", "5", "6"], "default": "d"});
+        let (out, seen) = call_with(&tool("escalate_to_user", six), Some(0), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+        let bad = json!({"ask": "seven", "answer": "a", "source": "s"});
+        let (out, seen) = call_with(&tool("answer_slot", bad), Some(0), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
     }
 
     fn demo_detail() -> ItemDetail {

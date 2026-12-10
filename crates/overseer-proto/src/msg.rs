@@ -1353,6 +1353,48 @@ pub enum Request {
         id: i64,
         decision: ApprovalDecision,
     },
+    /// A slot asks S0 (#244). Answered with `Response::Text`.
+    AskS0 {
+        slot: SlotId,
+        question: String,
+        kind: AskKind,
+        #[serde(default)]
+        blocking: bool,
+        /// The ticket or bead it is about.
+        #[serde(default)]
+        item: Option<String>,
+    },
+    /// S0 answers ask `ask`; `from` is the calling slot.
+    AnswerSlot {
+        #[serde(default)]
+        from: Option<SlotId>,
+        ask: i64,
+        answer: String,
+        /// Where the answer came from, in one line.
+        #[serde(default)]
+        source: String,
+    },
+    /// S0 sends ask `ask` to the user as one item.
+    EscalateToUser {
+        #[serde(default)]
+        from: Option<SlotId>,
+        ask: i64,
+        need: String,
+        #[serde(default)]
+        checked: Vec<String>,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    /// The user answers escalated ask `id`.
+    AnswerAsk {
+        id: i64,
+        reply: AskReply,
+    },
+    /// The user overrules S0's answer to ask `id`.
+    OverruleAsk {
+        id: i64,
+        text: String,
+    },
     /// Ask the daemon which build it runs.
     DaemonInfo,
     /// `Response::Text`: a slot's live screen as text, and what the relay
@@ -3068,6 +3110,46 @@ mod tests {
                 id: 7,
                 decision: ApprovalDecision::Skip,
             },
+            Request::AskS0 {
+                slot: 3,
+                question: "Which retry?".into(),
+                kind: AskKind::Approach,
+                blocking: true,
+                item: Some("DEMO-12".into()),
+            },
+            Request::AnswerSlot {
+                from: Some(0),
+                ask: 7,
+                answer: "Use backoff.".into(),
+                source: "ticket description".into(),
+            },
+            Request::EscalateToUser {
+                from: Some(0),
+                ask: 7,
+                need: "A retry policy".into(),
+                checked: vec!["ticket description".into()],
+                default: Some("Use backoff.".into()),
+            },
+            Request::AnswerAsk {
+                id: 7,
+                reply: AskReply::Answer {
+                    text: "Use jitter.".into(),
+                },
+            },
+            Request::AnswerAsk {
+                id: 7,
+                reply: AskReply::Pointer {
+                    text: "the 2pm call notes".into(),
+                },
+            },
+            Request::AnswerAsk {
+                id: 7,
+                reply: AskReply::GoWithYours,
+            },
+            Request::OverruleAsk {
+                id: 7,
+                text: "Use jitter too.".into(),
+            },
         ];
         for r in reqs {
             let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
@@ -3081,6 +3163,19 @@ mod tests {
             Request::RequestApproval { kind, target, notify, commands, .. }
                 if kind.is_empty() && target.is_empty() && notify.is_empty() && commands.is_empty()
         ));
+        let ask: Request =
+            serde_json::from_str(r#"{"type":"AskS0","slot":3,"question":"q","kind":"next"}"#)
+                .unwrap();
+        assert_eq!(
+            ask,
+            Request::AskS0 {
+                slot: 3,
+                question: "q".into(),
+                kind: AskKind::Next,
+                blocking: false,
+                item: None,
+            }
+        );
         // A view from an older daemon has no approvals.
         let mut old = serde_json::to_value(coord()).unwrap();
         old.as_object_mut().unwrap().remove("approvals");
