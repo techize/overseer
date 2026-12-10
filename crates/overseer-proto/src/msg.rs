@@ -642,6 +642,26 @@ pub struct ItemDetail {
     /// Why the fetch failed, when it did.
     #[serde(default)]
     pub error: Option<String>,
+    /// Who the ticket is assigned to in Jira, by display name.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// The tickets Jira links this one to.
+    #[serde(default)]
+    pub links: Vec<ItemLink>,
+}
+
+/// A ticket another links to, as the detail view shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemLink {
+    pub key: String,
+    /// How this ticket relates to it, from this ticket's side: `blocks`,
+    /// `is duplicated by`.
+    pub relation: String,
+    pub status: String,
+    /// It is being worked on: in progress or review in Jira, or owned by a
+    /// slot.
+    #[serde(default)]
+    pub in_flight: bool,
 }
 
 /// An open pull request.
@@ -3782,6 +3802,16 @@ mod tests {
     }
 
     #[test]
+    fn item_detail_without_assignee_or_links_parses() {
+        let d: ItemDetail = serde_json::from_str(
+            r#"{"key":"DEMO-1","kind":"Ticket","title":"T","status":"To Do"}"#,
+        )
+        .unwrap();
+        assert_eq!(d.assignee, None);
+        assert!(d.links.is_empty());
+    }
+
+    #[test]
     fn work_responses_round_trip() {
         for resp in [
             Response::Work(view()),
@@ -3802,6 +3832,8 @@ mod tests {
                 overview: None,
                 fetched_at: None,
                 error: None,
+                assignee: None,
+                links: vec![],
             }),
             Response::NeedsConfirm {
                 message: "S2 is busy".into(),

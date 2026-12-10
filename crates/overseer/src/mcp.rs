@@ -403,6 +403,10 @@ fn detail_text(d: &ItemDetail) -> String {
     if let Some(stage) = d.stage {
         out.push_str(&format!(" \u{b7} Stage: {}", stage.label()));
     }
+    if d.kind == overseer_proto::ItemKind::Ticket {
+        let who = d.assignee.as_deref().unwrap_or("unassigned");
+        out.push_str(&format!("\nAssignee: {who}"));
+    }
     out.push_str("\n\n");
     let body = d.body.as_deref().filter(|b| !b.trim().is_empty());
     let overview = d
@@ -427,6 +431,16 @@ fn detail_text(d: &ItemDetail) -> String {
     }
     if !d.depends_on.is_empty() {
         out.push_str(&format!("\n\nDepends on: {}", d.depends_on.join(", ")));
+    }
+    if !d.links.is_empty() {
+        out.push_str("\n\nLinks:");
+        for l in &d.links {
+            let flight = if l.in_flight { " \u{b7} in flight" } else { "" };
+            out.push_str(&format!(
+                "\n- {} ({}) {}{flight}",
+                l.key, l.relation, l.status
+            ));
+        }
     }
     if !d.prs.is_empty() {
         out.push_str("\n\nPull requests:");
@@ -1362,7 +1376,42 @@ mod tests {
             overview: None,
             fetched_at: None,
             error: None,
+            assignee: None,
+            links: vec![],
         }
+    }
+
+    #[test]
+    fn detail_text_shows_assignee_and_links() {
+        let d = ItemDetail {
+            assignee: Some("Alex Demo".into()),
+            links: vec![
+                overseer_proto::ItemLink {
+                    key: "DEMO-9".into(),
+                    relation: "is duplicated by".into(),
+                    status: "Done".into(),
+                    in_flight: false,
+                },
+                overseer_proto::ItemLink {
+                    key: "DEMO-14".into(),
+                    relation: "blocks".into(),
+                    status: "In Progress".into(),
+                    in_flight: true,
+                },
+            ],
+            ..demo_detail()
+        };
+        let text = detail_text(&d);
+        assert!(text.contains("\nAssignee: Alex Demo\n"), "{text}");
+        assert!(
+            text.contains(
+                "\n\nLinks:\n- DEMO-9 (is duplicated by) Done\n- DEMO-14 (blocks) In Progress \u{b7} in flight"
+            ),
+            "{text}"
+        );
+        let text = detail_text(&demo_detail());
+        assert!(text.contains("\nAssignee: unassigned\n"), "{text}");
+        assert!(!text.contains("Links:"));
     }
 
     #[test]
@@ -1399,7 +1448,7 @@ mod tests {
         assert_eq!(
             detail_text(&d),
             format!(
-                "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: High \u{b7} Stage: {label}\n\nLogin fails on retry.\n\nNotes:\ntried a reset\n\nDepends on: DEMO-3, DEMO-4\n\nPull requests:\n- demo-api #7 Retry the login\n\nChild beads:\n- ov-3 open Add the retry\n\nFolder: /demo/DEMO-12"
+                "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: High \u{b7} Stage: {label}\nAssignee: unassigned\n\nLogin fails on retry.\n\nNotes:\ntried a reset\n\nDepends on: DEMO-3, DEMO-4\n\nPull requests:\n- demo-api #7 Retry the login\n\nChild beads:\n- ov-3 open Add the retry\n\nFolder: /demo/DEMO-12"
             )
         );
     }
@@ -1413,11 +1462,11 @@ mod tests {
         };
         assert_eq!(
             detail_text(&d),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
         );
         assert_eq!(
             detail_text(&demo_detail()),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nNo description"
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nNo description"
         );
     }
 
@@ -1431,7 +1480,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&d),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nCould not fetch the description: acli failed\n\nLast fetched copy:\nLogin fails on retry."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nCould not fetch the description: acli failed\n\nLast fetched copy:\nLogin fails on retry."
         );
         let blank = ItemDetail {
             body: Some("  \n".into()),
@@ -1439,7 +1488,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&blank),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
         );
     }
 
@@ -1451,7 +1500,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&d),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nFrom the folder overview: A demo project."
         );
         let blank = ItemDetail {
             body: Some(" ".into()),
@@ -1459,7 +1508,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&blank),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nFrom the folder overview: A demo project."
         );
     }
 

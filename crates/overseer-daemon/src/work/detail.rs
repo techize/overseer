@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use overseer_proto::ItemLink;
 use serde_json::Value;
 
 /// How long a fetched detail stays fresh before a new open refetches it.
@@ -101,6 +102,10 @@ pub struct IssueDetail {
     pub status: String,
     pub priority: Option<String>,
     pub body: Option<String>,
+    /// The assignee's display name.
+    pub assignee: Option<String>,
+    /// Linked tickets; `in_flight` here is from Jira's status category only.
+    pub links: Vec<ItemLink>,
 }
 
 /// Whether `key` is safe to pass to `acli`, `bd` or a URL path.
@@ -151,11 +156,58 @@ pub fn parse_issue_detail(out: &str) -> Result<IssueDetail, String> {
         .get("description")
         .map(adf_to_text)
         .filter(|s| !s.trim().is_empty());
+    let assignee = f
+        .get("assignee")
+        .and_then(|a| {
+            a.get("displayName")
+                .and_then(Value::as_str)
+                .or_else(|| a.as_str())
+        })
+        .map(str::to_owned)
+        .filter(|a| !a.trim().is_empty());
+    let links = f
+        .get("issuelinks")
+        .and_then(Value::as_array)
+        .map(|all| all.iter().filter_map(issue_link).collect())
+        .unwrap_or_default();
     Ok(IssueDetail {
         title,
         status: named(f.get("status")).unwrap_or_default(),
         priority: named(f.get("priority")),
         body,
+        assignee,
+        links,
+    })
+}
+
+/// One of Jira's `issuelinks`: the other issue, with the relation read
+/// from this issue's side (the type's `outward` text for an `outwardIssue`,
+/// `inward` for an `inwardIssue`). In flight when Jira puts its status in
+/// the `indeterminate` category (in progress or review).
+fn issue_link(v: &Value) -> Option<ItemLink> {
+    let (other, side) = match (v.get("outwardIssue"), v.get("inwardIssue")) {
+        (Some(o), _) => (o, "outward"),
+        (None, Some(i)) => (i, "inward"),
+        (None, None) => return None,
+    };
+    let key = other.get("key").and_then(Value::as_str)?.to_owned();
+    let relation = v
+        .get("type")
+        .and_then(|t| t.get(side))
+        .and_then(Value::as_str)
+        .unwrap_or("relates to")
+        .to_owned();
+    let status = other.get("fields").and_then(|f| f.get("status"));
+    let in_flight = status
+        .and_then(|s| s.get("statusCategory"))
+        .and_then(|c| c.get("key"))
+        .and_then(Value::as_str)
+        == Some("indeterminate");
+    Some(ItemLink {
+        key,
+        relation,
+        status: named(status).unwrap_or_default(),
+        in_flight,
     })
 }
 
@@ -274,6 +326,31 @@ mod tests {
         let d = parse_issue_detail(r#"{"fields":{"summary":"S","description":null}}"#).unwrap();
         assert_eq!(d.body, None);
         assert_eq!(d.title, "S");
+    }
+
+    #[test]
+    fn issue_detail_reads_assignee_and_links() {
+        let d = parse_issue_detail(JIRA).unwrap();
+        assert_eq!(d.assignee.as_deref(), Some("Alex Demo"));
+        assert_eq!(
+            d.links,
+            vec![
+                ItemLink {
+                    key: "DEMO-9".into(),
+                    relation: "is duplicated by".into(),
+                    status: "Done".into(),
+                    in_flight: false,
+                },
+                ItemLink {
+                    key: "DEMO-14".into(),
+                    relation: "blocks".into(),
+                    status: "In Progress".into(),
+                    in_flight: true,
+                },
+            ]
+        );
+        let bare = parse_issue_detail(r#"{"fields":{"summary":"S","assignee":null}}"#).unwrap();
+        assert_eq!((bare.assignee, bare.links), (None, vec![]));
     }
 
     #[test]
