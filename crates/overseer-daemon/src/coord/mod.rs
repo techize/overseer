@@ -4,6 +4,7 @@
 //! Plans live in `plan`. Every change is announced with
 //! `Event::CoordChanged`.
 
+pub mod passes;
 pub mod plan;
 pub mod start;
 pub mod worktree;
@@ -24,7 +25,9 @@ use crate::locks::table::queue_kind_on;
 use crate::locks::targets::segments;
 use crate::locks::{local_hhmm, LockService};
 use crate::manager::valid_id;
+
 use crate::outward::{parse_command, Outward, Planned};
+pub use passes::{Call, OutwardVerdict, NOT_APPROVED};
 
 /// The longest summary or report, in characters.
 pub const MAX_TEXT: usize = 2000;

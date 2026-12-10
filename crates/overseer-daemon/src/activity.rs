@@ -110,6 +110,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
     if matches!(
         ev.event,
         HookKind::PreToolUse
+            | HookKind::PostToolUseFailure
             | HookKind::PermissionRequest
             | HookKind::PermissionDenied
             | HookKind::SubagentStop
@@ -145,6 +146,7 @@ pub fn apply(prev: Option<&Activity>, ev: &HookEvent, now: i64) -> Option<Activi
             (ActivityKind::Idle, None, None)
         }
         HookKind::PreToolUse
+        | HookKind::PostToolUseFailure
         | HookKind::PermissionRequest
         | HookKind::PermissionDenied
         | HookKind::SubagentStop

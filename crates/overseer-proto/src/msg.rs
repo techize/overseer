@@ -143,6 +143,8 @@ pub enum HookKind {
     Notification,
     Stop,
     PostToolUse,
+    /// A tool call ran and failed (#242); only approval passes read it.
+    PostToolUseFailure,
     /// Fires before a tool runs; carries the question for `AskUserQuestion`.
     PreToolUse,
     /// Claude is asking permission to run a tool.
@@ -1209,6 +1211,25 @@ pub enum Request {
         slot: SlotId,
     },
     CheckBash(BashCheck),
+    /// The guard asks about an MCP tool call that may be an outward action
+    /// (#242). Answered with `Verdict`.
+    CheckTool {
+        slot: SlotId,
+        tool: String,
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        input: serde_json::Value,
+    },
+    /// The `PermissionRequest` hook asks whether a call is an approved
+    /// outward action whose pass is armed (#242). Answered with
+    /// `Permission`.
+    AnswerPermission {
+        slot: SlotId,
+        tool: String,
+        input: serde_json::Value,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    },
     /// Queues a pathspec commit of `paths` in the 2ndBrain. `from` is
     /// `None` for you.
     Commit {
@@ -1799,6 +1820,11 @@ pub enum Response {
         /// A replacement Bash command to run instead of the original.
         #[serde(default)]
         rewrite: Option<String>,
+    },
+    /// The answer to `AnswerPermission`: true allows the call without
+    /// asking.
+    Permission {
+        allow: bool,
     },
     /// The request was accepted and is waiting, e.g. a queued claim.
     Queued {
@@ -3544,6 +3570,18 @@ mod tests {
                 cwd: Some(PathBuf::from("/tmp/demo-api")),
                 env: vec![("HOME".into(), "/tmp".into())],
             }),
+            Request::CheckTool {
+                slot: 3,
+                tool: "mcp__demo_slack__slack_send_message".into(),
+                tool_use_id: Some("tu2".into()),
+                input: serde_json::json!({"channel_id": "C1", "message": "Hi"}),
+            },
+            Request::AnswerPermission {
+                slot: 3,
+                tool: "Bash".into(),
+                input: serde_json::json!({"command": "bb pr merge 4"}),
+                cwd: Some(PathBuf::from("/tmp/demo-api")),
+            },
         ] {
             let json = serde_json::to_string(&req).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), req);
@@ -3565,6 +3603,8 @@ mod tests {
             Response::Queued {
                 message: "queued".into(),
             },
+            Response::Permission { allow: true },
+            Response::Permission { allow: false },
         ] {
             let json = serde_json::to_string(&resp).unwrap();
             assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
