@@ -481,12 +481,26 @@ fn heading(who: String, number: String, age: String, title: String) -> gpui::Div
         .child(title_cell(title))
 }
 
+/// One line that ends in an ellipsis when it does not fit, measured again
+/// whenever its width changes (see [`title_cell`]).
+pub(crate) trait OneLine: Styled + Sized {
+    fn one_line_ellipsis(self) -> Self {
+        self.overflow_hidden()
+            .whitespace_normal()
+            .line_clamp(1)
+            .text_ellipsis()
+    }
+}
+
+impl<T: Styled> OneLine for T {}
+
 /// A row's bold title that takes the room the row has left and ends in an
 /// ellipsis when it does not fit. The text sits in an absolute child, so
-/// it is measured at the cell's final width: GPUI keeps the first
-/// measurement of a line that does not wrap, which in a flex row is the
-/// whole row, and then clips the text with no ellipsis. An invisible line
-/// gives the cell its height.
+/// it is measured at the cell's final width. It is a wrapping line clamped
+/// to one: GPUI keeps the first measurement of a line that does not wrap
+/// (in a flex row, the whole row) and then clips it with no ellipsis,
+/// while a wrapping line is measured again at each new width. An
+/// invisible line gives the cell its height.
 pub(crate) fn title_cell(title: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .flex_1()
@@ -500,7 +514,7 @@ pub(crate) fn title_cell(title: impl Into<gpui::SharedString>) -> gpui::Div {
                 .top_0()
                 .left_0()
                 .right_0()
-                .truncate()
+                .one_line_ellipsis()
                 .text_color(rgb(colors::TEXT))
                 .child(title.into()),
         )

@@ -27,6 +27,7 @@ use overseer_proto::{
 use overseer_proto::usage::COMPACT_RED_PCT;
 
 use crate::app::{colors, open_external, OverseerApp};
+use crate::s0_view::OneLine;
 use crate::sprint_view::{is_http_url, slot_branches, TextTooltip};
 use crate::start_card::DraggedTicket;
 
@@ -1705,6 +1706,7 @@ impl OverseerApp {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_baseline()
                             .gap_3()
                             .child(
@@ -1721,12 +1723,19 @@ impl OverseerApp {
                             })),
                     )
                     .child(
+                        // Takes the room the title leaves: the source line
+                        // gives way first, the buttons never do.
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .justify_end()
+                            .items_center()
                             .gap_3()
                             .text_sm()
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_color(rgb(if need_you > 0 {
                                         colors::ORANGE
                                     } else if your_turn > 0 {
@@ -1748,23 +1757,47 @@ impl OverseerApp {
                                     &self.work,
                                     &self.locks,
                                 ))
-                                .map(|t| div().text_color(rgb(colors::MUTED)).child(t)),
+                                .map(|t| {
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(colors::MUTED))
+                                        .child(t)
+                                }),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(if sources_failing(&self.work) {
-                                        colors::ORANGE
-                                    } else {
-                                        colors::MUTED
-                                    }))
-                                    .child(source_line(&self.work, local_hhmm)),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .relative()
+                                    .child(div().invisible().child("Xg"))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .one_line_ellipsis()
+                                            .text_color(rgb(if sources_failing(&self.work) {
+                                                colors::ORANGE
+                                            } else {
+                                                colors::MUTED
+                                            }))
+                                            .child(source_line(&self.work, local_hhmm)),
+                                    ),
                             )
-                            .when(resumable_count(&self.slots) > 0, |d| {
-                                d.child(resume_all_button(cx))
-                            })
-                            .child(eod_button(cx))
-                            .child(palette_button(cx))
-                            .child(refresh_button(self.refreshing_work, cx)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(resumable_count(&self.slots) > 0, |d| {
+                                        d.child(resume_all_button(cx))
+                                    })
+                                    .child(eod_button(cx))
+                                    .child(palette_button(cx))
+                                    .child(refresh_button(self.refreshing_work, cx)),
+                            ),
                     ),
             )
             // A notes folder Overseer would not take: notes stay off until
