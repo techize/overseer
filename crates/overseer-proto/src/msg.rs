@@ -898,6 +898,10 @@ pub enum RelayKind {
     /// A question to S0 or an answer about ask `ask` (#244), sent by
     /// Overseer. It never counts toward a worker's one waiting message.
     Ask { ask: i64 },
+    /// A kind this build does not know, from a newer daemon. Treated as a
+    /// note.
+    #[serde(other)]
+    Other,
 }
 
 /// A message from one session (or Overseer, or you) to a slot's session.
@@ -3893,6 +3897,15 @@ mod tests {
                 to: Some(2),
             }
         );
+    }
+
+    #[test]
+    fn an_unknown_relay_kind_reads_as_other() {
+        let json = r#"{"id":1,"at":2,"from":{"type":"Overseer"},"to":3,"text":"hi","state":"Pending","delivered_at":null,"dropped_at":null,"kind":{"type":"Recall","ask":7}}"#;
+        let relay: Relay = serde_json::from_str(json).unwrap();
+        assert_eq!(relay.kind, RelayKind::Other);
+        let back = serde_json::to_string(&relay).unwrap();
+        assert_eq!(serde_json::from_str::<Relay>(&back).unwrap(), relay);
     }
 
     #[test]

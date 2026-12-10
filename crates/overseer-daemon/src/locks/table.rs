@@ -140,7 +140,7 @@ pub(crate) const SESSION_ENDED: &str = "session ended";
 /// The `kind` and `ref` columns for a relay kind.
 fn relay_kind_cols(k: &RelayKind) -> (&'static str, Option<String>) {
     match k {
-        RelayKind::Note => ("note", None),
+        RelayKind::Note | RelayKind::Other => ("note", None),
         RelayKind::Kickoff { plan } => ("kickoff", Some(plan.to_string())),
         RelayKind::Lock { target } => ("lock", Some(target.clone())),
         RelayKind::Ask { ask } => ("ask", Some(ask.to_string())),
