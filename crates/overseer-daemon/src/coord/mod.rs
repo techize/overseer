@@ -122,12 +122,14 @@ pub fn approval_relay(
         ApprovalDecision::Edit { .. } => ("Approved with changes", "The edited text"),
         _ => ("Approved", "The text"),
     };
-    let text = match path {
-        Some(p) => format!(" {which} is in {}.", p.display()),
-        None => String::new(),
+    let text = match (path, decision) {
+        (Some(p), _) => format!(" {which} is in {}. ", p.display()),
+        // No command reads the text file, so the edit goes in the relay.
+        (None, ApprovalDecision::Edit { text }) => format!(" Use this text instead:\n{text}\n"),
+        (None, _) => " ".into(),
     };
     format!(
-        "{head}: {title} (#{id}).{text} Run exactly this, once:\n{}",
+        "{head}: {title} (#{id}).{text}Run exactly this, once:\n{}",
         filled.join("\n")
     )
 }
@@ -536,7 +538,8 @@ impl CoordService {
         };
         let path = self.text_path(approval.id);
         let uses_text = planned.iter().any(Planned::uses_text);
-        if uses_text {
+        let edited = matches!(decision, ApprovalDecision::Edit { .. });
+        if uses_text || edited {
             write_private(&path, text)
                 .map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
         }
@@ -962,6 +965,31 @@ mod tests {
         assert_eq!(passes.len(), 1);
         assert_eq!(passes[0].command, filled);
         assert_eq!(passes[0].label, "DEMO-12 comment");
+    }
+
+    #[test]
+    fn an_edit_with_no_text_file_still_relays_the_text() {
+        let r = rig();
+        r.coord
+            .request_approval(3, &ask("", &["bb pr merge 4"]), 10);
+        let edit = ApprovalDecision::Edit {
+            text: "Merging after the build.".into(),
+        };
+        assert_eq!(
+            r.coord.decide_approval(1, &edit, &r.locks, 20),
+            Response::Ok
+        );
+        let path = r.coord.text_path(1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Merging after the build."
+        );
+        let relays = r.ledger.lock_view(10, 3600).unwrap().relays;
+        assert_eq!(
+            relays[0].text,
+            "Approved with changes: Comment on DEMO-12 (#1). Use this text instead:\n\
+             Merging after the build.\nRun exactly this, once:\nbb pr merge 4"
+        );
     }
 
     #[test]
