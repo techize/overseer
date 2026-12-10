@@ -238,7 +238,66 @@ impl CoordService {
     }
 }
 
+/// The relay that tells a slot its kickoff was cancelled by `by`.
+pub fn cancel_relay(key: &str, by: &str) -> String {
+    format!(
+        "{by} cancelled the kickoff for {key}. Stop the kickoff steps and wait for the next message."
+    )
+}
+
 impl CoordService {
+    /// Removes `slot`'s kickoff: its context ask is withdrawn, its move
+    /// approval dropped and its unused passes spent. `Ok(None)` when it has
+    /// none. Announces nothing.
+    pub(crate) fn drop_kickoff(
+        &self,
+        slot: SlotId,
+        locks: &LockService,
+        now: i64,
+    ) -> anyhow::Result<Option<String>> {
+        locks.change("cancel kickoff", |conn| {
+            let Some(k) = crate::ledger::cancel_kickoff_on(conn, slot, now)? else {
+                return Ok(None);
+            };
+            for id in withdraw_asks_on(conn, slot, Some(&[AskKind::Context]), now)? {
+                drop_ask_relays_on(conn, id, "the kickoff was cancelled", now)?;
+            }
+            Ok(Some(k.item))
+        })
+    }
+
+    /// `cancel_kickoff`: S0 (`from` 0) or the user (`from` none) cancels
+    /// `slot`'s kickoff, so a stale one blocks no later plan entry. The
+    /// slot is told to stop the kickoff steps.
+    pub fn cancel_kickoff(
+        &self,
+        from: Option<SlotId>,
+        slot: SlotId,
+        locks: &LockService,
+        now: i64,
+    ) -> Response {
+        if let Err(message) = super::coordinator_only(from, "cancel a kickoff") {
+            return error(message);
+        }
+        if !super::valid_id(slot) || slot == 0 {
+            return error(format!("invalid slot id {slot}"));
+        }
+        let name = slot_name(slot);
+        let key = match self.drop_kickoff(slot, locks, now) {
+            Ok(Some(key)) => key,
+            Ok(None) => return error(format!("{name} has no kickoff")),
+            Err(e) => return error(format!("ledger: {e:#}")),
+        };
+        let by = if from.is_some() { "S0" } else { "The user" };
+        if let Err(e) = self.tell(locks, slot, &cancel_relay(&key, by), now) {
+            tracing::warn!("telling {name} its kickoff was cancelled: {e:#}");
+        }
+        self.announce();
+        Response::Text {
+            text: format!("The kickoff for {key} on {name} is cancelled."),
+        }
+    }
+
     /// `request_go` (step 8): puts `slot`'s kickoff on the board for the
     /// user's go. A ticket's In Progress move commands are checked as a
     /// `request_approval`'s are and stored as an approval of kind
@@ -1107,10 +1166,11 @@ mod tests {
             ),
             "S3 has ended"
         );
+        // The session's end cancels the kickoff, so a stale row blocks no
+        // later plan entry.
         k.r.coord.session_ended(3, &k.r.locks);
         assert_eq!(approval_state(&k.r, id), "dropped");
-        let row = k.r.ledger.kickoff(3).unwrap().unwrap();
-        assert_eq!(row.state, KickoffState::Running);
+        assert!(k.r.ledger.kickoff(3).unwrap().is_none());
         // A late Go finds no card.
         assert_eq!(
             refusal(
@@ -1120,10 +1180,81 @@ mod tests {
             ),
             "S3 has no kickoff waiting for go"
         );
-        // The resumed slot asks again.
+        assert_eq!(
+            refusal(k.r.coord.request_go(3, &go(&[ASSIGN]), 50)),
+            "there is no kickoff waiting for request_go"
+        );
+    }
+
+    #[tokio::test]
+    async fn s0_or_the_user_cancels_a_kickoff() {
+        let r = rig();
+        let items = [ticket("DEMO-12", ItemKind::Ticket)];
+        let ask = r
+            .coord
+            .begin_kickoff(3, &entry(3, "DEMO-12"), &items, None, true, &r.locks, 10)
+            .unwrap()
+            .unwrap();
+        r.coord.request_go(3, &go(&[ASSIGN]), 20);
+        let id = r
+            .ledger
+            .kickoff(3)
+            .unwrap()
+            .unwrap()
+            .move_approval
+            .unwrap()
+            .id;
+        assert_eq!(
+            refusal(r.coord.cancel_kickoff(Some(2), 3, &r.locks, 30)),
+            "only the coordinator (S0) can cancel a kickoff"
+        );
+        assert_eq!(
+            r.coord.cancel_kickoff(Some(0), 3, &r.locks, 30),
+            Response::Text {
+                text: "The kickoff for DEMO-12 on S3 is cancelled.".into()
+            }
+        );
+        assert!(r.ledger.kickoff(3).unwrap().is_none());
+        assert!(r.coord.view().kickoffs.is_empty());
+        assert_eq!(approval_state(&r, id), "dropped");
+        assert_eq!(
+            r.ledger.ask(ask).unwrap().unwrap().state,
+            AskState::Withdrawn
+        );
+        assert_eq!(
+            pending_to(&r, 3).last().unwrap().text,
+            "S0 cancelled the kickoff for DEMO-12. Stop the kickoff steps and wait for the next message."
+        );
+        // Nothing left: a second cancel says so, and git push is no longer held.
+        assert_eq!(
+            refusal(r.coord.cancel_kickoff(None, 3, &r.locks, 40)),
+            "S3 has no kickoff"
+        );
+        assert!(!r.coord.push_before_go(3, "git push", Path::new("/w")));
+    }
+
+    #[tokio::test]
+    async fn cancel_after_go_withdraws_the_passes() {
+        let k = kick(false, false).await;
+        let c = &k.r.coord;
+        c.request_go(3, &go(&[ASSIGN, MOVE, COMMENT]), 20);
+        c.decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 30)
+            .await;
+        let relays = pending_to(&k.r, 3);
+        k.r.ledger
+            .mark_relays_delivered(&[relays[0].id], 40)
+            .unwrap();
+        assert_eq!(k.r.ledger.usable_passes(3, "Bash", 40).unwrap().len(), 3);
         assert!(matches!(
-            k.r.coord.request_go(3, &go(&[ASSIGN]), 50),
+            c.cancel_kickoff(None, 3, &k.r.locks, 50),
             Response::Text { .. }
         ));
+        assert!(k.r.ledger.usable_passes(3, "Bash", 50).unwrap().is_empty());
+        assert!(!k.r.ledger.has_live_pass(3, 50).unwrap());
+        assert!(pending_to(&k.r, 3)
+            .last()
+            .unwrap()
+            .text
+            .starts_with("The user cancelled the kickoff for DEMO-12."));
     }
 }

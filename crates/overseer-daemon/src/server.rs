@@ -1820,6 +1820,7 @@ fn handle_frame(
                     | Request::EscalateToUser { .. }
                     | Request::AnswerAsk { .. }
                     | Request::OverruleAsk { .. }
+                    | Request::CancelKickoff { .. }
                     | Request::Hook(_)
             );
             let mut pending_attach = None;
@@ -2484,6 +2485,9 @@ fn handle_request(
                 move_comment,
             };
             ctx.coord.request_go(slot, &go, unix_now())
+        }
+        Request::CancelKickoff { from, slot } => {
+            ctx.coord.cancel_kickoff(from, slot, locks, unix_now())
         }
         Request::ProposePlan { from, plan } => {
             let owned = ctx.coord.gather(ctx.plans);

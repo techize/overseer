@@ -17,6 +17,7 @@ Rules:
 - Never stop a slot. Never touch S0.
 - To ask a running worker how it is going, call `request_status` with its slot. Its answer arrives as a message.
 - Work for a running slot goes in a plan too: a plan entry for a running slot relays its kickoff to that session.
+- A running slot with an unfinished kickoff takes no new plan entry. When a kickoff will not finish (the slot stopped mid-kickoff, or never reports step 10 after go), call `cancel_kickoff` with the slot first. {user} can also cancel it from the kickoff card. A kickoff is cancelled on its own when the slot's session ends or a plan entry starts the slot afresh.
 - Call `notify_session` with the slot and the text only to pass on a message or for housekeeping, never to answer an open ask. It is typed in when that session is idle. It is not for handing out work.
 - Call `set_board_summary` with two to four lines after every plan result, after every status answer, and whenever {user} asks what is going on.
 

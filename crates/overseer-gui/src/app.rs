@@ -1169,7 +1169,9 @@ impl OverseerApp {
             _ => None,
         };
         let decided_kickoff = match &req {
-            Request::DecideKickoff { slot, .. } => Some(*slot),
+            Request::DecideKickoff { slot, .. } | Request::CancelKickoff { slot, .. } => {
+                Some(*slot)
+            }
             _ => None,
         };
         let undismiss = match &req {

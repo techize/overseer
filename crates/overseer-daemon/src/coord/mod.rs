@@ -592,29 +592,12 @@ impl CoordService {
             Ok(n) => changed |= n > 0,
             Err(e) => tracing::warn!("dropping {}'s approvals: {e:#}", slot_name(slot)),
         }
-        // A card waiting for go has lost its approval: the slot asks again
-        // with request_go if it comes back (#244).
+        // The kickoff goes with the session (#244): a stale row would
+        // block every later plan entry for the slot.
         if slot != 0 {
-            let waiting = self
-                .ledger
-                .kickoff(slot)
-                .ok()
-                .flatten()
-                .is_some_and(|k| k.state == overseer_proto::KickoffState::WaitingGo);
-            if waiting {
-                let back = self.ledger.transaction(|conn| {
-                    crate::ledger::set_kickoff_state_on(
-                        conn,
-                        slot,
-                        overseer_proto::KickoffState::Running,
-                        None,
-                        now,
-                    )
-                });
-                match back {
-                    Ok(_) => changed = true,
-                    Err(e) => tracing::warn!("{}'s kickoff card: {e:#}", slot_name(slot)),
-                }
+            match self.drop_kickoff(slot, locks, now) {
+                Ok(dropped) => changed |= dropped.is_some(),
+                Err(e) => tracing::warn!("cancelling {}'s kickoff: {e:#}", slot_name(slot)),
             }
         }
         match self.asks_on_session_end(slot, locks, now) {

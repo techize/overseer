@@ -1447,6 +1447,13 @@ pub enum Request {
         slot: SlotId,
         decision: KickoffDecision,
     },
+    /// S0 (`from` 0) or the user (`from` none) cancels `slot`'s kickoff:
+    /// its card, its move approval and any passes go.
+    CancelKickoff {
+        #[serde(default)]
+        from: Option<SlotId>,
+        slot: SlotId,
+    },
     /// Ask the daemon which build it runs.
     DaemonInfo,
     /// `Response::Text`: a slot's live screen as text, and what the relay
@@ -3296,6 +3303,14 @@ mod tests {
                 decision: KickoffDecision::EditComment {
                     text: "Picked up today.".into(),
                 },
+            },
+            Request::CancelKickoff {
+                from: Some(0),
+                slot: 3,
+            },
+            Request::CancelKickoff {
+                from: None,
+                slot: 3,
             },
         ];
         for r in reqs {

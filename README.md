@@ -634,7 +634,9 @@ trimming):
   `escalate_to_user`: it shows in the same list as one row with the slot,
   the ticket, what the slot needs, what S0 checked and S0's default.
   Reply types your answer in (tick `S0 should look here` to send it to S0
-  as a pointer instead), and Go with yours takes S0's default. An ask S0
+  as a pointer instead; not for a scope ask, which S0 cannot answer), Go
+  with yours takes S0's default, and on an idle pickup Leave idle types
+  nothing in and leaves the slot be until it next does something. An ask S0
   does not answer in time (`s0_answer_secs` after it was typed into S0,
   or `s0_ask_secs` after it was asked, twice that for an ask that does not
   block) and every ask while S0 is not running comes to you the same way.
@@ -652,8 +654,11 @@ trimming):
   the move and puts the worktree on the ticket's branch (the next free
   name when it is taken); Edit comment does the same with your text; Go,
   keep in To Do skips the move; Steer sends the slot back to step 8 with
-  a line from you. A slot with an unfinished kickoff takes no new plan
-  entry until it finishes or is stopped.
+  a line from you; Cancel kickoff drops the card, its move and any unused
+  passes. A slot with an unfinished kickoff takes no new plan entry until
+  it finishes or S0 cancels it with `cancel_kickoff`, and its `git push`
+  is refused until go. A kickoff is cancelled when the slot's session
+  ends or a plan entry starts the slot afresh.
 - A worker that ends its turn and stays idle for a minute, with nothing
   waiting on anyone, is picked up: Overseer asks S0 why, with the slot's
   last message, its last progress and its kickoff step. S0 steers it,

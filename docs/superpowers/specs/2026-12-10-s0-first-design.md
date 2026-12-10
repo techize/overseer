@@ -237,7 +237,7 @@ Buttons:
 
 A proposed split is shown, but Go never applies it. The slot carries it out as later approvals and `ask_s0` scope asks, each of which the user sees.
 
-**Starts that skip the drop card.** `ctl start` with a bare prompt starts no kickoff (it has no ticket). A resumed session keeps its kickoff row, and the slot reports where it is. A plan entry from S0 for a running slot relays the kickoff steps to it like any kickoff.
+**Starts that skip the drop card.** `ctl start` with a bare prompt starts no kickoff (it has no ticket). A kickoff is cancelled when the slot's session ends or a new plan entry starts the slot afresh, so a resumed session has no kickoff row. A plan entry from S0 for a running slot relays the kickoff steps to it like any kickoff.
 
 ### Data for the dashboard (step 3)
 
@@ -268,7 +268,7 @@ The state badge's "waiting on S0" is derived: the slot has an open blocking ask.
 - `ReportProgress` gains `step` and `step_state` (both `serde(default)`).
 - `ItemDetail` gains `assignee` and `links` (`serde(default)`).
 - New `AttentionKind`s: `S0Ask` and `Kickoff`. Older clients read them as `Other` and leave them out.
-- MCP tools: `ask_s0` and `request_go` for slots. `answer_slot` and `escalate_to_user` for S0, refused from any other slot (`coordinator_only`). The tool-count test goes from 19 to 23.
+- MCP tools: `ask_s0` and `request_go` for slots. `answer_slot`, `escalate_to_user` and `cancel_kickoff` for S0, refused from any other slot (`coordinator_only`). The tool-count test goes from 19 to 24.
 
 ## Failure cases
 
@@ -348,7 +348,7 @@ These answers to the builder check are design calls. They hold unless the user o
 1. **Open asks:** the limit is one *blocking* ask per slot. The daemon files a `context` ask at kickoff that doesn't block the slot, and it doesn't count toward the limit.
 2. **Existing ticket branch:** if the ticket's branch already exists, the worktree checks it out as it is and prep runs on it, so earlier work isn't hidden. Only a new ticket starts fresh from main. Nothing is pushed before Go in either case, because pushes are held back until approval.
 3. **Kickoffs:** one kickoff per slot, keyed on the slot's first work item. Its branch name comes from that item's key. Other items in the same plan entry are listed on the kickoff card and move with it. The `kickoffs` row stores the key, branch, repo and path, so Go still works after a daemon restart.
-4. **New plan entry for a running slot:** refused while that slot has an unfinished kickoff. S0 has to finish or cancel the kickoff first.
+4. **New plan entry for a running slot:** refused while that slot has an unfinished kickoff. S0 has to finish or cancel the kickoff first: S0 cancels with the `cancel_kickoff` tool, the user with Cancel kickoff on the kickoff card. Cancel withdraws the kickoff's pending In Progress move approval and any unused passes, and tells the slot to stop the kickoff steps. A kickoff is also cancelled on its own when the slot's session ends or a new plan entry starts the slot afresh.
 5. **Asks and the relay limit:** asks are their own relay kind and don't count toward `notify_session`'s one-waiting-message limit. A slot can have one open ask and one housekeeping message at the same time.
 
 ## Answers to the questions for the user

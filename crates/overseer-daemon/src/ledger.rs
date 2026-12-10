@@ -885,6 +885,38 @@ pub(crate) fn set_kickoff_state_on(
     Ok(n == 1)
 }
 
+/// Removes `slot`'s kickoff (#244): its move approval, if still pending,
+/// is dropped and the passes it made that are not used yet are spent.
+/// Returns the kickoff as it was.
+pub(crate) fn cancel_kickoff_on(
+    conn: &Connection,
+    slot: SlotId,
+    now: i64,
+) -> Result<Option<Kickoff>> {
+    let Some(k) = kickoffs_where(conn, "WHERE slot = ?1", rusqlite::params![slot])?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    if let Some(a) = &k.move_approval {
+        conn.execute(
+            "UPDATE approvals SET state = 'dropped', decided_at = ?2
+             WHERE id = ?1 AND state = 'pending'",
+            rusqlite::params![a.id, now],
+        )?;
+        conn.execute(
+            "UPDATE passes SET used_at = ?2 WHERE approval = ?1 AND used_at IS NULL",
+            rusqlite::params![a.id, now],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM kickoffs WHERE slot = ?1",
+        rusqlite::params![slot],
+    )?;
+    Ok(Some(k))
+}
+
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
 

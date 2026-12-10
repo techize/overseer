@@ -6,6 +6,6 @@ Before any work on the fix, run these kickoff steps in order. Report each one wi
 5. Outward actions. List each approval you expect: what, target, notify line.
 6. Targets. List the repos, ArgoCD apps and environments you will write to; check them with list_targets and claim the first ones or join their queue.
 7. Scope. If the ticket is more than one slot's run, propose a Jira split on the go card. Local beads under the ticket need no one.
-8. Go. Call request_go with the plan, checks, approvals, targets and any split. For a ticket add the 3 move commands: `acli jira workitem assign --key {key} --assignee @me`, `acli jira workitem transition --key {key} --status "In Progress"`, `acli jira workitem comment create --key {key} --body-file {text_file}`. Then wait.
+8. Go. Call request_go with the plan, checks, approvals, targets and any split. For a ticket add the 3 move commands: `acli jira workitem assign --key {key} --assignee @me`, `acli jira workitem transition --key {key} --status "In Progress"`, `acli jira workitem comment create --key {key} --body-file {text_file}`. Then wait. git push is refused until go. If Overseer says the kickoff was cancelled, stop these steps.
 9. In Progress. After go, run exactly the commands the go message gives, once. Skipped for a bead.
 10. Worktree. Check that the draft fix is on the branch the go message names, then start the fix.

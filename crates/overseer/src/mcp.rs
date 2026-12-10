@@ -402,6 +402,17 @@ fn ask_tools() -> Value {
                 },
                 "required": ["plan"]
             }
+        },
+        {
+            "name": "cancel_kickoff",
+            "description": "Coordinator only. Cancel a slot's kickoff that will not finish: the slot stopped mid-kickoff, or never reported step 10 after go. Its card, its In Progress move approval and any unused passes go, and the slot is told to stop the kickoff steps. Then you can give the slot a new plan entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slot": {"type": ["string", "integer"], "description": "The slot, S3 or 3."}
+                },
+                "required": ["slot"]
+            }
         }
     ])
 }
@@ -817,6 +828,13 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
                 Some(_) => str_list_arg(args, "move_commands")?,
             },
             move_comment: opt_str_arg(args, "move_comment")?.unwrap_or_default(),
+        }),
+        "cancel_kickoff" => ToolPlan::Send(Request::CancelKickoff {
+            from: slot,
+            slot: args
+                .get("slot")
+                .and_then(slot_arg)
+                .ok_or_else(|| "`slot` must be a slot like S3 or 3".to_string())?,
         }),
         other => return Err(format!("unknown tool `{other}`")),
     })
@@ -1384,10 +1402,36 @@ mod tests {
                 "ask_s0",
                 "answer_slot",
                 "escalate_to_user",
-                "request_go"
+                "request_go",
+                "cancel_kickoff"
             ]
         );
-        assert_eq!(names.len(), 23);
+        assert_eq!(names.len(), 24);
+    }
+
+    #[test]
+    fn cancel_kickoff_sends_the_caller_and_the_slot() {
+        for slot in [json!(3), json!("S3")] {
+            let (_, seen) = call_with(
+                &tool("cancel_kickoff", json!({ "slot": slot })),
+                Some(0),
+                Ok(Response::Ok),
+            );
+            assert_eq!(
+                seen[0],
+                Request::CancelKickoff {
+                    from: Some(0),
+                    slot: 3
+                }
+            );
+        }
+        let (out, seen) = call_with(
+            &tool("cancel_kickoff", json!({"slot": "three"})),
+            Some(0),
+            Ok(Response::Ok),
+        );
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
     }
 
     #[test]

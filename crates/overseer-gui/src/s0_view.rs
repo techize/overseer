@@ -323,6 +323,11 @@ pub fn decide_kickoff(slot: SlotId, d: KickoffDecision) -> Request {
     Request::DecideKickoff { slot, decision: d }
 }
 
+/// The user's Cancel kickoff on `slot`'s card.
+pub fn cancel_kickoff(slot: SlotId) -> Request {
+    Request::CancelKickoff { from: None, slot }
+}
+
 /// What a one-line S0 box is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxFor {
@@ -496,12 +501,17 @@ impl OverseerApp {
 
     /// Sends a decision on `slot`'s kickoff card and hides it.
     pub(crate) fn s0_decide(&mut self, slot: SlotId, d: KickoffDecision, cx: &mut Context<Self>) {
+        self.s0_kickoff_request(slot, decide_kickoff(slot, d), cx);
+    }
+
+    /// Sends `req` about `slot`'s kickoff card and hides it.
+    fn s0_kickoff_request(&mut self, slot: SlotId, req: Request, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
         self.status = None;
         self.kickoffs_sent.insert(slot);
-        self.send(decide_kickoff(slot, d), cx);
+        self.send(req, cx);
         cx.notify();
     }
 
@@ -724,35 +734,41 @@ impl OverseerApp {
                     .approval_edit
                     .as_ref()
                     .filter(|e| Some(e.id) == move_id);
-                let buttons = div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        button(("kickoff-go", n), "Go", colors::ACCENT).on_click(cx.listener(
-                            move |this, _, _, cx| this.s0_decide(slot, KickoffDecision::Go, cx),
-                        )),
-                    )
-                    .children(move_id.map(|id| {
-                        button(("kickoff-edit", n), "Edit comment", colors::TEXT_DIM).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_approval_edit(id, window, cx)
-                            }),
-                        )
-                    }))
-                    .child(
-                        button(("kickoff-steer", n), "Steer", colors::TEXT_DIM).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_s0_box(BoxFor::Steer(slot), window, cx)
-                            }),
-                        ),
-                    )
-                    .children(move_id.map(|_| {
-                        button(("kickoff-keep", n), "Go, keep in To Do", colors::MUTED).on_click(
+                let buttons =
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(button(("kickoff-go", n), "Go", colors::ACCENT).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.s0_decide(slot, KickoffDecision::GoKeepStage, cx)
+                                this.s0_decide(slot, KickoffDecision::Go, cx)
                             }),
+                        ))
+                        .children(move_id.map(|id| {
+                            button(("kickoff-edit", n), "Edit comment", colors::TEXT_DIM).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_approval_edit(id, window, cx)
+                                }),
+                            )
+                        }))
+                        .child(
+                            button(("kickoff-steer", n), "Steer", colors::TEXT_DIM).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_s0_box(BoxFor::Steer(slot), window, cx)
+                                }),
+                            ),
                         )
-                    }));
+                        .children(move_id.map(|_| {
+                            button(("kickoff-keep", n), "Go, keep in To Do", colors::MUTED)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.s0_decide(slot, KickoffDecision::GoKeepStage, cx)
+                                }))
+                        }))
+                        .child(
+                            button(("kickoff-cancel", n), "Cancel kickoff", colors::MUTED)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.s0_kickoff_request(slot, cancel_kickoff(slot), cx)
+                                })),
+                        );
                 let open = self.kickoff_open.contains(&slot);
                 let plan = div()
                     .id(("kickoff-plan", n))
@@ -988,6 +1004,17 @@ mod tests {
         }];
         let rows = escalation_rows(&v, &HashSet::new(), 600);
         assert!(rows[0].can_leave_idle && rows[0].can_point);
+    }
+
+    #[test]
+    fn cancel_kickoff_is_from_the_user() {
+        assert_eq!(
+            cancel_kickoff(3),
+            Request::CancelKickoff {
+                from: None,
+                slot: 3
+            }
+        );
     }
 
     #[test]
