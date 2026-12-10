@@ -359,3 +359,31 @@ The user took the recommended answer on all four (10 December 2026):
 2. One Go on the kickoff card also approves the In Progress move: assign, transition and the "picked up" comment.
 3. Only Jira-visible changes count as scope changes that need the user: sub-tickets and acceptance criteria. Splitting work into local beads doesn't.
 4. If S0 doesn't answer within 10 minutes, the ask comes to the user.
+
+## Idle-slot pickup (added 10 December 2026)
+
+The user's main reason for opening a slot on the work laptop is to find out why it is idle and then steer it. A slot that ends its turn without asking anyone is not covered by `ask_s0`, so the daemon asks on the slot's behalf.
+
+- **Trigger.** A worker slot (S1 to S6) ends its turn (the `Stop` hook) and stays idle for 60 seconds with no relay waiting to be typed in. "Waiting on someone" stops the trigger, which means any of these:
+  - an open blocking ask
+  - an approval or pass for the slot
+  - a kickoff card waiting for Go
+  - an open escalation
+  - an `AskUserQuestion` or permission prompt showing
+- **What S0 gets.** The daemon files an `idle` ask for the slot. It isn't blocking, and the daemon files it, so it doesn't count toward the one-blocking-ask limit. It carries:
+  - the first 20 lines of the slot's last assistant message
+  - the slot's last `report_progress`
+  - its kickoff step
+  - its work item
+- **What S0 does.** S0 answers it like any ask. An `answer_slot` steers the slot, and the steer goes in the decisions log with Overrule. If S0 can't decide, it uses `escalate_to_user`, with the usual need / what S0 checked / S0's default.
+- **Finished slots.** If the slot reports it is done (its PR is up, or its last progress starts with `done:`), S0 is still told. S0 then hands out the next work or leaves the slot idle on purpose. S0 records the "idle on purpose" choice with `answer_slot` and no text to send, so the slot isn't picked up again until it next does something.
+- **Loop guard.** If one slot is picked up idle 3 times in 30 minutes with no new `report_progress` between pickups, the next pickup goes to the user as off track, not to S0.
+- **Board.** Each slot shows a one-line idle reason, worked out by the daemon. Examples:
+  - "waiting on S0 (idle pickup, 2m)"
+  - "waiting on you: approval #7"
+  - "asked a question"
+  - "done, PR #44 up"
+  - "ended turn: <first line of its last message>"
+
+  This goes into the slot data that the dashboard step will use. Until then, it shows on the existing slot card.
+- **Not for S0.** S0 itself is never picked up.
