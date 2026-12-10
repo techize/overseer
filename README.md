@@ -409,6 +409,10 @@ and asks before it restarts the daemon; without a terminal it keeps the daemon.
 With only held sessions or none running it restarts without asking, and when
 the build has not changed it restarts nothing.
 
+A kept session's Overseer tools follow the upgrade: after its next Overseer
+tool call, once the daemon runs the new build, the session's `overseer mcp`
+restarts itself onto that build and tells Claude Code its tool list changed.
+
 - `make install YES=1` restarts without asking, even with sessions running.
 - `make install NO_RESTART=1` always keeps the running daemon.
 
