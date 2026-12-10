@@ -379,7 +379,6 @@ fn pass_row(r: &rusqlite::Row) -> rusqlite::Result<Pass> {
 /// Adds one pass per `(tool, command)` for approval `approval`, usable once
 /// relay `relay` is delivered to `slot`. Runs inside the caller's
 /// transaction, beside the relay it waits on.
-#[allow(dead_code)] // used by the coordinator from the next change
 pub(crate) fn add_passes_on(
     conn: &Connection,
     approval: i64,

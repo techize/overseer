@@ -610,7 +610,7 @@ impl CoordService {
             }
             let kind = overseer_proto::RelayKind::Kickoff { plan };
             match self.tell_as(&ctx.locks, slot, &kickoff, &kind, now) {
-                Ok(()) => out.push(format!("{name}: kickoff queued")),
+                Ok(_) => out.push(format!("{name}: kickoff queued")),
                 Err(e) => out.push(skipped("kickoff", &format!("ledger: {e:#}"))),
             }
             return;

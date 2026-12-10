@@ -312,6 +312,8 @@ pub async fn run_until(
         ledger.clone(),
         events.clone(),
         cfg.settings.user().to_string(),
+        cfg.state_dir.join("approvals"),
+        crate::outward::Outward::new(&cfg.settings.outward_actions),
     );
     let reentry = ReentryService::new(ledger.clone(), events.clone(), locks.patterns());
     let timeline = coord.watch(events.subscribe());
@@ -2267,10 +2269,20 @@ fn handle_request(
             title,
             kind,
             draft,
-            ..
-        } => ctx
-            .coord
-            .request_approval(slot, &title, &kind, &draft, unix_now()),
+            target,
+            notify,
+            commands,
+        } => {
+            let ask = crate::coord::ApprovalAsk {
+                title,
+                kind,
+                draft,
+                target,
+                notify,
+                commands,
+            };
+            ctx.coord.request_approval(slot, &ask, unix_now())
+        }
         Request::DecideApproval { id, decision } => {
             ctx.coord.decide_approval(id, &decision, locks, unix_now())
         }

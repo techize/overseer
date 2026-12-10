@@ -5166,6 +5166,20 @@ impl Client {
         .await
     }
 
+    /// `ask_approval` for an outward action: a Jira comment on DEMO-12.
+    async fn ask_outward(&mut self, slot: u8, draft: &str, command: &str) -> Response {
+        self.request(Request::RequestApproval {
+            slot,
+            title: "Comment on DEMO-12".into(),
+            kind: "comment".into(),
+            draft: draft.into(),
+            target: "DEMO-12 comment".into(),
+            notify: "watchers of DEMO-12".into(),
+            commands: vec![command.into()],
+        })
+        .await
+    }
+
     async fn decide(&mut self, id: i64, decision: ApprovalDecision) -> Response {
         self.request(Request::DecideApproval { id, decision }).await
     }
@@ -5233,6 +5247,29 @@ async fn approvals_show_on_the_board_and_each_answer_reaches_its_slot() {
     assert!(is_error(&resp, "no approval #1 is waiting"), "{resp:?}");
     let resp = c.decide(42, ApprovalDecision::Approve).await;
     assert!(is_error(&resp, "no approval #42 is waiting"), "{resp:?}");
+}
+
+const COMMENT_CMD: &str = "acli jira workitem comment create --key DEMO-12 --body-file {text_file}";
+
+#[tokio::test]
+async fn approved_commands_come_back_filled() {
+    let s3 = box_stub("approval-filled-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    assert!(matches!(
+        c.ask_outward(3, "Fixed.", COMMENT_CMD).await,
+        Response::Text { .. }
+    ));
+    let pending = c.coord().await.approvals;
+    assert_eq!(pending[0].target, "DEMO-12 comment");
+    assert_eq!(pending[0].notify, "watchers of DEMO-12");
+    assert_eq!(pending[0].commands, [COMMENT_CMD]);
+    assert_eq!(c.decide(1, ApprovalDecision::Approve).await, Response::Ok);
+    let got = s3.read_until("Run exactly this, once:").await;
+    assert!(got.contains("--body-file '"), "{got:?}");
+    assert!(got.contains("approvals/1.txt'"), "{got:?}");
 }
 
 #[tokio::test]
