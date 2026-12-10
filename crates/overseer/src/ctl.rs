@@ -2763,6 +2763,9 @@ mod tests {
             kind: "comment".into(),
             draft: "Fixed in demo-api.\nThanks.".into(),
             at: 1000,
+            target: String::new(),
+            notify: String::new(),
+            commands: vec![],
         };
         assert_eq!(
             format_approvals(&[a], 1000 + 300),

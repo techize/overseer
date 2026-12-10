@@ -2267,6 +2267,7 @@ fn handle_request(
             title,
             kind,
             draft,
+            ..
         } => ctx
             .coord
             .request_approval(slot, &title, &kind, &draft, unix_now()),

@@ -5159,6 +5159,9 @@ impl Client {
             title: title.into(),
             kind: String::new(),
             draft: draft.into(),
+            target: String::new(),
+            notify: String::new(),
+            commands: vec![],
         })
         .await
     }

@@ -510,6 +510,9 @@ mod tests {
             kind: kind.into(),
             draft: draft.into(),
             at,
+            target: String::new(),
+            notify: String::new(),
+            commands: vec![],
         }
     }
 

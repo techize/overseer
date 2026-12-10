@@ -267,7 +267,16 @@ impl CoordService {
             "" => "write".to_string(),
             k => k.chars().take(40).collect(),
         };
-        let id = match self.ledger.add_approval(slot, &title, &kind, &draft, now) {
+        let ask = crate::ledger::NewApproval {
+            slot,
+            title: &title,
+            kind: &kind,
+            draft: &draft,
+            target: "",
+            notify: "",
+            commands: &[],
+        };
+        let id = match self.ledger.add_approval(&ask, now) {
             Ok(id) => id,
             Err(e) => return error(format!("ledger: {e:#}")),
         };

@@ -1313,6 +1313,16 @@ pub enum Request {
         #[serde(default)]
         kind: String,
         draft: String,
+        /// Where it goes, in one line (#242).
+        #[serde(default)]
+        target: String,
+        /// Who it notifies, in one line; may be empty.
+        #[serde(default)]
+        notify: String,
+        /// Up to 3 exact commands the slot runs once approved, with
+        /// `{text_file}` where the approved text goes.
+        #[serde(default)]
+        commands: Vec<String>,
     },
     /// the user answers approval `id`; the answer is relayed to its slot.
     DecideApproval {
@@ -1530,6 +1540,16 @@ pub struct Approval {
     pub draft: String,
     /// When it was asked (unix seconds).
     pub at: i64,
+    /// Where it goes, in one line (#242). Empty on older requests.
+    #[serde(default)]
+    pub target: String,
+    /// Who it notifies, in one line; may be empty.
+    #[serde(default)]
+    pub notify: String,
+    /// The commands the slot will run once approved, as it gave them
+    /// (`{text_file}` not filled in).
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 /// the user's answer to an approval request.
@@ -2515,6 +2535,9 @@ mod tests {
                 kind: "comment".into(),
                 draft: "Fixed in demo-api.".into(),
                 at: 50,
+                target: String::new(),
+                notify: String::new(),
+                commands: vec![],
             }],
         }
     }
@@ -2631,6 +2654,22 @@ mod tests {
                 title: "comment on DEMO-12".into(),
                 kind: "comment".into(),
                 draft: "Fixed.".into(),
+                target: String::new(),
+                notify: String::new(),
+                commands: vec![],
+            },
+            Request::RequestApproval {
+                slot: 3,
+                title: "comment on DEMO-12".into(),
+                kind: "comment".into(),
+                draft: "Fixed.".into(),
+                target: "DEMO-12 comment".into(),
+                notify: "watchers of DEMO-12".into(),
+                commands: vec![
+                    "acli jira workitem comment create --key DEMO-12 --body-file {text_file}"
+                        .into(),
+                    "acli jira workitem transition --key DEMO-12 --status Done".into(),
+                ],
             },
             Request::DecideApproval {
                 id: 7,
@@ -2654,7 +2693,11 @@ mod tests {
         let ask: Request =
             serde_json::from_str(r#"{"type":"RequestApproval","slot":2,"title":"t","draft":"d"}"#)
                 .unwrap();
-        assert!(matches!(ask, Request::RequestApproval { kind, .. } if kind.is_empty()));
+        assert!(matches!(
+            ask,
+            Request::RequestApproval { kind, target, notify, commands, .. }
+                if kind.is_empty() && target.is_empty() && notify.is_empty() && commands.is_empty()
+        ));
         // A view from an older daemon has no approvals.
         let mut old = serde_json::to_value(coord()).unwrap();
         old.as_object_mut().unwrap().remove("approvals");

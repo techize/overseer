@@ -586,6 +586,9 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
             title: str_arg(args, "title")?.to_owned(),
             kind: opt_str_arg(args, "kind")?.unwrap_or_default(),
             draft: str_arg(args, "draft")?.to_owned(),
+            target: String::new(),
+            notify: String::new(),
+            commands: Vec::new(),
         }),
         other => return Err(format!("unknown tool `{other}`")),
     })
@@ -1652,7 +1655,7 @@ mod tests {
         );
         assert!(matches!(
             &seen[0],
-            Request::RequestApproval { slot: 3, title, kind, draft }
+            Request::RequestApproval { slot: 3, title, kind, draft, .. }
                 if title == "Comment on DEMO-12" && kind.is_empty() && draft == "Fixed in demo-api."
         ));
         assert_eq!(text_of(&out.unwrap()), (answer, false));
