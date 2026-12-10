@@ -108,11 +108,15 @@ the first remote on Bitbucket when `origin` is not. Restart the daemon.
 With no Bitbucket token saved, the PR source runs `pr_command` (`bb`) as
 before.
 
-With a token, each PR row also shows its approvals, for example `1H 1AI`
-(the author's own approval does not count). A PR with 2 human approvals, or
-1 human and 1 AI approval, and no request for changes is marked `ready` and
-sorts to the top. Name the AI reviewer accounts in `ai_reviewers`. `bb` does
-not report approvals, so without a token the rows show none.
+With a token, each PR row shows where it stands on review: `approved 2H`
+(2 human approvals, or 1 human and 1 AI, and no request for changes),
+`waiting 1H` (not enough yet), or `changes requested`. Approved PRs sort to
+the top, and the panel heading counts them, for example
+`OPEN PRS · 11 · 2 approved · 8 waiting · 1 changes requested`. The author's
+own approval does not count. Name the AI reviewer accounts in
+`ai_reviewers`. `bb` does not report approvals, so without a token the rows
+show no state and the panel says `Approvals unknown`. The panel lists every
+open PR and scrolls when they do not fit.
 
 ### The notes folder
 
