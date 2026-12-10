@@ -1155,6 +1155,16 @@ fn transcript_file(
         .find(|p| p.is_file())
 }
 
+/// Whether `path` was last written at or after `since` (unix seconds),
+/// with a minute of slack for clock and filesystem rounding.
+fn written_since(path: &std::path::Path, since: i64) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.as_secs() as i64 >= since - 60)
+}
+
 /// Saves a session's whole transcript as markdown in the notes folder,
 /// with the notes writer on and `session_transcript` set. Returns the
 /// vault-relative file written.
@@ -1189,6 +1199,12 @@ async fn archive_transcript(c: &LogCheck, e: Ended) -> Option<String> {
     let slot = e.slot;
     let made = tokio::task::spawn_blocking(move || {
         let path = transcript_file(&ledger, projects.as_deref(), slot, &session)?;
+        // The ledger keeps a slot's last transcript across runs, so a run
+        // that never got a session of its own would find the one before.
+        // Only a file written during this run belongs to it.
+        if !written_since(&path, e.run_started) {
+            return None;
+        }
         let main = std::fs::read_to_string(&path).ok()?;
         let rel = archive::transcript_rel(&template, e.run_started, slot, &label, |r| {
             brain_dir.join(r).exists()
@@ -1261,6 +1277,11 @@ async fn keep_session(
         Some((run, saved)) if run == started => saved,
         _ => Vec::new(),
     };
+    // A run that never got a Claude session (it sat at a trust prompt, or
+    // the command failed) did no work, so there is nothing to journal.
+    if last.is_none() && transcripts.is_empty() {
+        return;
+    }
     check_journal(c, slot, started, ended, transcripts).await;
 }
 
@@ -2979,6 +3000,20 @@ fn slot_worktree(plans: &PlanCtx, manager: &Mutex<SlotManager>, slot: SlotId) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcript_from_before_the_run_is_not_this_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let now = unix_now();
+        assert!(written_since(&file, now));
+        assert!(
+            !written_since(&file, now + 3600),
+            "written an hour before the run"
+        );
+        assert!(!written_since(&dir.path().join("missing.jsonl"), 0));
+    }
 
     #[test]
     fn a_saved_token_refreshes_its_own_source() {
