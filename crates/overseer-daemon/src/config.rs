@@ -94,6 +94,11 @@ pub struct Config {
     pub journal_path: String,
     /// A session's note under `brain_dir`; also takes `{slot}` and `{label}`.
     pub session_note: String,
+    /// Where Overseer saves a session's whole transcript as markdown when
+    /// it ends, while the notes writer is on; the same placeholders as
+    /// `session_note`. A later session in the slot after a `/clear` gets
+    /// `-part2`, `-part3`. Empty turns it off.
+    pub session_transcript: String,
     /// Globs under `brain_dir` for the logs a slot's session writes, read
     /// when the session ends to check their times and `outcome` and
     /// `highlights`; `{yyyy}`, `{mm}`, `{dd}`, `{Month}` and `{slot}` (`s1`)
@@ -234,6 +239,9 @@ impl Default for Config {
             journal_path: "06-Daily/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-journal.md".to_string(),
             session_note: "Sessions/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-{slot}-{label}.md"
                 .to_string(),
+            session_transcript:
+                "Sessions/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-{slot}-{label}-transcript.md"
+                    .to_string(),
             session_logs: [
                 "Sessions/{yyyy}-{mm}-{dd}-{slot}-*.md",
                 "Sessions/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-{slot}-*.md",
@@ -594,6 +602,10 @@ mod tests {
         assert_eq!(
             c.session_note,
             "Sessions/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-{slot}-{label}.md"
+        );
+        assert_eq!(
+            c.session_transcript,
+            "Sessions/{yyyy}/{mm}-{Month}/{yyyy}-{mm}-{dd}-{slot}-{label}-transcript.md"
         );
         assert_eq!(
             c.session_logs,

@@ -2697,6 +2697,50 @@ impl Ledger {
         )?;
         Ok(())
     }
+
+    /// The label of the slot's last session.
+    pub fn session_label(&self, slot: SlotId) -> Result<Option<String>> {
+        let found =
+            self.conn()
+                .query_row("SELECT label FROM sessions WHERE slot = ?1", [slot], |r| {
+                    r.get::<_, Option<String>>(0)
+                });
+        match found {
+            Ok(label) => Ok(label),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The work items `slot` was given, held or let go of since `since`,
+    /// each once, in the order first seen.
+    pub fn slot_keys_since(&self, slot: SlotId, since: i64) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT key FROM history WHERE slot = ?1 AND at >= ?2 AND key IS NOT NULL
+             GROUP BY key ORDER BY MIN(at), MIN(id)",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![slot, since], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The approvals `slot` asked for since `since`, oldest first, as
+    /// (title, kind, state).
+    pub fn slot_approvals_since(
+        &self,
+        slot: SlotId,
+        since: i64,
+    ) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT title, kind, state FROM approvals WHERE slot = ?1 AND at >= ?2
+             ORDER BY at, id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![slot, since], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -4860,6 +4904,42 @@ mod tests {
         assert!(!l.delete_notice(runs[0].0).unwrap());
         assert!(l.notices().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_runs_keys_approvals_and_label_are_read_back() {
+        let l = Ledger::in_memory();
+        assert_eq!(l.session_label(3).unwrap(), None);
+        l.record_start(&row(3, "a")).unwrap();
+        assert_eq!(l.session_label(3).unwrap().as_deref(), Some("label 3"));
+        l.log(10, "DEMO-1", Some(3), "assigned", "").unwrap();
+        l.log(20, "DEMO-2", Some(3), "assigned", "").unwrap();
+        l.log(30, "DEMO-1", Some(3), "released", "session ended")
+            .unwrap();
+        l.log(25, "DEMO-3", Some(4), "assigned", "").unwrap();
+        assert_eq!(l.slot_keys_since(3, 0).unwrap(), ["DEMO-1", "DEMO-2"]);
+        assert_eq!(l.slot_keys_since(3, 15).unwrap(), ["DEMO-2", "DEMO-1"]);
+        let a = NewApproval {
+            slot: 3,
+            title: "Comment on DEMO-2",
+            kind: "comment",
+            draft: "d",
+            target: "",
+            notify: "",
+            commands: &[],
+        };
+        l.add_approval(&a, 5).unwrap();
+        l.add_approval(&a, 50).unwrap();
+        let got = l.slot_approvals_since(3, 40).unwrap();
+        assert_eq!(
+            got,
+            [(
+                "Comment on DEMO-2".to_string(),
+                "comment".to_string(),
+                "pending".to_string()
+            )]
+        );
+        assert!(l.slot_approvals_since(4, 0).unwrap().is_empty());
     }
 
     #[test]

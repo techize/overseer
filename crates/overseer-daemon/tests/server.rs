@@ -6548,6 +6548,146 @@ async fn a_clear_ends_a_stretch_records_it_and_asks_for_a_part_log() {
     assert!(row["ended"].as_i64().unwrap() >= row["started"].as_i64().unwrap());
 }
 
+#[tokio::test]
+async fn ended_sessions_are_saved_as_transcripts_and_a_missing_journal_entry_is_written() {
+    let notes = tempfile::tempdir().unwrap();
+    let jsonl = tempfile::tempdir().unwrap();
+    let settings = overseer_daemon::Config {
+        brain_dir: notes.path().to_path_buf(),
+        notes_owned: true,
+        brain_writer: true,
+        backup_mins: 0,
+        push: false,
+        current_session: notes.path().join("home/.claude/CURRENT_SESSION.md"),
+        session_log_min_mins: 0,
+        ..offline_settings()
+    };
+    let d = start_daemon_cfg(temp_socket(), overseer_daemon::EnvSource::Inherit, settings).await;
+    let mut c = Client::connect(&d.socket).await;
+    assert_eq!(c.start(0).await, Response::Ok);
+    assert_eq!(c.start(2).await, Response::Ok);
+    let record = |text: &str| {
+        format!(
+            "{{\"type\":\"user\",\"timestamp\":\"2026-12-10T09:00:00Z\",\"message\":{{\"content\":\"{text}\"}}}}\n"
+        )
+    };
+    let path_a = jsonl.path().join("demo-transcript-a.jsonl");
+    let path_b = jsonl.path().join("demo-transcript-b.jsonl");
+    std::fs::write(&path_a, record("first prompt for DEMO-12")).unwrap();
+    std::fs::write(&path_b, record("second prompt after the clear")).unwrap();
+    let in_transcript = |kind, id: &str, path: &std::path::Path| HookEvent {
+        session_id: Some(id.into()),
+        transcript_path: Some(path.to_string_lossy().into_owned()),
+        ..hook(2, kind)
+    };
+    for kind in [
+        HookKind::SessionStart,
+        HookKind::UserPromptSubmit,
+        HookKind::Stop,
+    ] {
+        c.hook(in_transcript(kind, "demo-transcript-a", &path_a))
+            .await;
+    }
+    ledger_until(
+        &d.state_dir,
+        "the first transcript",
+        |l| l.transcript(2).unwrap(),
+        |t| t.is_some(),
+    )
+    .await;
+    // `/clear`: a new transcript in the same session.
+    for kind in [
+        HookKind::SessionStart,
+        HookKind::UserPromptSubmit,
+        HookKind::Stop,
+    ] {
+        c.hook(in_transcript(kind, "demo-transcript-b", &path_b))
+            .await;
+    }
+    assert_eq!(c.request(Request::StopSlot { id: 2 }).await, Response::Ok);
+    let day = overseer_daemon::brain::paths::local_date(now_secs());
+    let folder = format!(
+        "Sessions/{:04}/{:02}-{}",
+        day.year, day.month, day.month_name
+    );
+    let stem = format!(
+        "{folder}/{:04}-{:02}-{:02}-s2-t2-transcript",
+        day.year, day.month, day.day
+    );
+    let committed = |rel: &str| {
+        let out = std::process::Command::new("git")
+            .args(["log", "--format=%s", "-1", "--", rel])
+            .current_dir(notes.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let journal_rel = overseer_daemon::brain::paths::fill_template(
+        &overseer_daemon::Config::default().journal_path,
+        now_secs(),
+        0,
+        "",
+    );
+    loop {
+        let done = committed(&format!("{stem}-part2.md")) == "S2 transcript"
+            && std::fs::read_to_string(notes.path().join(&journal_rel))
+                .is_ok_and(|j| j.contains("(written by Overseer)"));
+        if done {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "transcripts or journal entry missing"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The cleared transcript and the last one, each in its own file.
+    assert_eq!(committed(&format!("{stem}.md")), "S2 transcript");
+    let first = std::fs::read_to_string(notes.path().join(format!("{stem}.md"))).unwrap();
+    assert!(
+        first.starts_with("---\ntype: session-transcript\nslot: S2\n"),
+        "{first}"
+    );
+    assert!(first.contains("first prompt for DEMO-12"), "{first}");
+    assert!(!first.contains("second prompt"), "{first}");
+    let second = std::fs::read_to_string(notes.path().join(format!("{stem}-part2.md"))).unwrap();
+    assert!(second.contains("second prompt after the clear"), "{second}");
+    // S2 wrote no journal entry, so Overseer wrote one that links both.
+    let journal = std::fs::read_to_string(notes.path().join(&journal_rel)).unwrap();
+    assert!(
+        journal.contains("S2 wrote no journal entry during this session"),
+        "{journal}"
+    );
+    assert!(
+        journal.contains(&format!("[[{stem}]], [[{stem}-part2]]")),
+        "{journal}"
+    );
+    // The slot's card and S0 are told.
+    let notice_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = c.work().await;
+        let locks = c.locks().await;
+        let noticed = v
+            .notices
+            .iter()
+            .any(|n| n.slot == 2 && n.text.starts_with("Journal check for S2"));
+        let relayed = locks
+            .relays
+            .iter()
+            .any(|r| r.to == 0 && r.text.starts_with("Journal check for S2"));
+        if noticed && relayed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < notice_deadline,
+            "{:?}",
+            v.notices
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
