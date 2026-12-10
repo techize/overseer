@@ -52,11 +52,18 @@ An outward action is a tool call that matches a configured pattern. Config key `
 | Pattern | What it is |
 |---|---|
 | `Bash(acli jira workitem comment create*)` | Jira comment |
+| `Bash(acli jira workitem comment update*)` | edit a Jira comment |
+| `Bash(acli jira workitem comment delete*)` | delete a Jira comment |
 | `Bash(acli jira workitem transition*)` | Jira transition |
 | `Bash(acli jira workitem create*)` | new Jira item |
+| `Bash(acli jira workitem edit*)` | edit a Jira item |
+| `Bash(acli jira workitem assign*)` | assign a Jira item |
 | `Bash(bb pr create*)` | Bitbucket PR (adds reviewers) |
 | `Bash(bb pr merge*)` | merge |
-| `mcp__*slack*__slack_send_message*` | Slack message |
+| `Bash(bb pr approve*)` | approve a PR |
+| `Bash(bb pr decline*)` | decline a PR |
+| `mcp__*slack*__slack_send_message` | Slack message (not a draft) |
+| `mcp__*slack*__slack_schedule_message` | scheduled Slack message |
 
 Patterns use Claude Code's own rule syntax, so the user can copy them from their settings. The builder can pick the matching code, but it must behave like Claude Code's prefix matching for `Bash(...)` and glob for tool names.
 

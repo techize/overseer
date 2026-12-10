@@ -17,6 +17,33 @@ Limit: never more than 6 working sessions (S1 to S6), plus S0.
 3. **Escalate to S0 first.** When the slot needs guidance, it asks S0, not the user.
 4. **Outward actions come to the user.** Posting, notifying, merging and deploying go to the user as one approval each, on the board (step 1).
 
+## Kickoff: getting a ticket ready to run
+
+Every ticket a slot picks up goes through the same fixed steps, in order, before any work on the fix starts. The user asked for this on 10 December.
+
+**Before prep:**
+1. **Check ownership.** No other slot owns the ticket (Overseer already enforces this). Also check that the Jira assignee isn't someone else and that no linked or duplicate ticket is already in flight. If either check fails, stop and ask S0.
+2. **Gather outside context.** S0 searches Slack threads and meeting notes that mention the ticket key and hands what it finds to the slot.
+
+**Prep:**
+
+3. **Run `/prep-backlog` on the ticket.** It creates or confirms the local sprint project folder, investigates, finds the root cause, and drafts the fix, the PR description and the runbook. Then it stops.
+
+**After prep, before In Progress:**
+
+4. **Define done as checks.** Turn the acceptance criteria into checks the slot runs itself, such as tests, a `kubectl get` or a curl to uat. These checks are how the slot knows it has reached "ready for review".
+5. **List the outward actions.** Name the approvals this ticket is expected to need: the comment, the PR, deploys and notices.
+6. **Find the shared targets.** List which repos, ArgoCD apps and environments it will write to. Check them against the other slots, then claim them or join the queue early.
+7. **Check scope.** If the ticket is more than one slot's run, split it into sub-tickets or beads first.
+
+**Go:**
+
+8. **Kickoff item on the board.** Prep's stop becomes one item for the user. It shows the plan, the done checks, the expected approvals and the targets. The user says go, or steers.
+9. **Move to In Progress.** Assign the ticket to the user, transition it, and post a short "picked up" comment. All three go in one approval (step 1 allows up to 3 commands).
+10. **Set up the worktree.** Create the worktree at `~/Repos/.worktrees/<repo>-<TICKET>`, on a feature branch named after the ticket.
+
+The slot then runs until it needs S0 or the user. The dashboard should show which kickoff step each slot is on, as part of its progress.
+
 ## Step 1: one approval for outward actions
 
 See `2026-12-10-one-approval-design.md`. It is ready for the user's review.
@@ -58,7 +85,7 @@ Existing pieces to build on: the attention queue (#83), the conversation pane (#
 ## Order
 
 1. One approval (designed).
-2. S0 answers first.
+2. S0 answers first, together with the kickoff. Both are driven by S0 and the slot instructions.
 3. The dashboard.
 
 Steps 2 and 3 each need a full design with a builder check before planning.

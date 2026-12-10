@@ -457,7 +457,7 @@ they differ.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `outward_actions` | `Bash(acli jira workitem comment create*)`, `Bash(acli jira workitem transition*)`, `Bash(acli jira workitem create*)`, `Bash(bb pr create*)`, `Bash(bb pr merge*)`, `mcp__*slack*__slack_send_message*` | Commands and tools that send something out, in Claude Code's rule syntax: `Bash(prefix*)` matches one command of a Bash line by its start, and a tool name may use `*`. In worker slots (S1 to S6) they run only after you approve them on the board, and then without a second prompt; S0 and sessions outside Overseer are not changed. Reads such as `acli jira workitem view` are never touched. |
+| `outward_actions` | `Bash(acli jira workitem comment create*)`, `Bash(acli jira workitem comment update*)`, `Bash(acli jira workitem comment delete*)`, `Bash(acli jira workitem transition*)`, `Bash(acli jira workitem create*)`, `Bash(acli jira workitem edit*)`, `Bash(acli jira workitem assign*)`, `Bash(bb pr create*)`, `Bash(bb pr merge*)`, `Bash(bb pr approve*)`, `Bash(bb pr decline*)`, `mcp__*slack*__slack_send_message`, `mcp__*slack*__slack_schedule_message` | Commands and tools that send something out, in Claude Code's rule syntax: `Bash(prefix*)` matches one command of a Bash line by its start, and a tool name may use `*`. In worker slots (S1 to S6) they run only after you approve them on the board, and then without a second prompt; S0 and sessions outside Overseer are not changed. Reads such as `acli jira workitem view` are never touched. |
 
 The check keeps a cooperating slot on track; it is not a sandbox. If the
 daemon is down or does not answer, an outward action is refused rather than

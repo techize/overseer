@@ -16,13 +16,20 @@ use serde_json::Value;
 use crate::locks::targets::segments;
 
 /// The outward actions a fresh config lists.
-pub const DEFAULT_OUTWARD: [&str; 6] = [
+pub const DEFAULT_OUTWARD: [&str; 13] = [
     "Bash(acli jira workitem comment create*)",
+    "Bash(acli jira workitem comment update*)",
+    "Bash(acli jira workitem comment delete*)",
     "Bash(acli jira workitem transition*)",
     "Bash(acli jira workitem create*)",
+    "Bash(acli jira workitem edit*)",
+    "Bash(acli jira workitem assign*)",
     "Bash(bb pr create*)",
     "Bash(bb pr merge*)",
-    "mcp__*slack*__slack_send_message*",
+    "Bash(bb pr approve*)",
+    "Bash(bb pr decline*)",
+    "mcp__*slack*__slack_send_message",
+    "mcp__*slack*__slack_schedule_message",
 ];
 
 /// Where an approved command takes the approved text: replaced by the
@@ -313,6 +320,16 @@ mod tests {
             .len(),
             1
         );
+        for write in [
+            "acli jira workitem edit --key DEMO-12 --summary s",
+            "acli jira workitem assign --key DEMO-12 --assignee alex",
+            "acli jira workitem comment update --key DEMO-12 --id 5 --body-file x",
+            "acli jira workitem comment delete --key DEMO-12 --id 5",
+            "bb pr approve 4",
+            "bb pr decline 4",
+        ] {
+            assert_eq!(o.bash_hits(write, &cwd()).len(), 1, "{write}");
+        }
         for read in [
             "acli jira workitem view DEMO-12",
             "acli jira workitem search --jql 'project = DEMO'",
@@ -339,7 +356,10 @@ mod tests {
     fn tool_globs_match_whole_names() {
         let o = defaults();
         assert!(o.tool_matches("mcp__claude_ai_slack__slack_send_message"));
+        assert!(o.tool_matches("mcp__claude_ai_slack__slack_schedule_message"));
         assert!(!o.tool_matches("mcp__claude_ai_slack__slack_read_channel"));
+        // A draft is not sent.
+        assert!(!o.tool_matches("mcp__claude_ai_slack__slack_send_message_draft"));
         assert!(!o.tool_matches("Bash"));
     }
 
@@ -347,7 +367,7 @@ mod tests {
     fn hook_matcher_is_a_regex_of_the_tool_globs() {
         assert_eq!(
             defaults().hook_matcher().as_deref(),
-            Some("mcp__.*slack.*__slack_send_message.*")
+            Some("mcp__.*slack.*__slack_send_message|mcp__.*slack.*__slack_schedule_message")
         );
         assert_eq!(
             Outward::new(&["Bash(bb pr merge*)".to_string()]).hook_matcher(),

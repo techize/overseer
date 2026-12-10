@@ -1130,7 +1130,7 @@ mod tests {
                 "PreToolUse" => {
                     assert_eq!(
                         entry["matcher"],
-                        "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*slack.*__slack_send_message.*"
+                        "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*slack.*__slack_send_message|mcp__.*slack.*__slack_schedule_message"
                     );
                     assert_eq!(h["timeout"], 5);
                 }
@@ -1200,7 +1200,7 @@ mod tests {
             [(
                 "PreToolUse".to_string(),
                 serde_json::json!(format!(
-                    "{GUARDED_TOOLS}|mcp__.*slack.*__slack_send_message.*"
+                    "{GUARDED_TOOLS}|mcp__.*slack.*__slack_send_message|mcp__.*slack.*__slack_schedule_message"
                 ))
             )]
         );
@@ -1214,7 +1214,7 @@ mod tests {
         let guard = &json(&f.settings)["hooks"]["PreToolUse"][0];
         assert_eq!(
             guard["matcher"],
-            "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*slack.*__slack_send_message.*"
+            "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*slack.*__slack_send_message|mcp__.*slack.*__slack_schedule_message"
         );
         assert_eq!(guard["hooks"][0]["onFailure"], "block");
         let f = write_slot_files(
