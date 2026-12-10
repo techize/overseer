@@ -8,6 +8,7 @@ pub mod screen;
 use overseer_proto::msg::{slot_name, Sender};
 use overseer_proto::{Response, SlotId};
 
+use crate::coord::asks::{answer_by_notify_on, notify_asks_on, NotifyAsks};
 use crate::locks::table::{queue_relay_on, unanswered_from_on, waiting_from_on};
 use crate::locks::LockService;
 use crate::manager::valid_id;
@@ -94,14 +95,21 @@ pub fn send(
             ),
             _ => (None, None),
         };
-        // S0 answers a slot's open ask with answer_slot, so the answer is
-        // logged (#244).
-        if let Some(refusal) = crate::coord::asks::notify_refusal_on(conn, from, to)? {
-            return Ok(Err(refusal));
-        }
+        // S0 answers a slot's own or blocking ask with answer_slot, so the
+        // answer is logged (#244); a message answers an ask Overseer filed
+        // that does not block, and is logged the same way (#251).
+        let answers = match notify_asks_on(conn, from, to)? {
+            NotifyAsks::Refuse(refusal) => return Ok(Err(refusal)),
+            NotifyAsks::Answers(asks) => asks,
+            NotifyAsks::Pass => Vec::new(),
+        };
         match may_send(from, to, unanswered, waiting) {
             Ok(_) if !live => Ok(Err(format!("{} has no session to message.", slot_name(to)))),
-            Ok(reply_to) => queue_relay_on(conn, &sender, to, text, reply_to, now).map(|_| Ok(())),
+            Ok(reply_to) => {
+                queue_relay_on(conn, &sender, to, text, reply_to, now)?;
+                answer_by_notify_on(conn, &answers, text, now)?;
+                Ok(Ok(()))
+            }
             Err(refusal) => Ok(Err(refusal)),
         }
     });
@@ -133,7 +141,11 @@ mod tests {
         r.coord.ask_s0(3, &q, true, &r.locks, 10);
         assert_eq!(
             send(&r.locks, Some(0), 3, "Use backoff.", true, 20),
-            error("S3 has ask #1 open; answer it with answer_slot")
+            error(
+                "S3 has ask #1 open; answer it with answer_slot. If answer_slot is not \
+                 in your tool list, ask the user to restart S0, or to answer it on the \
+                 board or with `overseer ctl ask answer 1 <text>`."
+            )
         );
         assert!(matches!(
             send(&r.locks, None, 3, "Use backoff.", true, 20),
@@ -143,6 +155,69 @@ mod tests {
             send(&r.locks, Some(0), 4, "Take DEMO-13 next.", true, 20),
             Response::Text { .. }
         ));
+    }
+
+    fn daemon_ask(r: &crate::coord::tests::Rig, kind: overseer_proto::msg::AskKind) -> i64 {
+        let new = crate::ledger::NewAsk {
+            slot: 3,
+            item: Some("DEMO-12"),
+            kind,
+            question: "S3 ended its turn and has been idle 1m.",
+            blocking: false,
+            by_daemon: true,
+        };
+        r.coord.file_ask(&new, true, &r.locks, 5).unwrap()
+    }
+
+    fn pending_to(r: &crate::coord::tests::Rig, to: SlotId) -> Vec<String> {
+        r.ledger
+            .lock_view(10, 3600)
+            .unwrap()
+            .relays
+            .into_iter()
+            .filter(|x| x.to == to && x.state == overseer_proto::RelayState::Pending)
+            .map(|x| x.text)
+            .collect()
+    }
+
+    #[test]
+    fn s0_notify_answers_a_daemon_filed_ask() {
+        use overseer_proto::msg::{AnsweredBy, AskKind, AskState};
+        for kind in [AskKind::Idle, AskKind::Context] {
+            let r = crate::coord::tests::rig();
+            let id = daemon_ask(&r, kind);
+            assert!(matches!(
+                send(&r.locks, Some(0), 3, "Take DEMO-13 next.", true, 20),
+                Response::Text { .. }
+            ));
+            assert_eq!(pending_to(&r, 3), vec!["Take DEMO-13 next.".to_string()]);
+            let a = r.ledger.ask(id).unwrap().unwrap();
+            assert_eq!(a.state, AskState::Answered);
+            assert_eq!(a.answered_by, Some(AnsweredBy::S0));
+            assert_eq!(a.answer.as_deref(), Some("Take DEMO-13 next."));
+            assert_eq!(a.source.as_deref(), Some("notify_session"));
+            assert_eq!(a.answered_at, Some(20));
+        }
+    }
+
+    #[test]
+    fn s0_notify_is_refused_while_a_slot_ask_is_open_too() {
+        let r = crate::coord::tests::rig();
+        daemon_ask(&r, overseer_proto::msg::AskKind::Context);
+        let q = crate::coord::asks::AskQuestion {
+            question: "Which retry?".into(),
+            kind: overseer_proto::msg::AskKind::Next,
+            blocking: true,
+            item: None,
+        };
+        r.coord.ask_s0(3, &q, true, &r.locks, 10);
+        assert!(matches!(
+            send(&r.locks, Some(0), 3, "Use backoff.", true, 20),
+            Response::Error { .. }
+        ));
+        assert!(pending_to(&r, 3).is_empty());
+        let a = r.ledger.ask(1).unwrap().unwrap();
+        assert_eq!(a.state, overseer_proto::msg::AskState::Open);
     }
 
     #[test]

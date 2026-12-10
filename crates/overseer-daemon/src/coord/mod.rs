@@ -578,6 +578,11 @@ impl CoordService {
         let _ = self.events.send(Event::CoordChanged(self.view()));
     }
 
+    /// Tells the board an ask changed outside this service (#251).
+    pub(crate) fn asks_changed(&self) {
+        self.announce();
+    }
+
     /// A slot's session ended or was replaced: a status request it never
     /// answered goes, so the board does not show it against a session
     /// that is gone and a fresh session does not inherit it.
