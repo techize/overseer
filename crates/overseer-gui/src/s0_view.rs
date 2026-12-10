@@ -24,6 +24,8 @@ const QUESTION_WIDTH: usize = 80;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EscalationRow {
     pub id: i64,
+    /// When it came to you, for the order of the needs-you list.
+    pub at: i64,
     /// `S3`.
     pub who: String,
     pub item: Option<String>,
@@ -63,6 +65,7 @@ pub fn escalation_rows(view: &CoordView, sent: &HashSet<i64>, now: i64) -> Vec<E
                 .filter(|d| !d.is_empty());
             EscalationRow {
                 id: a.id,
+                at: a.escalated_at.unwrap_or(a.at),
                 who: slot_name(a.slot),
                 item: a.item.clone(),
                 number: format!("ask #{}", a.id),
@@ -160,6 +163,8 @@ pub fn log_title(n: usize) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KickoffCard {
     pub slot: SlotId,
+    /// When it went on the board, for the order of the needs-you list.
+    pub at: i64,
     pub who: String,
     pub item: String,
     pub age: String,
@@ -230,6 +235,7 @@ pub fn kickoff_cards(
             };
             KickoffCard {
                 slot: k.slot,
+                at: k.step_since,
                 who: slot_name(k.slot),
                 item: k.item.clone(),
                 age: age_text(now - k.step_since),

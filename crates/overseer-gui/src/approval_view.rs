@@ -28,6 +28,8 @@ const PREVIEW_WIDTH: usize = 160;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub id: i64,
+    /// When it was asked, for the order of the needs-you list.
+    pub at: i64,
     /// `S3`.
     pub who: String,
     /// `#7`, the number the slot and the queued answer name it by.
@@ -77,6 +79,26 @@ pub fn preview(draft: &str) -> (String, bool) {
     (shown.join("\n"), more)
 }
 
+/// One entry of the needs-you list: an index into the escalations, the
+/// kickoff cards or the approvals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsYou {
+    Escalation(usize),
+    Kickoff(usize),
+    Approval(usize),
+}
+
+/// Escalations, kickoff cards and approvals as one list, oldest first, from
+/// when each came to you; a tie keeps that order (#244).
+pub fn needs_you(escalations: &[i64], cards: &[i64], approvals: &[i64]) -> Vec<NeedsYou> {
+    let mut all: Vec<(i64, u8, NeedsYou)> = Vec::new();
+    all.extend((escalations.iter().enumerate()).map(|(n, at)| (*at, 0, NeedsYou::Escalation(n))));
+    all.extend((cards.iter().enumerate()).map(|(n, at)| (*at, 1, NeedsYou::Kickoff(n))));
+    all.extend((approvals.iter().enumerate()).map(|(n, at)| (*at, 2, NeedsYou::Approval(n))));
+    all.sort_by_key(|(at, rank, _)| (*at, *rank));
+    all.into_iter().map(|(_, _, n)| n).collect()
+}
+
 /// The pending approvals oldest first, leaving out those answered here
 /// (`sent`) that the daemon has not taken off yet; those in `open` show
 /// their whole draft.
@@ -101,6 +123,7 @@ pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64
             };
             Row {
                 id: a.id,
+                at: a.at,
                 who: slot_name(a.slot),
                 number: format!("#{}", a.id),
                 age: age_text(now - a.at),
@@ -388,10 +411,23 @@ impl OverseerApp {
             .text_color(rgb(colors::ORANGE))
             .child(format!("WAITING FOR YOUR APPROVAL \u{b7} {waiting}"));
         let rows_left = waiting > 0;
-        let escalations = self.render_escalations(escalations, cx);
-        let cards = self.render_kickoff_cards(cards, cx);
+        let order = needs_you(
+            &escalations.iter().map(|e| e.at).collect::<Vec<_>>(),
+            &cards.iter().map(|c| c.at).collect::<Vec<_>>(),
+            &rows.iter().map(|r| r.at).collect::<Vec<_>>(),
+        );
+        let mut escalations: Vec<Option<gpui::Div>> = self
+            .render_escalations(escalations, cx)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut cards: Vec<Option<gpui::Div>> = self
+            .render_kickoff_cards(cards, cx)
+            .into_iter()
+            .map(Some)
+            .collect();
         let log = self.render_s0_log(log, cx);
-        let lines: Vec<_> = rows
+        let mut lines: Vec<Option<gpui::Div>> = rows
             .into_iter()
             .enumerate()
             .map(|(n, r)| {
@@ -487,10 +523,19 @@ impl OverseerApp {
                         .child(buttons),
                 );
                 let row = row.child(scope);
-                match editing {
+                Some(match editing {
                     Some(edit) => row.child(self.render_approval_edit(edit, cx)),
                     None => row.child(draft),
-                }
+                })
+            })
+            .collect();
+        // One list, oldest first, whatever each item is.
+        let needs: Vec<gpui::Div> = order
+            .into_iter()
+            .filter_map(|n| match n {
+                NeedsYou::Escalation(i) => escalations.get_mut(i)?.take(),
+                NeedsYou::Kickoff(i) => cards.get_mut(i)?.take(),
+                NeedsYou::Approval(i) => lines.get_mut(i)?.take(),
             })
             .collect();
         Some(
@@ -508,9 +553,7 @@ impl OverseerApp {
                     colors::BORDER
                 }))
                 .child(header)
-                .children(escalations)
-                .children(cards)
-                .children(lines)
+                .children(needs)
                 .children(queued.into_iter().map(|q| {
                     div()
                         .text_xs()
@@ -604,6 +647,18 @@ mod tests {
         let mut v = crate::app::empty_coord();
         v.approvals = approvals;
         v
+    }
+
+    #[test]
+    fn needs_you_is_one_list_oldest_first() {
+        use NeedsYou::{Approval as A, Escalation as E, Kickoff as K};
+        // Escalations at 300 and 100, cards at 200, approvals at 50 and 300.
+        assert_eq!(
+            needs_you(&[100, 300], &[200], &[50, 300]),
+            [A(0), E(0), K(0), E(1), A(1)],
+            "a tie keeps escalation, card, approval order"
+        );
+        assert!(needs_you(&[], &[], &[]).is_empty());
     }
 
     #[test]
