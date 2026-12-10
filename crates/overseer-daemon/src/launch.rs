@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use overseer_proto::msg::{slot_name, SlotId};
 
+use crate::outward::{write_slot_file, Outward};
+
 /// Compiled-in defaults, written to `<state>/roles/` on first use so
 /// the user can edit the copies. S0 uses the coordinator role, S1 to S6 the
 /// worker role, and kickoff.md is the first prompt S0 starts with.
@@ -188,12 +190,13 @@ pub fn first_prompt(
 }
 
 /// The hook events Overseer listens to.
-const HOOK_EVENTS: [&str; 14] = [
+const HOOK_EVENTS: [&str; 15] = [
     "SessionStart",
     "UserPromptSubmit",
     "Notification",
     "Stop",
     "PostToolUse",
+    "PostToolUseFailure",
     "PreToolUse",
     "PermissionRequest",
     "SubagentStop",
@@ -207,7 +210,7 @@ const HOOK_EVENTS: [&str; 14] = [
 
 /// One matcher entry of a hook event in a slot's settings.
 struct HookShape {
-    matcher: Option<&'static str>,
+    matcher: Option<String>,
     /// Seconds.
     timeout: u64,
     /// True for the guard: a hook that crashes, cannot be run or times out
@@ -219,23 +222,35 @@ struct HookShape {
 /// The tools the `PreToolUse` guard checks: Bash and the file-writing tools.
 pub const GUARDED_TOOLS: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit";
 
-/// The matcher entries of each hook. `PreToolUse` is the lock and 2ndBrain
-/// write check, which may take up to 1 s, so it gets more room, and it is
-/// the only hook whose failure blocks. `AskUserQuestion` is only reported,
-/// so it has an entry of its own that fails open.
-fn hook_shapes(event: &str) -> Vec<HookShape> {
-    let observe = |matcher, timeout| HookShape {
-        matcher,
+/// The guard's matcher for `slot`: [`GUARDED_TOOLS`], and for a worker the
+/// MCP tools among its outward actions too (#242), so they fail closed as
+/// well. S0 is never checked for outward actions.
+fn guard_matcher(slot: SlotId, outward: &Outward) -> String {
+    match outward.hook_matcher() {
+        Some(tools) if slot != 0 => format!("{GUARDED_TOOLS}|{tools}"),
+        _ => GUARDED_TOOLS.to_string(),
+    }
+}
+
+/// The matcher entries of each hook. `PreToolUse` is the lock, 2ndBrain
+/// write and outward action check (`guard`, its matcher), which may take up
+/// to 1 s, so it gets more room, and it is the only hook whose failure
+/// blocks. `AskUserQuestion` is only reported, so it has an entry of its
+/// own that fails open. The `PermissionRequest` hook answers for approved
+/// outward actions within its own 1 s budget.
+fn hook_shapes(event: &str, guard: &str) -> Vec<HookShape> {
+    let observe = |matcher: Option<&str>, timeout| HookShape {
+        matcher: matcher.map(String::from),
         timeout,
         blocks_on_failure: false,
     };
     match event {
-        "PostToolUse" | "PermissionRequest" | "PermissionDenied" => {
+        "PostToolUse" | "PostToolUseFailure" | "PermissionRequest" | "PermissionDenied" => {
             vec![observe(Some("*"), 2)]
         }
         "PreToolUse" => vec![
             HookShape {
-                matcher: Some(GUARDED_TOOLS),
+                matcher: Some(guard.to_string()),
                 timeout: 5,
                 blocks_on_failure: true,
             },
@@ -335,11 +350,17 @@ fn kept_in_worktree(slot: SlotId, guard: &Guardrails) -> bool {
     slot != 0 && guard.keep_in_worktree
 }
 
-fn settings_json(overseer_bin: &Path, guard: &Guardrails, slot: SlotId) -> String {
+fn settings_json(
+    overseer_bin: &Path,
+    guard: &Guardrails,
+    slot: SlotId,
+    outward: &Outward,
+) -> String {
     let bin = shell_quote(&overseer_bin.to_string_lossy());
+    let guard_tools = guard_matcher(slot, outward);
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
-        let entries: Vec<serde_json::Value> = hook_shapes(event)
+        let entries: Vec<serde_json::Value> = hook_shapes(event, &guard_tools)
             .into_iter()
             .map(|shape| {
                 let mut hook = serde_json::json!({
@@ -448,6 +469,9 @@ pub struct RoleDirs {
     pub twg: bool,
     /// Claude Code settings Overseer adds to every slot (#185).
     pub guardrails: Guardrails,
+    /// The outward actions (#242), written into each worker's slot folder
+    /// for its hook.
+    pub outward_actions: Vec<String>,
 }
 
 /// Claude Code settings written into every slot's settings file (#185).
@@ -511,6 +535,7 @@ impl Default for RoleDirs {
             user: "you".into(),
             twg: false,
             guardrails: Guardrails::default(),
+            outward_actions: crate::outward::DEFAULT_OUTWARD.map(String::from).to_vec(),
         }
     }
 }
@@ -638,9 +663,17 @@ pub fn write_slot_files(
             Vec::new()
         },
     };
+    // A worker's outward actions are checked; S0's never are (#242).
+    let outward_list: &[String] = if slot == 0 {
+        &[]
+    } else {
+        &dirs.outward_actions
+    };
+    write_slot_file(state_dir, slot, outward_list)?;
+    let outward = Outward::new(outward_list);
     std::fs::write(
         &files.settings,
-        settings_json(overseer_bin, &dirs.guardrails, slot),
+        settings_json(overseer_bin, &dirs.guardrails, slot, &outward),
     )?;
     std::fs::write(&files.mcp, mcp_json(overseer_bin, slot))?;
     std::fs::write(&files.role, role_text)?;
@@ -1059,14 +1092,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_file_has_fourteen_hooks() {
+    fn settings_file_has_fifteen_hooks() {
         let dir = temp("settings");
         let bin = Path::new("/Applications/My App/overseer");
         let f = write_slot_files(&dir, 3, "api", bin, &RoleDirs::default(), None).unwrap();
         let v = json(&f.settings);
         let hooks = v["hooks"].as_object().unwrap();
-        assert_eq!(hooks.len(), 14);
+        assert_eq!(hooks.len(), 15);
         assert!(hooks.contains_key("PostCompact"));
+        assert!(hooks.contains_key("PostToolUseFailure"));
         assert!(hooks.contains_key("StopFailure"));
         assert!(hooks.contains_key("Elicitation"));
         assert!(hooks.contains_key("ElicitationResult"));
@@ -1088,12 +1122,15 @@ mod tests {
                 format!("'/Applications/My App/overseer' hook {ev}")
             );
             match ev {
-                "PostToolUse" | "PermissionRequest" | "PermissionDenied" => {
+                "PostToolUse" | "PostToolUseFailure" | "PermissionRequest" | "PermissionDenied" => {
                     assert_eq!(entry["matcher"], "*");
                     assert_eq!(h["timeout"], 2);
                 }
                 "PreToolUse" => {
-                    assert_eq!(entry["matcher"], "Bash|Edit|Write|MultiEdit|NotebookEdit");
+                    assert_eq!(
+                        entry["matcher"],
+                        "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*slack.*__slack_send_message.*"
+                    );
                     assert_eq!(h["timeout"], 5);
                 }
                 _ => {
@@ -1159,8 +1196,83 @@ mod tests {
         }
         assert_eq!(
             blocking,
-            [("PreToolUse".to_string(), serde_json::json!(GUARDED_TOOLS))]
+            [(
+                "PreToolUse".to_string(),
+                serde_json::json!(format!(
+                    "{GUARDED_TOOLS}|mcp__.*slack.*__slack_send_message.*"
+                ))
+            )]
         );
+    }
+
+    #[test]
+    fn a_worker_guard_covers_the_outward_tools() {
+        let dir = temp("outward-guard");
+        let f =
+            write_slot_files(&dir, 3, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let guard = &json(&f.settings)["hooks"]["PreToolUse"][0];
+        assert_eq!(
+            guard["matcher"],
+            "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*slack.*__slack_send_message.*"
+        );
+        assert_eq!(guard["hooks"][0]["onFailure"], "block");
+        let f = write_slot_files(
+            &dir,
+            0,
+            "coordinator",
+            Path::new("/o"),
+            &RoleDirs::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            json(&f.settings)["hooks"]["PreToolUse"][0]["matcher"],
+            GUARDED_TOOLS
+        );
+        // With no tool patterns a worker's guard is as before.
+        let bash_only = RoleDirs {
+            outward_actions: vec!["Bash(bb pr merge*)".into()],
+            ..RoleDirs::default()
+        };
+        let f = write_slot_files(&dir, 4, "api", Path::new("/o"), &bash_only, None).unwrap();
+        assert_eq!(
+            json(&f.settings)["hooks"]["PreToolUse"][0]["matcher"],
+            GUARDED_TOOLS
+        );
+    }
+
+    #[test]
+    fn outward_json_is_written_for_workers_only() {
+        let dir = temp("outward-json");
+        for slot in [0, 3] {
+            write_slot_files(
+                &dir,
+                slot,
+                "api",
+                Path::new("/o"),
+                &RoleDirs::default(),
+                None,
+            )
+            .unwrap();
+        }
+        let worker = crate::outward::read_slot_file(&dir, 3);
+        assert_eq!(worker.bash_hits("bb pr create x", Path::new("/w")).len(), 1);
+        assert!(crate::outward::read_slot_file(&dir, 0).is_empty());
+        assert!(
+            crate::outward::slot_file(&dir, 0).exists(),
+            "S0 has an empty list"
+        );
+    }
+
+    #[test]
+    fn post_tool_use_failure_observes_every_tool() {
+        let dir = temp("ptuf");
+        let f =
+            write_slot_files(&dir, 2, "api", Path::new("/o"), &RoleDirs::default(), None).unwrap();
+        let entry = &json(&f.settings)["hooks"]["PostToolUseFailure"][0];
+        assert_eq!(entry["matcher"], "*");
+        assert_eq!(entry["hooks"][0]["timeout"], 2);
+        assert!(entry["hooks"][0].get("onFailure").is_none());
     }
 
     #[test]

@@ -363,6 +363,7 @@ pub async fn run_until(
                     sandbox_auto_allow: cfg.settings.workers_sandbox_auto_allow,
                     unattended: cfg.settings.workers_unattended,
                 },
+                outward_actions: cfg.settings.outward_actions.clone(),
             },
         );
     if let Some(program) = holder_program {
