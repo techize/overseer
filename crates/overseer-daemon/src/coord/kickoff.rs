@@ -73,6 +73,48 @@ pub fn go_line(
     line
 }
 
+/// The guard's reason for a `git push` before the kickoff's go.
+pub const NO_PUSH_BEFORE_GO: &str = "No git push before go: this slot's kickoff is not at Go yet. \
+     Finish the kickoff steps, call request_go and wait for go on the board.";
+
+/// True when `words` (one shell segment) runs `git push`: a `git` word,
+/// its global options skipped, then `push`.
+fn is_git_push(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(i, w)| {
+        if w.rsplit('/').next() != Some("git") {
+            return false;
+        }
+        let mut rest = words[i + 1..].iter();
+        while let Some(w) = rest.next() {
+            match w.as_str() {
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
+                    rest.next();
+                }
+                o if o.starts_with('-') => {}
+                sub => return sub == "push",
+            }
+        }
+        false
+    })
+}
+
+impl CoordService {
+    /// True when `command` pushes with git while `slot` has a kickoff that
+    /// has not had its go (#244): before go nothing leaves the worktree.
+    pub fn push_before_go(&self, slot: SlotId, command: &str, cwd: &Path) -> bool {
+        let pushes = crate::locks::targets::segments(command, cwd)
+            .iter()
+            .any(|s| is_git_push(&s.words));
+        pushes
+            && self
+                .ledger
+                .kickoff(slot)
+                .ok()
+                .flatten()
+                .is_some_and(|k| !matches!(k.state, KickoffState::Go | KickoffState::Done))
+    }
+}
+
 /// The relay for a steer.
 pub fn steer_relay(key: &str, text: &str) -> String {
     format!(
@@ -1000,6 +1042,49 @@ mod tests {
         let text = &pending_to(&k.r, 3)[0].text;
         assert!(text.starts_with("Go on ov-3."), "{text}");
         assert!(!text.contains("Run exactly"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn no_push_before_go() {
+        use crate::coord::{Call, OutwardVerdict};
+        let k = kick(false, true).await;
+        let c = &k.r.coord;
+        let bash = |command: &str| Call::Bash {
+            command: command.into(),
+            cwd: k.path.clone(),
+        };
+        let denied =
+            |command: &str, at: i64| match c.check_outward(3, &bash(command), Some("t1"), at) {
+                OutwardVerdict::Deny(reason) => reason,
+                other => panic!("{command}: not denied: {other:?}"),
+            };
+        for line in [
+            "git push",
+            "git push origin HEAD:demo-12-fix-timeout",
+            "git -C . push -u origin demo-12-fix-timeout",
+            "cargo test && git push --force-with-lease",
+            "cd /w/x; command git push origin main",
+        ] {
+            assert_eq!(denied(line, 20), NO_PUSH_BEFORE_GO, "{line}");
+        }
+        // Not a push, and another slot without a kickoff.
+        assert_eq!(
+            c.check_outward(3, &bash("git status && git log -1"), Some("t1"), 20),
+            OutwardVerdict::NotOutward
+        );
+        assert_eq!(
+            c.check_outward(4, &bash("git push"), Some("t1"), 20),
+            OutwardVerdict::NotOutward
+        );
+        // Waiting for go still holds the push back; after go it is allowed.
+        c.request_go(3, &go(&[ASSIGN]), 30);
+        assert_eq!(denied("git push", 31), NO_PUSH_BEFORE_GO);
+        c.decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 40)
+            .await;
+        assert_eq!(
+            c.check_outward(3, &bash("git push"), Some("t1"), 50),
+            OutwardVerdict::NotOutward
+        );
     }
 
     #[tokio::test]
