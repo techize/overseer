@@ -2303,6 +2303,9 @@ mod tests {
                 status_asked: vec![(3, 600)],
                 status_round: None,
                 approvals: Vec::new(),
+                asks: Vec::new(),
+                kickoffs: Vec::new(),
+                slots: Vec::new(),
             },
         }
     }

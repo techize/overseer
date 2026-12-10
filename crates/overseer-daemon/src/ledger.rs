@@ -10,8 +10,10 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use overseer_proto::msg::{
-    Approval, BuildState, LockView, Notice, Plan, PlanRecord, PlanState, PullRequest, QueueEntry,
-    QueueState, Report, ReportKind, Sender, SlotId, Stage, Stamped, Summary,
+    AnsweredBy, Approval, Ask, AskKind, AskReply, AskState, BuildState, DoneCheck, EscalatedWhy,
+    ExpectedApproval, Kickoff, KickoffState, LockView, Notice, Plan, PlanRecord, PlanState,
+    PullRequest, QueueEntry, QueueState, Report, ReportKind, Sender, SlotId, Stage, Stamped,
+    StepState, Summary,
 };
 use rusqlite::Connection;
 
@@ -311,7 +313,30 @@ CREATE TABLE IF NOT EXISTS passes (
     armed_at INTEGER, armed_tool_use TEXT, used_at INTEGER);
 CREATE INDEX IF NOT EXISTS passes_slot ON passes (slot, used_at)";
 
-const VERSION: i64 = 21;
+/// What version 22 adds: a slot's questions to S0 and what happened to
+/// them (#244), and one kickoff row per slot. An ask's `delivered_at` is
+/// its current relay's (`relay`), read by a join; `round_at` is when the
+/// current round with S0 began (the ask, or the user's latest pointer).
+/// `checked`, `items`, `checks`, `approvals` and `targets` are JSON arrays.
+const V22_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS asks (
+    id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, item TEXT, kind TEXT NOT NULL,
+    question TEXT NOT NULL, blocking INTEGER NOT NULL, by_daemon INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL, round_at INTEGER NOT NULL, relay INTEGER,
+    state TEXT NOT NULL DEFAULT 'open', answer TEXT, source TEXT, answered_at INTEGER, answered_by TEXT,
+    need TEXT, checked TEXT NOT NULL DEFAULT '[]', default_answer TEXT,
+    escalated_at INTEGER, escalated_why TEXT, pointed INTEGER NOT NULL DEFAULT 0,
+    reply_kind TEXT, reply TEXT, overruled_at INTEGER, overrule TEXT);
+CREATE INDEX IF NOT EXISTS asks_state ON asks (state, slot);
+CREATE TABLE IF NOT EXISTS kickoffs (
+    slot INTEGER PRIMARY KEY, item TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]',
+    bead INTEGER NOT NULL DEFAULT 0, step INTEGER NOT NULL DEFAULT 1,
+    step_state TEXT NOT NULL DEFAULT 'doing', step_since INTEGER NOT NULL,
+    plan TEXT, checks TEXT NOT NULL DEFAULT '[]', approvals TEXT NOT NULL DEFAULT '[]',
+    targets TEXT NOT NULL DEFAULT '[]', split TEXT, move_approval INTEGER, context_ask INTEGER,
+    branch TEXT NOT NULL, repo TEXT, path TEXT,
+    state TEXT NOT NULL DEFAULT 'running', started_at INTEGER NOT NULL, decided_at INTEGER)";
+
+const VERSION: i64 = 22;
 
 /// How long a pass stays usable after its approval's relay was delivered.
 pub const PASS_SECS: i64 = 900;
@@ -395,6 +420,477 @@ pub(crate) fn add_passes_on(
     Ok(())
 }
 
+/// A new ask (#244).
+pub struct NewAsk<'a> {
+    pub slot: SlotId,
+    pub item: Option<&'a str>,
+    pub kind: AskKind,
+    pub question: &'a str,
+    pub blocking: bool,
+    /// Filed by the daemon for the slot (context and idle asks).
+    pub by_daemon: bool,
+}
+
+/// What turns an ask into a user item.
+pub struct Escalation<'a> {
+    pub need: &'a str,
+    pub checked: &'a [String],
+    pub default: Option<&'a str>,
+    pub why: EscalatedWhy,
+}
+
+/// The ask columns, with `delivered_at` from its current relay.
+const ASK_COLS: &str = "a.id, a.slot, a.item, a.kind, a.question, a.blocking, a.by_daemon,
+    a.state, a.at, r.delivered_at, a.answer, a.source, a.answered_at, a.answered_by,
+    a.need, a.checked, a.default_answer, a.escalated_at, a.escalated_why, a.pointed,
+    a.reply_kind, a.reply, a.overruled_at, a.overrule, a.round_at";
+
+/// `asks a` joined to its current relay `r`.
+const ASK_FROM: &str = "asks a LEFT JOIN relays r ON r.id = a.relay";
+
+/// The stored `(reply_kind, reply)` of a user's reply.
+#[allow(dead_code)] // TASK2-REMOVE
+fn reply_cols(reply: &AskReply) -> (&'static str, Option<&str>) {
+    match reply {
+        AskReply::Answer { text } => ("answer", Some(text)),
+        AskReply::Pointer { text } => ("pointer", Some(text)),
+        AskReply::GoWithYours => ("go_with_yours", None),
+    }
+}
+
+fn reply_from(kind: Option<&str>, text: Option<String>) -> Option<AskReply> {
+    let text = text.unwrap_or_default();
+    match kind? {
+        "answer" => Some(AskReply::Answer { text }),
+        "pointer" => Some(AskReply::Pointer { text }),
+        "go_with_yours" => Some(AskReply::GoWithYours),
+        _ => None,
+    }
+}
+
+fn ask_row(r: &rusqlite::Row) -> rusqlite::Result<Ask> {
+    let kind: String = r.get(3)?;
+    let state: String = r.get(7)?;
+    let by: Option<String> = r.get(13)?;
+    let checked: String = r.get(15)?;
+    let why: Option<String> = r.get(18)?;
+    let reply_kind: Option<String> = r.get(20)?;
+    Ok(Ask {
+        id: r.get(0)?,
+        slot: r.get(1)?,
+        item: r.get(2)?,
+        kind: enum_from_name(&kind).unwrap_or(AskKind::Other),
+        question: r.get(4)?,
+        blocking: r.get(5)?,
+        by_daemon: r.get(6)?,
+        state: enum_from_name(&state).unwrap_or(AskState::Other),
+        at: r.get(8)?,
+        delivered_at: r.get(9)?,
+        answer: r.get(10)?,
+        source: r.get(11)?,
+        answered_at: r.get(12)?,
+        answered_by: by.and_then(|b| enum_from_name(&b)),
+        need: r.get(14)?,
+        checked: serde_json::from_str(&checked).unwrap_or_default(),
+        default_answer: r.get(16)?,
+        escalated_at: r.get(17)?,
+        escalated_why: why.and_then(|w| enum_from_name(&w)),
+        pointed: r.get(19)?,
+        reply: reply_from(reply_kind.as_deref(), r.get(21)?),
+        overruled_at: r.get(22)?,
+        overrule: r.get(23)?,
+        round_at: r.get(24)?,
+    })
+}
+
+fn asks_where(conn: &Connection, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Ask>> {
+    let mut stmt = conn.prepare(&format!("SELECT {ASK_COLS} FROM {ASK_FROM} {filter}"))?;
+    let rows = stmt.query_map(params, ask_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Records a new open ask at `now`; returns its id.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn add_ask_on(conn: &Connection, a: &NewAsk, now: i64) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO asks (slot, item, kind, question, blocking, by_daemon, at, round_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        rusqlite::params![
+            a.slot,
+            a.item,
+            enum_name(&a.kind),
+            a.question,
+            a.blocking,
+            a.by_daemon,
+            now
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Sets ask `id`'s current relay to S0 and when its round began.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn set_ask_relay_on(
+    conn: &Connection,
+    id: i64,
+    relay: i64,
+    round_at: i64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE asks SET relay = ?2, round_at = ?3 WHERE id = ?1",
+        rusqlite::params![id, relay, round_at],
+    )?;
+    Ok(())
+}
+
+/// Ask `id`, whatever its state.
+pub(crate) fn ask_on(conn: &Connection, id: i64) -> Result<Option<Ask>> {
+    Ok(asks_where(conn, "WHERE a.id = ?1", rusqlite::params![id])?
+        .into_iter()
+        .next())
+}
+
+/// The slot's own (not daemon-filed) ask that is open or escalated.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn slot_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT id FROM asks WHERE slot = ?1 AND by_daemon = 0
+               AND state IN ('open', 'escalated') ORDER BY id LIMIT 1",
+            rusqlite::params![slot],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Any ask of the slot that is open or escalated.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn any_open_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT id FROM asks WHERE slot = ?1
+               AND state IN ('open', 'escalated') ORDER BY id LIMIT 1",
+            rusqlite::params![slot],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Answers ask `id` if it is open or escalated, moving it to `state`
+/// (`answered` or `settled`). False when it was not waiting.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn answer_ask_on(
+    conn: &Connection,
+    id: i64,
+    answer: &str,
+    source: &str,
+    by: AnsweredBy,
+    state: AskState,
+    reply: Option<&AskReply>,
+    now: i64,
+) -> Result<bool> {
+    let (reply_kind, reply_text) = match reply {
+        Some(r) => {
+            let (k, t) = reply_cols(r);
+            (Some(k), t)
+        }
+        None => (None, None),
+    };
+    let n = conn.execute(
+        "UPDATE asks SET state = ?2, answer = ?3, source = ?4, answered_by = ?5,
+             answered_at = ?6, reply_kind = COALESCE(?7, reply_kind),
+             reply = CASE WHEN ?7 IS NULL THEN reply ELSE ?8 END
+         WHERE id = ?1 AND state IN ('open', 'escalated')",
+        rusqlite::params![
+            id,
+            enum_name(&state),
+            answer,
+            source,
+            enum_name(&by),
+            now,
+            reply_kind,
+            reply_text
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+/// Escalates open ask `id` to the user. A default already kept (a late
+/// answer, or an earlier escalation) stays when `e.default` is `None`.
+/// False when it was not open.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn escalate_ask_on(
+    conn: &Connection,
+    id: i64,
+    e: &Escalation,
+    now: i64,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE asks SET state = 'escalated', need = ?2, checked = ?3,
+             default_answer = COALESCE(?4, default_answer),
+             escalated_at = ?5, escalated_why = ?6
+         WHERE id = ?1 AND state = 'open'",
+        rusqlite::params![
+            id,
+            e.need,
+            serde_json::to_string(e.checked)?,
+            e.default,
+            now,
+            enum_name(&e.why)
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+/// The user points S0 somewhere: escalated ask `id` is open again, marked
+/// pointed, its round restarted at `now` and its relay cleared until
+/// `set_ask_relay_on`. False when it was not escalated.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn point_ask_on(conn: &Connection, id: i64, reply: &AskReply, now: i64) -> Result<bool> {
+    let (kind, text) = reply_cols(reply);
+    let n = conn.execute(
+        "UPDATE asks SET state = 'open', pointed = 1, round_at = ?2, relay = NULL,
+             reply_kind = ?3, reply = ?4
+         WHERE id = ?1 AND state = 'escalated'",
+        rusqlite::params![id, now, kind, text],
+    )?;
+    Ok(n == 1)
+}
+
+/// Keeps `default` as ask `id`'s default, only when it has none.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn set_ask_default_on(conn: &Connection, id: i64, default: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE asks SET default_answer = ?2 WHERE id = ?1 AND default_answer IS NULL",
+        rusqlite::params![id, default],
+    )?;
+    Ok(n == 1)
+}
+
+/// Withdraws `slot`'s open and escalated asks, only those of `kinds` when
+/// given; returns their ids. Withdrawn asks keep no time of their own.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn withdraw_asks_on(
+    conn: &Connection,
+    slot: SlotId,
+    kinds: Option<&[AskKind]>,
+    _now: i64,
+) -> Result<Vec<i64>> {
+    let live = asks_where(
+        conn,
+        "WHERE a.slot = ?1 AND a.state IN ('open', 'escalated') ORDER BY a.id",
+        rusqlite::params![slot],
+    )?;
+    let mut ids = Vec::new();
+    for a in live {
+        if kinds.is_some_and(|k| !k.contains(&a.kind)) {
+            continue;
+        }
+        conn.execute(
+            "UPDATE asks SET state = 'withdrawn' WHERE id = ?1",
+            rusqlite::params![a.id],
+        )?;
+        ids.push(a.id);
+    }
+    Ok(ids)
+}
+
+/// Records the user's overrule of answered or settled ask `id`, once.
+#[allow(dead_code)] // TASK2-REMOVE
+pub(crate) fn overrule_ask_on(conn: &Connection, id: i64, text: &str, now: i64) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE asks SET overruled_at = ?2, overrule = ?3
+         WHERE id = ?1 AND state IN ('answered', 'settled') AND overruled_at IS NULL",
+        rusqlite::params![id, now, text],
+    )?;
+    Ok(n == 1)
+}
+
+/// Open and escalated asks, oldest first.
+pub(crate) fn live_asks_on(conn: &Connection) -> Result<Vec<Ask>> {
+    asks_where(
+        conn,
+        "WHERE a.state IN ('open', 'escalated') ORDER BY a.at, a.id",
+        [],
+    )
+}
+
+/// A slot's kickoff (#244), with its plan of work once it asked for go.
+pub struct NewKickoff<'a> {
+    pub slot: SlotId,
+    pub item: &'a str,
+    pub items: &'a [String],
+    pub bead: bool,
+    pub branch: &'a str,
+    pub repo: Option<&'a Path>,
+    pub path: Option<&'a Path>,
+}
+
+/// What a slot's `request_go` puts on the kickoff card.
+pub struct GoRequest<'a> {
+    pub plan: &'a str,
+    pub checks: &'a [DoneCheck],
+    pub approvals: &'a [ExpectedApproval],
+    pub targets: &'a [String],
+    pub split: Option<&'a str>,
+}
+
+const KICKOFF_COLS: &str = "slot, item, items, bead, step, step_state, step_since, plan,
+    checks, approvals, targets, split, move_approval, context_ask, branch, repo, path,
+    state, started_at, decided_at";
+
+/// A kickoff row and its move approval's id.
+fn kickoff_row(r: &rusqlite::Row) -> rusqlite::Result<(Kickoff, Option<i64>)> {
+    fn json<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
+        serde_json::from_str(&s).unwrap_or_default()
+    }
+    let step_state: String = r.get(5)?;
+    let state: String = r.get(17)?;
+    let repo: Option<String> = r.get(15)?;
+    let path: Option<String> = r.get(16)?;
+    Ok((
+        Kickoff {
+            slot: r.get(0)?,
+            item: r.get(1)?,
+            items: json(r.get(2)?),
+            bead: r.get(3)?,
+            step: r.get(4)?,
+            step_state: enum_from_name(&step_state).unwrap_or(StepState::Other),
+            step_since: r.get(6)?,
+            plan: r.get(7)?,
+            checks: json(r.get(8)?),
+            approvals: json(r.get(9)?),
+            targets: json(r.get(10)?),
+            split: r.get(11)?,
+            move_approval: None,
+            context_ask: r.get(13)?,
+            branch: r.get(14)?,
+            repo: repo.map(PathBuf::from),
+            path: path.map(PathBuf::from),
+            state: enum_from_name(&state).unwrap_or(KickoffState::Other),
+            started_at: r.get(18)?,
+            decided_at: r.get(19)?,
+        },
+        r.get(12)?,
+    ))
+}
+
+/// Approval `id`, whatever its state.
+pub(crate) fn approval_on(conn: &Connection, id: i64) -> Result<Option<Approval>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            &format!("SELECT {APPROVAL_COLS} FROM approvals WHERE id = ?1"),
+            rusqlite::params![id],
+            approval_row,
+        )
+        .optional()?)
+}
+
+/// Kickoff rows, with their move approvals filled in.
+fn kickoffs_where(
+    conn: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Kickoff>> {
+    let mut stmt = conn.prepare(&format!("SELECT {KICKOFF_COLS} FROM kickoffs {filter}"))?;
+    let rows = stmt
+        .query_map(params, kickoff_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (mut k, approval) in rows {
+        if let Some(id) = approval {
+            k.move_approval = approval_on(conn, id)?;
+        }
+        out.push(k);
+    }
+    Ok(out)
+}
+
+/// Starts `k.slot`'s kickoff at step 1, replacing any earlier one: one row
+/// per slot.
+// Kickoffs start and get their go from the coordinator (#244).
+#[allow(dead_code)]
+pub(crate) fn start_kickoff_on(conn: &Connection, k: &NewKickoff, now: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO kickoffs
+             (slot, item, items, bead, step, step_state, step_since, branch, repo, path,
+              state, started_at)
+         VALUES (?1, ?2, ?3, ?4, 1, 'doing', ?5, ?6, ?7, ?8, 'running', ?5)",
+        rusqlite::params![
+            k.slot,
+            k.item,
+            serde_json::to_string(k.items)?,
+            k.bead,
+            now,
+            k.branch,
+            k.repo.map(|p| p.to_string_lossy().into_owned()),
+            k.path.map(|p| p.to_string_lossy().into_owned()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Puts `slot`'s go request on its kickoff: step 8 `doing`, state
+/// `waiting_go`. False when the slot has no kickoff.
+// Kickoffs start and get their go from the coordinator (#244).
+#[allow(dead_code)]
+pub(crate) fn set_kickoff_go_request_on(
+    conn: &Connection,
+    slot: SlotId,
+    g: &GoRequest,
+    move_approval: Option<i64>,
+    now: i64,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE kickoffs SET plan = ?2, checks = ?3, approvals = ?4, targets = ?5, split = ?6,
+             move_approval = ?7, step = 8, step_state = 'doing', step_since = ?8,
+             state = 'waiting_go'
+         WHERE slot = ?1",
+        rusqlite::params![
+            slot,
+            g.plan,
+            serde_json::to_string(g.checks)?,
+            serde_json::to_string(g.approvals)?,
+            serde_json::to_string(g.targets)?,
+            g.split,
+            move_approval,
+            now
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+/// Sets `slot`'s kickoff `state`, and its branch when given. `go` and
+/// `steered` are the user's decisions and keep `now` as `decided_at`;
+/// `steered` also goes back to step 8 `doing`. False when the slot has no
+/// kickoff.
+// Kickoffs start and get their go from the coordinator (#244).
+#[allow(dead_code)]
+pub(crate) fn set_kickoff_state_on(
+    conn: &Connection,
+    slot: SlotId,
+    state: KickoffState,
+    branch: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let decided = matches!(state, KickoffState::Go | KickoffState::Steered);
+    let steered = state == KickoffState::Steered;
+    let n = conn.execute(
+        "UPDATE kickoffs SET state = ?2, branch = COALESCE(?3, branch),
+             decided_at = CASE WHEN ?4 THEN ?5 ELSE decided_at END,
+             step = CASE WHEN ?6 THEN 8 ELSE step END,
+             step_state = CASE WHEN ?6 THEN 'doing' ELSE step_state END,
+             step_since = CASE WHEN ?6 THEN ?5 ELSE step_since END
+         WHERE slot = ?1",
+        rusqlite::params![slot, enum_name(&state), branch, decided, now, steered],
+    )?;
+    Ok(n == 1)
+}
+
 /// Reports and state changes kept per slot.
 const REPORTS_PER_SLOT: i64 = 200;
 
@@ -407,7 +903,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= VERSION {
         return Ok(());
     }
-    let steps: [(i64, &str); 21] = [
+    let steps: [(i64, &str); 22] = [
         (1, SESSIONS_SCHEMA),
         (2, V2_SCHEMA),
         (3, V3_SCHEMA),
@@ -429,6 +925,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         (19, V19_SCHEMA),
         (20, V20_SCHEMA),
         (21, V21_SCHEMA),
+        (22, V22_SCHEMA),
     ];
     let mut batch = String::from("BEGIN;\n");
     for (n, sql) in steps {
@@ -1812,12 +2309,13 @@ impl Ledger {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Pending approval requests, oldest first.
+    /// Pending approval requests, oldest first. A kickoff's In Progress move
+    /// (kind `kickoff`) is left out: it shows on the kickoff card (#244).
     pub fn pending_approvals(&self) -> Result<Vec<Approval>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {APPROVAL_COLS} FROM approvals
-             WHERE state = 'pending' ORDER BY at, id"
+             WHERE state = 'pending' AND kind != 'kickoff' ORDER BY at, id"
         ))?;
         let rows = stmt.query_map([], approval_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1943,6 +2441,98 @@ impl Ledger {
             rusqlite::params![slot, now],
         )?;
         Ok(n)
+    }
+
+    /// Ask `id`, whatever its state.
+    pub fn ask(&self, id: i64) -> Result<Option<Ask>> {
+        ask_on(&self.conn(), id)
+    }
+
+    /// Open and escalated asks, oldest first.
+    pub fn live_asks(&self) -> Result<Vec<Ask>> {
+        live_asks_on(&self.conn())
+    }
+
+    /// The live asks, then the asks answered or settled at `since` or
+    /// later, newest first.
+    pub fn asks_since(&self, since: i64) -> Result<Vec<Ask>> {
+        asks_where(
+            &self.conn(),
+            "WHERE a.state IN ('open', 'escalated')
+                OR (a.state IN ('answered', 'settled') AND a.answered_at >= ?1)
+             ORDER BY COALESCE(a.answered_at, a.escalated_at, a.at) DESC, a.id DESC",
+            rusqlite::params![since],
+        )
+    }
+
+    /// The id of `slot`'s newest answered or settled ask.
+    pub fn last_decision(&self, slot: SlotId) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM asks WHERE slot = ?1 AND state IN ('answered', 'settled')
+                 ORDER BY answered_at DESC, id DESC LIMIT 1",
+                rusqlite::params![slot],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// When `slot`'s idle pickups at `since` or later were filed, oldest
+    /// first.
+    pub fn idle_pickups_since(&self, slot: SlotId, since: i64) -> Result<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT at FROM asks WHERE slot = ?1 AND kind = 'idle' AND at >= ?2
+             ORDER BY at, id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![slot, since], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// `slot`'s kickoff, if it has one.
+    pub fn kickoff(&self, slot: SlotId) -> Result<Option<Kickoff>> {
+        Ok(
+            kickoffs_where(&self.conn(), "WHERE slot = ?1", rusqlite::params![slot])?
+                .into_iter()
+                .next(),
+        )
+    }
+
+    /// Every kickoff, by slot.
+    pub fn kickoffs(&self) -> Result<Vec<Kickoff>> {
+        kickoffs_where(&self.conn(), "ORDER BY slot", [])
+    }
+
+    /// Sets `slot`'s kickoff step and its state, since `now`. False when
+    /// the slot has no kickoff.
+    pub fn set_kickoff_step(
+        &self,
+        slot: SlotId,
+        step: u8,
+        state: StepState,
+        now: i64,
+    ) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE kickoffs SET step = ?2, step_state = ?3, step_since = ?4 WHERE slot = ?1",
+            rusqlite::params![slot, step, enum_name(&state), now],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Records the context ask filed for `slot`'s kickoff.
+    pub fn set_kickoff_context(&self, slot: SlotId, ask: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE kickoffs SET context_ask = ?2 WHERE slot = ?1",
+            rusqlite::params![slot, ask],
+        )?;
+        Ok(())
+    }
+
+    /// Approval `id`, whatever its state.
+    pub fn approval(&self, id: i64) -> Result<Option<Approval>> {
+        approval_on(&self.conn(), id)
     }
 
     /// Records the last `backup` or `sync` run as `(at, ok, detail)`.
@@ -3421,6 +4011,342 @@ mod tests {
         assert_eq!(old.notify, "");
         assert!(old.commands.is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn v22_keeps_old_rows() {
+        let path = temp_db("migrate-v22");
+        {
+            let l = Ledger::open(&path).unwrap();
+            approved_pass(&l, "demo-api merge");
+            l.conn()
+                .execute_batch("DROP TABLE asks; DROP TABLE kickoffs; PRAGMA user_version = 21;")
+                .unwrap();
+        }
+        let l = Ledger::open(&path).unwrap();
+        assert_eq!(user_version(&l), VERSION);
+        assert_eq!(l.pending_approvals().unwrap().len(), 1);
+        let passes: i64 = l
+            .conn()
+            .query_row("SELECT COUNT(*) FROM passes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(passes, 1);
+        assert!(l.live_asks().unwrap().is_empty());
+        assert!(l.kickoffs().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    fn new_ask(slot: SlotId, kind: AskKind, by_daemon: bool) -> NewAsk<'static> {
+        NewAsk {
+            slot,
+            item: Some("DEMO-12"),
+            kind,
+            question: "Which retry?",
+            blocking: !by_daemon,
+            by_daemon,
+        }
+    }
+
+    fn add(l: &Ledger, a: &NewAsk, now: i64) -> i64 {
+        l.transaction(|c| add_ask_on(c, a, now)).unwrap()
+    }
+
+    #[test]
+    fn an_ask_moves_once() {
+        let l = Ledger::in_memory();
+        let id = add(&l, &new_ask(3, AskKind::Approach, false), 10);
+        let answer = |now| {
+            l.transaction(|c| {
+                answer_ask_on(
+                    c,
+                    id,
+                    "Use backoff.",
+                    "ticket description",
+                    AnsweredBy::S0,
+                    AskState::Answered,
+                    None,
+                    now,
+                )
+            })
+            .unwrap()
+        };
+        assert!(answer(20));
+        assert!(!answer(30), "once only");
+        let got = &l.asks_since(0).unwrap()[0];
+        assert_eq!(got.state, AskState::Answered);
+        assert_eq!(got.answer.as_deref(), Some("Use backoff."));
+        assert_eq!(got.source.as_deref(), Some("ticket description"));
+        assert_eq!(got.answered_by, Some(AnsweredBy::S0));
+        assert_eq!(got.answered_at, Some(20));
+        assert!(l.live_asks().unwrap().is_empty());
+        assert_eq!(l.last_decision(3).unwrap(), Some(id));
+        assert!(l.asks_since(21).unwrap().is_empty());
+    }
+
+    #[test]
+    fn slot_ask_ignores_daemon_asks() {
+        let l = Ledger::in_memory();
+        let id = add(&l, &new_ask(3, AskKind::Context, true), 10);
+        let (own, any) = l
+            .transaction(|c| Ok((slot_ask_on(c, 3)?, any_open_ask_on(c, 3)?)))
+            .unwrap();
+        assert_eq!(own, None);
+        assert_eq!(any, Some(id));
+        let ask = l.ask(id).unwrap().unwrap();
+        assert!(ask.by_daemon && !ask.blocking);
+        assert_eq!(ask.kind, AskKind::Context);
+    }
+
+    #[test]
+    fn escalate_then_point_reopens() {
+        let l = Ledger::in_memory();
+        let id = add(&l, &new_ask(3, AskKind::Next, false), 10);
+        let checked = vec!["ticket description".to_string()];
+        let e = Escalation {
+            need: "a retry policy",
+            checked: &checked,
+            default: Some("Use backoff."),
+            why: EscalatedWhy::S0,
+        };
+        assert!(l.transaction(|c| escalate_ask_on(c, id, &e, 20)).unwrap());
+        assert!(!l.transaction(|c| escalate_ask_on(c, id, &e, 25)).unwrap());
+        let a = l.ask(id).unwrap().unwrap();
+        assert_eq!(a.state, AskState::Escalated);
+        assert_eq!(a.checked, checked);
+        assert_eq!(a.escalated_why, Some(EscalatedWhy::S0));
+        let reply = AskReply::Pointer {
+            text: "the 2pm call notes".into(),
+        };
+        assert!(l.transaction(|c| point_ask_on(c, id, &reply, 40)).unwrap());
+        let a = l.ask(id).unwrap().unwrap();
+        assert_eq!(a.state, AskState::Open);
+        assert!(a.pointed);
+        assert_eq!(a.round_at, 40);
+        assert_eq!(a.reply, Some(reply));
+        assert_eq!(a.default_answer.as_deref(), Some("Use backoff."));
+        // A second escalation without a default keeps the first one's.
+        let again = Escalation {
+            default: None,
+            why: EscalatedWhy::Timeout,
+            ..e
+        };
+        assert!(l
+            .transaction(|c| escalate_ask_on(c, id, &again, 50))
+            .unwrap());
+        let a = l.ask(id).unwrap().unwrap();
+        assert_eq!(a.default_answer.as_deref(), Some("Use backoff."));
+        assert_eq!(a.escalated_why, Some(EscalatedWhy::Timeout));
+    }
+
+    #[test]
+    fn delivered_at_follows_the_current_relay() {
+        let l = Ledger::in_memory();
+        let id = add(&l, &new_ask(3, AskKind::Next, false), 10);
+        let relay = |now| {
+            l.transaction(|c| {
+                table::queue_kind_on(
+                    c,
+                    &Sender::Overseer,
+                    0,
+                    "S3 asks",
+                    None,
+                    &overseer_proto::msg::RelayKind::Note,
+                    now,
+                )
+            })
+            .unwrap()
+        };
+        let first = relay(10);
+        l.transaction(|c| set_ask_relay_on(c, id, first, 10))
+            .unwrap();
+        assert_eq!(l.ask(id).unwrap().unwrap().delivered_at, None);
+        l.mark_relays_delivered(&[first], 50).unwrap();
+        assert_eq!(l.ask(id).unwrap().unwrap().delivered_at, Some(50));
+        let second = relay(90);
+        l.transaction(|c| set_ask_relay_on(c, id, second, 90))
+            .unwrap();
+        let a = l.ask(id).unwrap().unwrap();
+        assert_eq!((a.delivered_at, a.round_at), (None, 90));
+        l.mark_relays_delivered(&[second], 95).unwrap();
+        assert_eq!(l.ask(id).unwrap().unwrap().delivered_at, Some(95));
+    }
+
+    #[test]
+    fn default_is_kept_only_when_none() {
+        let l = Ledger::in_memory();
+        let id = add(&l, &new_ask(3, AskKind::Next, false), 10);
+        assert!(l
+            .transaction(|c| set_ask_default_on(c, id, "first"))
+            .unwrap());
+        assert!(!l
+            .transaction(|c| set_ask_default_on(c, id, "second"))
+            .unwrap());
+        assert_eq!(
+            l.ask(id).unwrap().unwrap().default_answer.as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn withdraw_and_overrule() {
+        let l = Ledger::in_memory();
+        let ctx = add(&l, &new_ask(3, AskKind::Context, true), 10);
+        let own = add(&l, &new_ask(3, AskKind::Next, false), 11);
+        let other = add(&l, &new_ask(4, AskKind::Next, false), 12);
+        let w = l
+            .transaction(|c| withdraw_asks_on(c, 3, Some(&[AskKind::Context]), 20))
+            .unwrap();
+        assert_eq!(w, vec![ctx]);
+        let w = l.transaction(|c| withdraw_asks_on(c, 3, None, 20)).unwrap();
+        assert_eq!(w, vec![own]);
+        assert_eq!(l.live_asks().unwrap()[0].id, other);
+        assert!(!l
+            .transaction(|c| overrule_ask_on(c, other, "no", 30))
+            .unwrap());
+        l.transaction(|c| {
+            answer_ask_on(
+                c,
+                other,
+                "a",
+                "s",
+                AnsweredBy::S0,
+                AskState::Answered,
+                None,
+                30,
+            )
+        })
+        .unwrap();
+        assert!(l
+            .transaction(|c| overrule_ask_on(c, other, "Use jitter too.", 40))
+            .unwrap());
+        assert!(!l
+            .transaction(|c| overrule_ask_on(c, other, "again", 41))
+            .unwrap());
+        let a = l.ask(other).unwrap().unwrap();
+        assert_eq!(a.answer.as_deref(), Some("a"));
+        assert_eq!(a.overrule.as_deref(), Some("Use jitter too."));
+        assert_eq!(a.overruled_at, Some(40));
+    }
+
+    #[test]
+    fn idle_pickups_are_listed_by_time() {
+        let l = Ledger::in_memory();
+        add(&l, &new_ask(3, AskKind::Idle, true), 100);
+        add(&l, &new_ask(3, AskKind::Next, false), 150);
+        add(&l, &new_ask(3, AskKind::Idle, true), 200);
+        add(&l, &new_ask(4, AskKind::Idle, true), 200);
+        assert_eq!(l.idle_pickups_since(3, 0).unwrap(), vec![100, 200]);
+        assert_eq!(l.idle_pickups_since(3, 150).unwrap(), vec![200]);
+    }
+
+    fn kickoff_for<'a>(item: &'a str, items: &'a [String]) -> NewKickoff<'a> {
+        NewKickoff {
+            slot: 3,
+            item,
+            items,
+            bead: false,
+            branch: "demo-12-fix-timeout",
+            repo: Some(Path::new("/r/demo-api")),
+            path: Some(Path::new("/w/demo-api-demo-12-fix-timeout")),
+        }
+    }
+
+    #[test]
+    fn a_kickoff_is_one_row_per_slot() {
+        let l = Ledger::in_memory();
+        let items = vec!["DEMO-12".to_string()];
+        l.transaction(|c| start_kickoff_on(c, &kickoff_for("DEMO-12", &items), 10))
+            .unwrap();
+        let items = vec!["DEMO-13".to_string()];
+        l.transaction(|c| start_kickoff_on(c, &kickoff_for("DEMO-13", &items), 20))
+            .unwrap();
+        let all = l.kickoffs().unwrap();
+        assert_eq!(all.len(), 1);
+        let k = &all[0];
+        assert_eq!(k.item, "DEMO-13");
+        assert_eq!(k.items, items);
+        assert_eq!((k.step, k.step_state), (1, StepState::Doing));
+        assert_eq!(k.state, KickoffState::Running);
+        assert_eq!((k.started_at, k.step_since), (20, 20));
+        assert_eq!(
+            k.path.as_deref(),
+            Some(Path::new("/w/demo-api-demo-12-fix-timeout"))
+        );
+        assert!(l.set_kickoff_step(3, 3, StepState::Done, 70).unwrap());
+        assert!(!l.set_kickoff_step(4, 3, StepState::Done, 70).unwrap());
+        let k = l.kickoff(3).unwrap().unwrap();
+        assert_eq!(
+            (k.step, k.step_state, k.step_since),
+            (3, StepState::Done, 70)
+        );
+        l.set_kickoff_context(3, 9).unwrap();
+        assert_eq!(l.kickoff(3).unwrap().unwrap().context_ask, Some(9));
+    }
+
+    #[test]
+    fn a_go_request_and_the_decision_are_kept() {
+        let l = Ledger::in_memory();
+        let items = vec!["DEMO-12".to_string()];
+        l.transaction(|c| start_kickoff_on(c, &kickoff_for("DEMO-12", &items), 10))
+            .unwrap();
+        let commands = vec!["acli jira workitem view DEMO-12".to_string()];
+        let approval = l
+            .add_approval(
+                &NewApproval {
+                    commands: &commands,
+                    ..ask(3, "Move DEMO-12 to In Progress", "kickoff", "Picked up.")
+                },
+                20,
+            )
+            .unwrap();
+        let checks = vec![DoneCheck {
+            command: "cargo test retry".into(),
+            passes: "all pass".into(),
+            criterion: "criterion 1".into(),
+        }];
+        let g = GoRequest {
+            plan: "Add backoff",
+            checks: &checks,
+            approvals: &[],
+            targets: &["repo:demo-api:main".to_string()],
+            split: None,
+        };
+        assert!(l
+            .transaction(|c| set_kickoff_go_request_on(c, 3, &g, Some(approval), 30))
+            .unwrap());
+        let k = l.kickoff(3).unwrap().unwrap();
+        assert_eq!((k.step, k.state), (8, KickoffState::WaitingGo));
+        assert_eq!(k.checks, checks);
+        assert_eq!(k.move_approval.unwrap().commands, commands);
+        assert!(l
+            .transaction(|c| set_kickoff_state_on(c, 3, KickoffState::Steered, None, 40))
+            .unwrap());
+        let k = l.kickoff(3).unwrap().unwrap();
+        assert_eq!(
+            (k.state, k.step, k.step_state),
+            (KickoffState::Steered, 8, StepState::Doing)
+        );
+        l.transaction(|c| {
+            set_kickoff_state_on(c, 3, KickoffState::Go, Some("demo-12-fix-timeout-2"), 50)
+        })
+        .unwrap();
+        let k = l.kickoff(3).unwrap().unwrap();
+        assert_eq!(k.branch, "demo-12-fix-timeout-2");
+        assert_eq!(k.decided_at, Some(50));
+    }
+
+    #[test]
+    fn kickoff_approvals_stay_off_the_list() {
+        let l = Ledger::in_memory();
+        let id = l
+            .add_approval(
+                &ask(3, "Move DEMO-12 to In Progress", "kickoff", "Picked up."),
+                20,
+            )
+            .unwrap();
+        assert!(l.pending_approvals().unwrap().is_empty());
+        assert_eq!(l.approval(id).unwrap().unwrap().kind, "kickoff");
+        assert_eq!(l.approval(99).unwrap(), None);
     }
 
     /// Approval `id` for slot 3 with one Bash pass, waiting on a relay to

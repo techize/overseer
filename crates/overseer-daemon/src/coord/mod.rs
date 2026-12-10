@@ -284,6 +284,9 @@ impl CoordService {
             status_asked: or_default("status requests", self.ledger.status_asked()),
             status_round: or_default("status round", self.ledger.status_round()),
             approvals: or_default("approvals", self.ledger.pending_approvals()),
+            asks: Vec::new(),
+            kickoffs: Vec::new(),
+            slots: Vec::new(),
         }
     }
 
@@ -301,6 +304,9 @@ impl CoordService {
             status_asked: Vec::new(),
             status_round: None,
             approvals: Vec::new(),
+            asks: Vec::new(),
+            kickoffs: Vec::new(),
+            slots: Vec::new(),
         }
     }
 

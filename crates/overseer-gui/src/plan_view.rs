@@ -1095,6 +1095,9 @@ mod tests {
             status_asked: Vec::new(),
             status_round: None,
             approvals: Vec::new(),
+            asks: Vec::new(),
+            kickoffs: Vec::new(),
+            slots: Vec::new(),
         };
         e.latest = Some(view.clone());
         assert!(matches!(e.reply(refusal(), true), Reply::Failed(_)));
@@ -1242,6 +1245,9 @@ mod tests {
             status_asked: Vec::new(),
             status_round: None,
             approvals: Vec::new(),
+            asks: Vec::new(),
+            kickoffs: Vec::new(),
+            slots: Vec::new(),
         };
         assert_eq!(gone_note(4, &view), None);
         view.plans[0].state = PlanState::Approved;

@@ -433,6 +433,9 @@ pub fn empty_coord() -> CoordView {
         status_asked: Vec::new(),
         status_round: None,
         approvals: Vec::new(),
+        asks: Vec::new(),
+        kickoffs: Vec::new(),
+        slots: Vec::new(),
     }
 }
 
