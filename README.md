@@ -463,6 +463,13 @@ The check keeps a cooperating slot on track; it is not a sandbox. If the
 daemon is down or does not answer, an outward action is refused rather than
 let through.
 
+### S0 answers
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `s0_answer_secs` | `600` | Seconds S0 has to answer a blocking ask once it was typed into S0, before the ask comes to you. Twice that for one that does not block. 60 to 7200. |
+| `s0_ask_secs` | `1200` | Seconds a blocking ask may wait for S0 in all, from when it was asked, so a busy S0 does not hold it. Twice that for one that does not block. 60 to 7200. |
+
 ## Jira and notes keys
 
 These live in `config.toml`, and most show in Settings (Jira group, and Notes
@@ -618,6 +625,46 @@ trimming):
   list says so: `S4: Approved: ... Queued 1m: session is working`. A slot whose session ends drops its requests.
   `overseer ctl approvals` lists them, `overseer ctl approve <id>` (with
   `--edit <text>`) and `overseer ctl skip <id>` answer them.
+- S0 answers first (#244). A worker asks S0 with the `ask_s0` tool (what
+  next, which approach, missing context, ownership) instead of waiting in
+  its terminal. S0 answers with `answer_slot`, naming its source in one
+  line, and the answer is typed into the slot. When only you can decide,
+  when the sources disagree, or when the ask is about scope (Jira
+  sub-tickets or acceptance criteria), S0 sends it on with
+  `escalate_to_user`: it shows in the same list as one row with the slot,
+  the ticket, what the slot needs, what S0 checked and S0's default.
+  Reply types your answer in (tick `S0 should look here` to send it to S0
+  as a pointer instead), and Go with yours takes S0's default. An ask S0
+  does not answer in time (`s0_answer_secs` after it was typed into S0,
+  or `s0_ask_secs` after it was asked, twice that for an ask that does not
+  block) and every ask while S0 is not running comes to you the same way.
+  These rows count in the Dock badge but not in the panel above.
+- Every ticket a slot starts on begins with ten kickoff steps (ownership,
+  outside context, prep, done checks, outward actions, targets, scope, go,
+  In Progress, worktree), shown on the slot card as `kickoff 3/10 prep`.
+  It runs in a detached worktree at the remote's main branch, or on the
+  ticket's branch when one exists, and Overseer asks S0 for outside
+  context (Slack threads, meeting notes, the journal, the ticket's
+  comments) as it starts. At step 8 the slot calls `request_go` and its
+  kickoff card joins the list: the plan, how it will check it is done,
+  the approvals it expects, its targets (held or queued), any split, and
+  the In Progress move with its exact commands and comment. Go approves
+  the move and puts the worktree on the ticket's branch (the next free
+  name when it is taken); Edit comment does the same with your text; Go,
+  keep in To Do skips the move; Steer sends the slot back to step 8 with
+  a line from you. A slot with an unfinished kickoff takes no new plan
+  entry until it finishes or is stopped.
+- A worker that ends its turn and stays idle for a minute, with nothing
+  waiting on anyone, is picked up: Overseer asks S0 why, with the slot's
+  last message, its last progress and its kickoff step. S0 steers it,
+  hands out new work, leaves it idle on purpose, or sends it on to you.
+  A slot picked up three times in 30 minutes without new progress comes
+  to you as off track. Each card says why its slot is idle, for example
+  `waiting on S0 (ask #7, 2m)` or `done, PR #44 up`.
+- `S0 decisions today` under the list folds open to every answer S0 (or
+  you) gave today, newest first: time, slot, question, answer, source and
+  who answered. Overrule sends a correction to the slot and marks the
+  line; it is off for a slot that has ended.
 - The `Today` panel sits below it and folds to one line, `Today: no gaps`
   or `Today: 2 gaps`, with a line per session naming its gaps' times. Click
   the line to open one bar per session on a shared

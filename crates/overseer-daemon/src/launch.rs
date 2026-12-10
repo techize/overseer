@@ -44,6 +44,7 @@ const PREVIOUS_COORDINATOR: &[u64] = &[
     0xbbd3513e7aa77734, // phase 5
     0x44b728f090b64d9f, // before the user's name was a placeholder
     0x7757a9a9bae5e1c2, // before S0 read tickets in full
+    0x017e86523e0bd37f, // before S0 answered first (#244)
 ];
 const PREVIOUS_WORKER: &[u64] = &[
     0x215de771dfd84eb4,
@@ -57,6 +58,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0x1ae8217e8ade3aae, // before workers were told not to use SendMessage (#220)
     0x6dba49324799623a, // before workers asked for approval through the board (#224)
     0x32145655420ff331, // before outward actions (#242)
+    0x27f62894771120ce, // before S0 answered first (#244)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -1979,6 +1981,48 @@ mod tests {
         include_str!("../tests/fixtures/roles-before-s0-first/start.md");
     const BEFORE_S0_FIRST_ASSIGNMENT: &str =
         include_str!("../tests/fixtures/roles-before-s0-first/assignment.md");
+    const BEFORE_S0_FIRST_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-s0-first/worker.md");
+    const BEFORE_S0_FIRST_COORDINATOR: &str =
+        include_str!("../tests/fixtures/roles-before-s0-first/coordinator.md");
+
+    #[test]
+    fn a_worker_role_from_before_s0_first_is_upgraded() {
+        assert!(PREVIOUS_WORKER.contains(&text_hash(BEFORE_S0_FIRST_WORKER)));
+        let roles = temp("workers0first").join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_S0_FIRST_WORKER).unwrap();
+        ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(roles.join("worker.md")).unwrap(),
+            WORKER_ROLE
+        );
+        assert!(!roles.join("worker.md.new").exists());
+        assert!(WORKER_ROLE.contains("`ask_s0`") && WORKER_ROLE.contains("`kind: scope`"));
+    }
+
+    #[test]
+    fn a_coordinator_role_from_before_s0_first_is_upgraded() {
+        assert!(PREVIOUS_COORDINATOR.contains(&text_hash(BEFORE_S0_FIRST_COORDINATOR)));
+        let roles = temp("coords0first").join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("coordinator.md"), BEFORE_S0_FIRST_COORDINATOR).unwrap();
+        ensure_template(
+            &roles,
+            "coordinator.md",
+            COORDINATOR_ROLE,
+            PREVIOUS_COORDINATOR,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(roles.join("coordinator.md")).unwrap(),
+            COORDINATOR_ROLE
+        );
+        assert!(!roles.join("coordinator.md.new").exists());
+        assert!(COORDINATOR_ROLE.contains("Answering slots"));
+        assert!(COORDINATOR_ROLE.contains("`answer_slot`"));
+        assert!(COORDINATOR_ROLE.contains("Slack and meetings were not searched"));
+    }
 
     #[test]
     fn a_start_role_from_before_s0_first_is_upgraded() {
@@ -2060,7 +2104,8 @@ mod tests {
 
     #[test]
     fn worker_role_says_workers_may_message_s0() {
-        assert!(WORKER_ROLE.contains("You may message S0 at any time"));
+        assert!(WORKER_ROLE.contains("`notify_session` to S0 is for housekeeping only"));
+        assert!(WORKER_ROLE.contains("go to S0 with `ask_s0`"));
         assert!(WORKER_ROLE.contains("cannot start a conversation with another worker"));
     }
 
