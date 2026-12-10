@@ -5,6 +5,7 @@
 //! `Event::CoordChanged`.
 
 pub mod asks;
+pub mod idle;
 pub mod passes;
 pub mod plan;
 pub mod start;
@@ -15,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use overseer_proto::msg::{
-    slot_name, ActivityKind, ApprovalDecision, CoordView, Event, RelayKind, ReportKind, Response,
-    Sender, SlotCoord, SlotId, SlotInfo, SlotState,
+    slot_name, ActivityKind, ApprovalDecision, CoordView, Event, HookEvent, HookKind, RelayKind,
+    ReportKind, Response, Sender, SlotCoord, SlotId, SlotInfo, SlotState, WorkView,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -61,6 +62,27 @@ pub struct ApprovalAsk {
     pub commands: Vec<String>,
 }
 
+/// How long S0 has for an ask (#244): `answer_secs` once its relay was
+/// typed in, `ask_secs` from when it was asked. Doubled for an ask that
+/// does not block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskLimits {
+    pub answer_secs: i64,
+    pub ask_secs: i64,
+}
+
+impl Default for AskLimits {
+    fn default() -> Self {
+        AskLimits {
+            answer_secs: 600,
+            ask_secs: 1200,
+        }
+    }
+}
+
+/// How often the ask ticker checks deadlines and idle slots.
+pub const ASK_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct CoordService {
     ledger: Arc<Ledger>,
     events: broadcast::Sender<Event>,
@@ -75,6 +97,11 @@ pub struct CoordService {
     approvals_dir: PathBuf,
     /// The outward actions an approval's commands must be.
     outward: Outward,
+    /// The deadlines for asks.
+    limits: AskLimits,
+    /// Each worker's last main-session `Stop`, for idle pickup. In memory
+    /// only: after a restart a slot is picked up after its next `Stop`.
+    stops: std::sync::Mutex<HashMap<SlotId, idle::StopMemo>>,
 }
 
 fn error(message: impl Into<String>) -> Response {
@@ -251,6 +278,7 @@ impl CoordService {
         user: String,
         approvals_dir: PathBuf,
         outward: Outward,
+        limits: AskLimits,
     ) -> Arc<Self> {
         Arc::new(CoordService {
             ledger,
@@ -260,6 +288,200 @@ impl CoordService {
             starting: tokio::sync::Mutex::new(()),
             approvals_dir,
             outward,
+            limits,
+            stops: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Remembers a worker's main-session `Stop` and its last words for idle
+    /// pickup. S0 and side agents are ignored.
+    pub fn note_hook(&self, ev: &HookEvent, now: i64) {
+        if ev.event != HookKind::Stop || ev.agent_id.is_some() || ev.slot == 0 || !valid_id(ev.slot)
+        {
+            return;
+        }
+        let memo = idle::StopMemo {
+            at: now,
+            last_words: ev.last_words.clone(),
+            picked: false,
+        };
+        self.stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ev.slot, memo);
+    }
+
+    /// What `info`'s slot waits on, for idle pickup.
+    fn waits(
+        &self,
+        info: &SlotInfo,
+        lock_view: &overseer_proto::LockView,
+        asks: &[overseer_proto::msg::Ask],
+        approvals: &[overseer_proto::msg::Approval],
+        work: &WorkView,
+        now: i64,
+    ) -> idle::SlotWaits {
+        use overseer_proto::msg::{AskKind, AskState, KickoffState};
+        let slot = info.id;
+        let memo = self
+            .stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned();
+        let a = info.activity.as_ref();
+        let kind = a.map(|a| a.kind);
+        let needs_you = kind == Some(ActivityKind::NeedsYou);
+        let idle_now =
+            kind == Some(ActivityKind::Idle) || (needs_you && a.is_some_and(|a| a.idle_wait));
+        let mine = |a: &&overseer_proto::msg::Ask| a.slot == slot;
+        let report = self.last_report(slot);
+        let done = match report.as_ref().and_then(|(_, t)| t.strip_prefix("done:")) {
+            Some(rest) => Some(rest.trim().to_string()),
+            None => {
+                let owned = crate::locks::owned_items(work, slot);
+                work.prs
+                    .iter()
+                    .find(|p| p.ticket.as_ref().is_some_and(|t| owned.contains(t)))
+                    .map(|p| format!("PR #{} up", p.id))
+            }
+        };
+        idle::SlotWaits {
+            slot,
+            running: matches!(info.state, SlotState::Running { .. }),
+            working: kind == Some(ActivityKind::Working),
+            asked: needs_you && a.is_some_and(|a| a.question),
+            permission: needs_you && a.is_some_and(|a| !a.question && !a.idle_wait && !a.failed),
+            idle_since: a.filter(|_| idle_now).map(|a| a.since),
+            last_stop: memo.as_ref().map(|m| m.at),
+            picked_stop: memo.as_ref().filter(|m| m.picked).map(|m| m.at),
+            pending_relays: lock_view.pending_for(slot),
+            blocking_ask: asks
+                .iter()
+                .filter(mine)
+                .find(|a| !a.by_daemon && a.blocking && a.state == AskState::Open)
+                .map(|a| (a.id, a.at)),
+            idle_ask: asks
+                .iter()
+                .filter(mine)
+                .find(|a| a.kind == AskKind::Idle && a.state == AskState::Open)
+                .map(|a| (a.id, a.at)),
+            escalated_ask: asks
+                .iter()
+                .filter(mine)
+                .find(|a| a.state == AskState::Escalated)
+                .map(|a| a.id),
+            approval: approvals.iter().find(|a| a.slot == slot).map(|a| a.id),
+            live_pass: self.ledger.has_live_pass(slot, now).unwrap_or(false),
+            kickoff_waiting: self
+                .ledger
+                .kickoff(slot)
+                .ok()
+                .flatten()
+                .is_some_and(|k| k.state == KickoffState::WaitingGo),
+            done,
+            last_words: memo.and_then(|m| m.last_words),
+        }
+    }
+
+    /// `slot`'s newest own report: `(at, text)`.
+    fn last_report(&self, slot: SlotId) -> Option<(i64, String)> {
+        self.ledger
+            .slot_reports(slot)
+            .ok()?
+            .into_iter()
+            .find(|r| r.kind == ReportKind::Report)
+            .map(|r| (r.at, r.text))
+    }
+
+    /// One round of the ask ticker: asks past their deadline move on, then
+    /// each idle worker (S1 to S6) nobody is waiting on is picked up: an
+    /// `idle` ask goes to S0, or to the user when S0 is not running or the
+    /// loop guard trips. One pickup per `Stop`.
+    pub fn tick(&self, slots: &[SlotInfo], locks: &LockService, work: &WorkView, now: i64) {
+        use overseer_proto::msg::AskKind;
+        self.expire_asks(locks, now);
+        let s0_live = slots
+            .iter()
+            .any(|s| s.id == 0 && matches!(s.state, SlotState::Running { .. }));
+        let lock_view = locks.view();
+        let asks = self.ledger.live_asks().unwrap_or_default();
+        let approvals = self.ledger.pending_approvals().unwrap_or_default();
+        for info in slots.iter().filter(|s| (1..=6).contains(&s.id)) {
+            let w = self.waits(info, &lock_view, &asks, &approvals, work, now);
+            if !idle::pickup_due(&w, now) {
+                continue;
+            }
+            let slot = info.id;
+            let kickoff = self.ledger.kickoff(slot).ok().flatten();
+            let item = kickoff
+                .as_ref()
+                .map(|k| k.item.clone())
+                .or_else(|| crate::locks::owned_items(work, slot).into_iter().next());
+            let report = self.last_report(slot);
+            let question = idle::idle_question(
+                slot,
+                &w,
+                report.as_ref().map(|(_, t)| t.as_str()),
+                kickoff.as_ref(),
+                item.as_deref(),
+                now,
+            );
+            let question: String = question.chars().take(asks::MAX_QUESTION).collect();
+            let new = crate::ledger::NewAsk {
+                slot,
+                item: item.as_deref(),
+                kind: AskKind::Idle,
+                question: &question,
+                blocking: false,
+                by_daemon: true,
+            };
+            let pickups = self
+                .ledger
+                .idle_pickups_since(slot, now - idle::LOOP_WINDOW)
+                .unwrap_or_default();
+            let filed = if idle::to_user(&pickups, report.map(|(at, _)| at), now) {
+                self.file_off_track(&new, locks, now)
+            } else {
+                self.file_ask(&new, s0_live, locks, now)
+            };
+            if let Err(e) = filed {
+                tracing::warn!("picking up idle {}: {e:#}", slot_name(slot));
+            }
+            if let Some(m) = self
+                .stops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&slot)
+            {
+                m.picked = true;
+            }
+        }
+    }
+
+    /// Starts the ask ticker: every [`ASK_TICK`], [`Self::tick`] with the
+    /// slots and the work view read fresh, holding no lock across an
+    /// await. Nothing runs once the daemon is stopping. Abort the handle to
+    /// stop.
+    pub fn spawn_ticker(
+        self: &Arc<Self>,
+        manager: Arc<std::sync::Mutex<crate::manager::SlotManager>>,
+        locks: Arc<LockService>,
+        store: Arc<crate::work::store::WorkStore>,
+    ) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ASK_TICK);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if locks.is_stopping() {
+                    continue;
+                }
+                let slots = manager.lock().unwrap_or_else(|e| e.into_inner()).list();
+                let work = store.view();
+                this.tick(&slots, &locks, &work, unix_now());
+            }
         })
     }
 
@@ -797,7 +1019,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn rig() -> Rig {
-        let ledger = Arc::new(Ledger::in_memory());
+        rig_with(Ledger::in_memory())
+    }
+
+    /// `rig` over the ledger file at `path`, as a daemon start opens it.
+    pub(crate) fn rig_on(path: &Path) -> Rig {
+        rig_with(Ledger::open(path).unwrap())
+    }
+
+    fn rig_with(ledger: Ledger) -> Rig {
+        let ledger = Arc::new(ledger);
         let (events, _) = broadcast::channel(64);
         let dir = tempfile::tempdir().unwrap();
         let outward = Outward::new(&crate::outward::DEFAULT_OUTWARD.map(String::from));
@@ -807,6 +1038,7 @@ pub(crate) mod tests {
             "Demo".into(),
             dir.path().join("approvals"),
             outward,
+            AskLimits::default(),
         );
         let locks = LockService::new(
             ledger.clone(),

@@ -10,7 +10,9 @@ use overseer_proto::msg::{
 };
 use rusqlite::Connection;
 
-use super::{clean_line, clean_text_up_to, coordinator_only, error, CoordService, MAX_TEXT};
+use super::{
+    clean_line, clean_text_up_to, coordinator_only, error, AskLimits, CoordService, MAX_TEXT,
+};
 use crate::ledger::{
     add_ask_on, answer_ask_on, any_open_ask_on, ask_on, escalate_ask_on, live_asks_on,
     overrule_ask_on, point_ask_on, set_ask_default_on, set_ask_relay_on, slot_ask_on,
@@ -27,6 +29,23 @@ pub const MAX_CHECKED: usize = 5;
 
 /// `checked` when S0 is not running.
 pub const NO_S0: &str = "S0 is not running";
+/// `checked` when S0 let the deadline pass.
+pub const TIMED_OUT: &str = "S0 did not answer in time";
+/// `checked` when S0 let the deadline pass after the user's pointer.
+pub const POINTER_IGNORED: &str = "S0 did not follow your pointer";
+
+/// When open ask `a` goes to the user: [`AskLimits::answer_secs`] after its
+/// relay was typed into S0 (once it was), or [`AskLimits::ask_secs`] after
+/// its round began, whichever is first. Both are doubled for an ask that
+/// does not block. Only stored times count, so a restart changes nothing.
+pub fn deadline(a: &Ask, l: AskLimits) -> i64 {
+    let k = if a.blocking { 1 } else { 2 };
+    let by_round = a.round_at + l.ask_secs * k;
+    match a.delivered_at {
+        Some(d) => (d + l.answer_secs * k).min(by_round),
+        None => by_round,
+    }
+}
 
 /// A slot's `ask_s0`.
 #[derive(Debug, Clone)]
@@ -62,7 +81,9 @@ fn kind_name(kind: AskKind) -> &'static str {
 /// `text` already ends a sentence.
 fn then(text: &str, rest: &str) -> String {
     let text = text.trim_end();
-    if text.ends_with(['.', '?', '!', ':']) {
+    if text.contains('\n') {
+        format!("{text}\n{rest}")
+    } else if text.ends_with(['.', '?', '!', ':']) {
         format!("{text} {rest}")
     } else {
         format!("{text}. {rest}")
@@ -285,7 +306,6 @@ impl CoordService {
     /// Files an ask for a slot from the daemon (a kickoff's context ask, an
     /// idle pickup), sent on as `ask_s0` does. A context ask is never sent
     /// to the user: with S0 not running it is not filed.
-    #[allow(dead_code)] // TASK4-REMOVE
     pub(crate) fn file_ask(
         &self,
         new: &NewAsk,
@@ -597,6 +617,79 @@ impl CoordService {
         }
         self.announce();
         Response::Ok
+    }
+
+    /// Sends every open ask past its [`deadline`] on: a context ask closes
+    /// with a go-on note to the slot, any other goes to the user, saying S0
+    /// did not answer in time (or did not follow the user's pointer).
+    /// Returns how many moved.
+    pub fn expire_asks(&self, locks: &LockService, now: i64) -> usize {
+        let limits = self.limits;
+        let due: Vec<Ask> = match self.ledger.live_asks() {
+            Ok(all) => all
+                .into_iter()
+                .filter(|a| a.state == AskState::Open && now >= deadline(a, limits))
+                .collect(),
+            Err(e) => {
+                tracing::warn!("reading asks: {e:#}");
+                return 0;
+            }
+        };
+        if due.is_empty() {
+            return 0;
+        }
+        let done = locks.change("ask deadlines", |conn| {
+            let mut n = 0;
+            for a in &due {
+                if a.kind == AskKind::Context {
+                    withdraw_context_on(conn, a, now)?;
+                    n += 1;
+                    continue;
+                }
+                let checked = if a.pointed {
+                    POINTER_IGNORED
+                } else {
+                    TIMED_OUT
+                };
+                if escalate_by_daemon_on(conn, a, checked, EscalatedWhy::Timeout, now)? {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        });
+        match done {
+            Ok(n) => {
+                if n > 0 {
+                    self.announce();
+                }
+                n
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Files an idle pickup for `new.slot` that goes straight to the user
+    /// as off track (the loop guard).
+    pub(crate) fn file_off_track(
+        &self,
+        new: &NewAsk,
+        locks: &LockService,
+        now: i64,
+    ) -> anyhow::Result<i64> {
+        let checked = format!(
+            "{} was picked up idle {} times in {} minutes with no progress report",
+            slot_name(new.slot),
+            super::idle::LOOP_PICKUPS,
+            super::idle::LOOP_WINDOW / 60
+        );
+        let id = locks.change("off-track ask", |conn| {
+            let id = add_ask_on(conn, new, now)?;
+            let a = ask_on(conn, id)?.ok_or_else(|| anyhow::anyhow!("ask #{id} not found"))?;
+            escalate_by_daemon_on(conn, &a, &checked, EscalatedWhy::OffTrack, now)?;
+            Ok(id)
+        })?;
+        self.announce();
+        Ok(id)
     }
 
     /// A slot's session ended: a worker's asks are withdrawn with their
@@ -1104,6 +1197,106 @@ mod tests {
         assert_eq!(
             refusal(r.coord.answer_slot(Some(0), 2, " ", "", &r.locks, 40)),
             "the answer is empty"
+        );
+    }
+
+    /// Marks every pending relay to `to` delivered at `at`.
+    fn deliver(r: &Rig, to: SlotId, at: i64) {
+        let ids: Vec<i64> = pending(r, to).iter().map(|x| x.id).collect();
+        r.ledger.mark_relays_delivered(&ids, at).unwrap();
+    }
+
+    #[test]
+    fn a_timeout_escalates_and_a_late_answer_becomes_the_default() {
+        let r = rig();
+        r.coord
+            .ask_s0(3, &q(AskKind::Next, true), true, &r.locks, 0);
+        deliver(&r, 0, 10);
+        assert_eq!(r.coord.expire_asks(&r.locks, 609), 0);
+        assert_eq!(r.coord.expire_asks(&r.locks, 610), 1);
+        let a = r.ledger.ask(1).unwrap().unwrap();
+        assert_eq!(a.state, AskState::Escalated);
+        assert_eq!(a.escalated_why, Some(EscalatedWhy::Timeout));
+        assert_eq!(a.checked, vec![TIMED_OUT.to_string()]);
+        assert_eq!(
+            texts(&r, 3),
+            vec!["ask #1 is with the user. Do not expect S0 to answer it.".to_string()]
+        );
+        assert_eq!(r.coord.expire_asks(&r.locks, 5000), 0, "once only");
+        assert_eq!(
+            r.coord.answer_slot(
+                Some(0),
+                1,
+                "Use backoff.",
+                "ticket description",
+                &r.locks,
+                700
+            ),
+            Response::Text {
+                text: "ask #1 is with the user; your answer is now its default".into()
+            }
+        );
+        assert_eq!(
+            r.ledger.ask(1).unwrap().unwrap().default_answer.as_deref(),
+            Some("Use backoff.")
+        );
+        assert_eq!(
+            refusal(
+                r.coord
+                    .answer_slot(Some(0), 1, "Other.", "x", &r.locks, 710)
+            ),
+            "ask #1 is with the user and already has a default"
+        );
+    }
+
+    #[test]
+    fn a_timeout_after_a_pointer_says_so() {
+        let r = rig();
+        r.coord
+            .ask_s0(3, &q(AskKind::Next, true), true, &r.locks, 0);
+        r.coord
+            .escalate(Some(0), 1, &escalation(Some("Use backoff.")), &r.locks, 20);
+        let pointer = AskReply::Pointer {
+            text: "the 2pm call notes".into(),
+        };
+        r.coord.answer_ask(1, &pointer, true, &r.locks, 40);
+        // Never typed in: 20 minutes from the pointer.
+        assert_eq!(r.coord.expire_asks(&r.locks, 1239), 0);
+        assert_eq!(r.coord.expire_asks(&r.locks, 1240), 1);
+        let a = r.ledger.ask(1).unwrap().unwrap();
+        assert_eq!(a.state, AskState::Escalated);
+        assert_eq!(a.checked, vec![POINTER_IGNORED.to_string()]);
+        assert_eq!(a.default_answer.as_deref(), Some("Use backoff."));
+    }
+
+    #[test]
+    fn a_late_context_ask_is_withdrawn_not_escalated() {
+        let r = rig();
+        context(&r);
+        // Not blocking and never typed in: twice 20 minutes.
+        assert_eq!(r.coord.expire_asks(&r.locks, 2404), 0);
+        assert_eq!(r.coord.expire_asks(&r.locks, 2405), 1);
+        assert_eq!(r.ledger.ask(1).unwrap().unwrap().state, AskState::Withdrawn);
+        assert_eq!(texts(&r, 3), vec![context_withdrawn_relay(1)]);
+        assert!(pending(&r, 0).is_empty(), "the question to S0 was dropped");
+    }
+
+    #[test]
+    fn deadlines_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overseer.db");
+        {
+            let r = crate::coord::tests::rig_on(&path);
+            r.coord
+                .ask_s0(3, &q(AskKind::Next, true), true, &r.locks, 0);
+            deliver(&r, 0, 50);
+        }
+        let r = crate::coord::tests::rig_on(&path);
+        assert_eq!(r.coord.expire_asks(&r.locks, 649), 0);
+        assert_eq!(r.coord.expire_asks(&r.locks, 650), 1);
+        assert_eq!(
+            r.ledger.ask(1).unwrap().unwrap().escalated_why,
+            Some(EscalatedWhy::Timeout)
         );
     }
 

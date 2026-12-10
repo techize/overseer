@@ -78,6 +78,13 @@ pub struct Config {
     pub notes_refused: Option<String>,
     /// Minutes a lock may go unused before the board flags it as long-held.
     pub lock_idle_mins: u64,
+    /// Seconds S0 has to answer a slot's blocking ask once it was typed in,
+    /// before the ask goes to the user (#244). Doubled for an ask that
+    /// does not block.
+    pub s0_answer_secs: u64,
+    /// Seconds a slot's blocking ask may wait for S0 in all, from when it
+    /// was asked, before it goes to the user. Doubled when not blocking.
+    pub s0_ask_secs: u64,
     /// The 2ndBrain writer is opt-in: while false, none of its tools, hook
     /// checks, backup or sync run.
     pub brain_writer: bool,
@@ -213,6 +220,8 @@ impl Default for Config {
             notes_owned: false,
             notes_refused: None,
             lock_idle_mins: 60,
+            s0_answer_secs: 600,
+            s0_ask_secs: 1200,
             brain_writer: false,
             shared_files: [
                 "06-Daily/*/*/*-journal.md",
@@ -467,6 +476,8 @@ impl Config {
         config.jira_site = site_host(&config.jira_site);
         // Settings refuses a value outside this; a hand edit is held to it.
         config.compact_warn_pct = config.compact_warn_pct.clamp(50, 99);
+        config.s0_answer_secs = config.s0_answer_secs.clamp(60, 7200);
+        config.s0_ask_secs = config.s0_ask_secs.clamp(60, 7200);
         config.user_name = effective_user_name(&config.user_name, full_name, env_user);
         config.beads_dir = expand(&config.beads_dir, home);
         config.current_session = expand(&config.current_session, home);
@@ -638,6 +649,25 @@ mod tests {
         assert_eq!(c.backup_mins, 0);
         assert_eq!(c.current_session, h.0.join("cs.md"));
         assert_eq!(c.shared_files.len(), 3);
+    }
+
+    #[test]
+    fn ask_limits_default_and_load() {
+        let h = vault_home();
+        let c = Config::load_text(None, &h.0, None);
+        assert_eq!((c.s0_answer_secs, c.s0_ask_secs), (600, 1200));
+        let c = Config::load_text(
+            Some("s0_answer_secs = 300\ns0_ask_secs = 900\n"),
+            &h.0,
+            None,
+        );
+        assert_eq!((c.s0_answer_secs, c.s0_ask_secs), (300, 900));
+        let c = Config::load_text(
+            Some("s0_answer_secs = 5\ns0_ask_secs = 99999\n"),
+            &h.0,
+            None,
+        );
+        assert_eq!((c.s0_answer_secs, c.s0_ask_secs), (60, 7200));
     }
 
     #[test]

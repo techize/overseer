@@ -966,6 +966,7 @@ fn hook(slot: u8, event: HookKind) -> HookEvent {
         start_source: None,
         reason: None,
         prompt: None,
+        last_words: None,
     }
 }
 

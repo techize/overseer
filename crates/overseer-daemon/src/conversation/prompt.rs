@@ -395,6 +395,7 @@ mod tests {
             start_source: None,
             reason: None,
             prompt: None,
+            last_words: None,
         }
     }
 

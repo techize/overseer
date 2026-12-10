@@ -229,6 +229,10 @@ pub struct HookEvent {
     /// The question or permission prompt this event carries, if any.
     #[serde(default)]
     pub prompt: Option<PromptInfo>,
+    /// On a main-session `Stop`: the first lines of what the turn said
+    /// last, for S0's idle pickup (#244).
+    #[serde(default)]
+    pub last_words: Option<String>,
 }
 
 /// What a session is asking you, as the hook saw it.
@@ -3264,6 +3268,7 @@ mod tests {
             start_source: None,
             reason: None,
             prompt: None,
+            last_words: None,
         }));
         let back: Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(back, req);

@@ -314,6 +314,10 @@ pub async fn run_until(
         cfg.settings.user().to_string(),
         cfg.state_dir.join("approvals"),
         crate::outward::Outward::new(&cfg.settings.outward_actions),
+        crate::coord::AskLimits {
+            answer_secs: i64::try_from(cfg.settings.s0_answer_secs).unwrap_or(i64::MAX),
+            ask_secs: i64::try_from(cfg.settings.s0_ask_secs).unwrap_or(i64::MAX),
+        },
     );
     let reentry = ReentryService::new(ledger.clone(), events.clone(), locks.patterns());
     let timeline = coord.watch(events.subscribe());
@@ -532,6 +536,8 @@ pub async fn run_until(
             courier.poke();
         }
     });
+    // Ask deadlines and idle-slot pickup (#244).
+    let ask_ticker = coord.spawn_ticker(manager.clone(), locks.clone(), store.clone());
     let exits = tokio::spawn(watch_exits(
         exit_events,
         locks.clone(),
@@ -646,8 +652,9 @@ pub async fn run_until(
     drop(listener);
     let _ = std::fs::remove_file(&cfg.socket);
     store.shutdown();
-    // Sessions ended by the shutdown are not checked.
+    // Sessions ended by the shutdown are not checked, and their asks stay.
     log_check.abort();
+    ask_ticker.abort();
     // The sessions are let go next; they keep their locks for the restart.
     locks.shutdown();
     manager.lock().unwrap().shutdown_all();
@@ -2440,6 +2447,7 @@ fn handle_request(
         // A call that ran uses its approval pass; a refused one frees it.
         Request::Hook(ev) => {
             ctx.coord.pass_hook(&ev, unix_now());
+            ctx.coord.note_hook(&ev, unix_now());
             match apply_hook(
                 manager,
                 locks,

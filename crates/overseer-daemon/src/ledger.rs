@@ -2519,6 +2519,21 @@ impl Ledger {
         Ok(())
     }
 
+    /// True when `slot` holds an approved pass it has not used: armed, or
+    /// its relay not dropped and not delivered more than [`PASS_SECS`] ago.
+    pub fn has_live_pass(&self, slot: SlotId, now: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM passes p JOIN relays r ON r.id = p.relay
+                 WHERE p.slot = ?1 AND p.used_at IS NULL AND r.dropped_at IS NULL
+                   AND (p.armed_at IS NOT NULL OR r.delivered_at IS NULL
+                        OR r.delivered_at + {PASS_SECS} > ?2))"
+            ),
+            rusqlite::params![slot, now],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Approval `id`, whatever its state.
     pub fn approval(&self, id: i64) -> Result<Option<Approval>> {
         approval_on(&self.conn(), id)
