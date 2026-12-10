@@ -1342,10 +1342,15 @@ pub enum Request {
     },
     /// The user asks every running slot (S1 to S6) for a short status.
     RequestStatusAll,
-    /// A slot reports its progress.
+    /// A slot reports its progress, and with `step` and `step_state` where
+    /// its kickoff is (#244).
     ReportProgress {
         slot: SlotId,
         text: String,
+        #[serde(default)]
+        step: Option<u8>,
+        #[serde(default)]
+        step_state: Option<StepState>,
     },
     /// S0 sets the board summary.
     SetBoardSummary {
@@ -3093,6 +3098,8 @@ mod tests {
             Request::ReportProgress {
                 slot: 3,
                 text: "done".into(),
+                step: Some(3),
+                step_state: Some(StepState::Done),
             },
             Request::SetBoardSummary {
                 from: None,

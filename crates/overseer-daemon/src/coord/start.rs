@@ -70,7 +70,7 @@ pub fn unique_branch(base: &str, taken: impl Fn(&str) -> bool) -> Option<String>
 }
 
 /// Whether `repo` has a local branch `name`.
-fn has_branch(repo: &Path, name: &str) -> bool {
+pub(crate) fn has_branch(repo: &Path, name: &str) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -237,6 +237,10 @@ impl CoordService {
         for i in items.iter_mut().filter(|i| i.key == key) {
             i.owner = Some(slot);
         }
+        let steps = crate::launch::kickoff_steps(&ctx.state_dir)
+            .unwrap_or_else(|_| crate::launch::KICKOFF_STEPS.to_string());
+        let steps = super::kickoff::steps_for(&steps, key);
+        let context = super::kickoff::context_line(None, ctx.live_s0());
         let brief = kickoff_for(
             &start_template(ctx),
             &plan.slots[0],
@@ -245,6 +249,7 @@ impl CoordService {
             Some(&worktree),
             &ctx.brain_dir,
             &ctx.current_session,
+            Some((&steps, &context)),
         );
         Response::StartDraft(StartDraft {
             slot,

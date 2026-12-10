@@ -1816,6 +1816,8 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
                     .request(Request::ReportProgress {
                         slot,
                         text: text_or_stdin(text)?,
+                        step: None,
+                        step_state: None,
                     })
                     .await?,
             )

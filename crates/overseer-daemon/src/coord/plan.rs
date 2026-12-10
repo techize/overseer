@@ -14,7 +14,10 @@ use overseer_proto::msg::{
     SlotId, SlotInfo, SlotState, WorkItem, WorkView,
 };
 
-use super::worktree::{ensure_worktree, is_git_repo, worktree_path, Worktree};
+use super::kickoff::{context_line, kickoff_key, steps_for};
+use super::worktree::{
+    ensure_kickoff_worktree, ensure_worktree, is_git_repo, worktree_path, Worktree,
+};
 use super::CoordService;
 use crate::brain::BrainService;
 use crate::env::BaseEnv;
@@ -38,6 +41,8 @@ pub struct Facts<'a> {
     pub owners: &'a HashMap<String, SlotId>,
     /// Where worktrees go, for the path a warning names.
     pub worktree_root: &'a Path,
+    /// Slots whose kickoff is not done (#244).
+    pub kickoffs: &'a [SlotId],
 }
 
 /// `Facts` with its own copies, so it can be built and then borrowed.
@@ -47,6 +52,7 @@ pub struct OwnedFacts {
     locks: LockView,
     owners: HashMap<String, SlotId>,
     worktree_root: PathBuf,
+    kickoffs: Vec<SlotId>,
 }
 
 impl OwnedFacts {
@@ -57,6 +63,7 @@ impl OwnedFacts {
             locks: &self.locks,
             owners: &self.owners,
             worktree_root: &self.worktree_root,
+            kickoffs: &self.kickoffs,
         }
     }
 }
@@ -117,6 +124,20 @@ pub fn validate(plan: &Plan, facts: &Facts) -> Result<Vec<String>, String> {
         ) {
             return Err(format!(
                 "{} has a session to resume; resume or stop it before planning for it",
+                slot_name(s.slot)
+            ));
+        }
+    }
+    // Builder ruling 4 (#244): no new entry while a running slot's
+    // kickoff is unfinished.
+    for s in &plan.slots {
+        let running = matches!(
+            info(s.slot).map(|i| &i.state),
+            Some(SlotState::Running { .. })
+        );
+        if running && facts.kickoffs.contains(&s.slot) {
+            return Err(format!(
+                "{} has a kickoff in progress; it must finish (or the slot be stopped) before a new plan entry",
                 slot_name(s.slot)
             ));
         }
@@ -256,6 +277,9 @@ pub fn validate(plan: &Plan, facts: &Facts) -> Result<Vec<String>, String> {
 /// The kickoff for one slot of a plan (Ruling 7): the assignment template
 /// filled in, then a blank line and the plan's own kickoff text when it has
 /// one. `items` is the whole work view; the slot's own are picked from it.
+/// `steps` is the kickoff steps and the context ask line (#244), for an
+/// entry that starts a kickoff.
+#[allow(clippy::too_many_arguments)]
 pub fn kickoff_for(
     template: &str,
     slot: &PlanSlot,
@@ -264,6 +288,7 @@ pub fn kickoff_for(
     worktree: Option<&Path>,
     brain_dir: &Path,
     current_session: &Path,
+    steps: Option<(&str, &str)>,
 ) -> String {
     let mine: Vec<&WorkItem> = items
         .iter()
@@ -274,6 +299,8 @@ pub fn kickoff_for(
         worktree: worktree.map(Path::to_path_buf),
         rules: slot.rules.clone(),
         current_session: current_session.to_path_buf(),
+        kickoff_steps: steps.map(|(s, _)| s.to_string()).unwrap_or_default(),
+        context_ask: steps.map(|(_, c)| c.to_string()).unwrap_or_default(),
     };
     let base = fill_kickoff(template, slot.slot, &mine, items, brain_dir, &facts);
     let own = slot.kickoff.trim();
@@ -297,7 +324,7 @@ impl PlanCtx {
             .clone()
     }
 
-    fn live_s0(&self) -> bool {
+    pub(super) fn live_s0(&self) -> bool {
         matches!(self.state_of(0), SlotState::Running { .. })
     }
 }
@@ -328,6 +355,17 @@ impl CoordService {
             locks: ctx.locks.view(),
             owners,
             worktree_root: ctx.worktree_root.clone(),
+            kickoffs: self
+                .ledger
+                .kickoffs()
+                .unwrap_or_else(|e| {
+                    tracing::warn!("kickoffs unreadable: {e:#}");
+                    Vec::new()
+                })
+                .into_iter()
+                .filter(|k| k.state != overseer_proto::KickoffState::Done)
+                .map(|k| k.slot)
+                .collect(),
         }
     }
 
@@ -531,10 +569,17 @@ impl CoordService {
             out.push(format!("{name}: assigned {}", assigned.join(", ")));
         }
 
-        // 2. Worktree.
+        // 2. Worktree. An entry with items starts a kickoff (#244), so its
+        // worktree cannot push until go.
+        let key = kickoff_key(ps).map(str::to_string);
         let mut worktree: Option<PathBuf> = None;
         if let Some(w) = &ps.worktree {
-            match ensure_worktree(&ctx.worktree_root, &w.repo, &w.ticket).await {
+            let made = if key.is_some() {
+                ensure_kickoff_worktree(&ctx.worktree_root, &w.repo, &w.ticket).await
+            } else {
+                ensure_worktree(&ctx.worktree_root, &w.repo, &w.ticket).await
+            };
+            match made {
                 Ok(Worktree::Created(p)) => {
                     out.push(format!("{name}: worktree {} created", p.display()));
                     worktree = Some(p);
@@ -588,8 +633,31 @@ impl CoordService {
         }
 
         // 4. Kickoff: the first prompt of an empty slot, a relay to a
-        // running one.
+        // running one. With items, the kickoff row and S0's context ask
+        // come first, so the brief can name the ask.
         let items = ctx.store.view().items;
+        let steps = match &key {
+            Some(key) => {
+                let s0_live = ctx.live_s0();
+                let wt = ps
+                    .worktree
+                    .as_ref()
+                    .zip(worktree.as_deref())
+                    .map(|(w, p)| (w.repo.as_path(), p));
+                let ask = self
+                    .begin_kickoff(slot, ps, &items, wt, s0_live, &ctx.locks, now)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("starting {name}'s kickoff: {e:#}");
+                        None
+                    });
+                let steps = crate::launch::kickoff_steps(&ctx.state_dir).unwrap_or_else(|e| {
+                    tracing::warn!("kickoff steps unreadable, using the default: {e}");
+                    crate::launch::KICKOFF_STEPS.to_string()
+                });
+                Some((steps_for(&steps, key), context_line(ask, s0_live)))
+            }
+            None => None,
+        };
         let kickoff = kickoff_for(
             template,
             ps,
@@ -598,6 +666,7 @@ impl CoordService {
             worktree.as_deref(),
             &ctx.brain_dir,
             &ctx.current_session,
+            steps.as_ref().map(|(s, c)| (s.as_str(), c.as_str())),
         );
         if running {
             let n = kickoff.chars().count();
@@ -640,7 +709,11 @@ impl CoordService {
         };
         match started {
             Ok(()) => out.push(format!("{name}: started in {}", dir.display())),
-            Err(e) => out.push(skipped("start", &e)),
+            Err(e) => {
+                // No session to ask for: its context ask goes.
+                self.session_ended(slot, &ctx.locks);
+                out.push(skipped("start", &e));
+            }
         }
     }
 }
@@ -695,6 +768,7 @@ mod tests {
         locks: LockView,
         owners: HashMap<String, SlotId>,
         root: PathBuf,
+        kickoffs: Vec<SlotId>,
     }
 
     impl Board {
@@ -724,6 +798,7 @@ mod tests {
                 },
                 owners: HashMap::new(),
                 root: PathBuf::from("/wt"),
+                kickoffs: Vec::new(),
             }
         }
 
@@ -746,6 +821,7 @@ mod tests {
                     locks: &self.locks,
                     owners: &self.owners,
                     worktree_root: &self.root,
+                    kickoffs: &self.kickoffs,
                 },
             )
         }
@@ -1102,6 +1178,7 @@ mod tests {
             Some(Path::new("/wt/demo-api-DEMO-12")),
             Path::new("/b"),
             Path::new("/home/x/CURRENT_SESSION.md"),
+            None,
         );
         assert!(text.starts_with("You are S4. Overseer has assigned you this work:"));
         assert!(
@@ -1140,6 +1217,7 @@ mod tests {
             None,
             Path::new("/b"),
             Path::new("/home/x/CURRENT_SESSION.md"),
+            None,
         );
         assert!(!text.contains("You hold these targets"), "{text}");
         assert!(!text.contains("Work in"), "{text}");
@@ -1150,6 +1228,42 @@ mod tests {
         assert!(text
             .trim_end()
             .ends_with("Report back here when you finish a step."));
+    }
+
+    #[test]
+    fn refuses_a_running_slot_with_an_unfinished_kickoff() {
+        let mut b = Board::new();
+        b.slots[3] = running_slot(3);
+        b.kickoffs = vec![3];
+        let s = slot(3);
+        assert_eq!(
+            refusal(&b, &plan(vec![s.clone()])),
+            "S3 has a kickoff in progress; it must finish (or the slot be stopped) before a new plan entry"
+        );
+        // A stopped slot starts afresh.
+        b.slots[3] = empty_slot(3);
+        assert!(b.check(&plan(vec![s])).is_ok());
+    }
+
+    #[test]
+    fn a_kickoff_brief_holds_the_steps() {
+        let mut s = slot(4);
+        s.items = vec!["DEMO-12".into()];
+        let steps = super::super::kickoff::steps_for(crate::launch::KICKOFF_STEPS, "DEMO-12");
+        let line = super::super::kickoff::context_line(Some(7), true);
+        let text = kickoff_for(
+            template(),
+            &s,
+            &[item("DEMO-12", ItemKind::Ticket, None, Some(4))],
+            &[],
+            None,
+            Path::new("/b"),
+            Path::new("/c/CURRENT_SESSION.md"),
+            Some((&steps, &line)),
+        );
+        assert!(text.contains("/prep-backlog DEMO-12"), "{text}");
+        assert!(text.contains("request_go"), "{text}");
+        assert!(text.contains("as ask #7"), "{text}");
     }
 
     #[test]

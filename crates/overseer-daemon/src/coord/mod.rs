@@ -6,6 +6,7 @@
 
 pub mod asks;
 pub mod idle;
+pub mod kickoff;
 pub mod passes;
 pub mod plan;
 pub mod start;
@@ -611,21 +612,63 @@ impl CoordService {
 
     /// `report_progress`: records `slot`'s report. When S0 had asked that
     /// slot for a status and is live (`live_s0`), the answer is relayed.
+    /// With `step`, the slot's kickoff moves to that step (#244); a slot
+    /// with no kickoff, or a finished one, keeps only the report. Step 10
+    /// done finishes the kickoff.
     pub fn report(
         &self,
         slot: SlotId,
         text: &str,
+        step: Option<(u8, overseer_proto::msg::StepState)>,
         live_s0: bool,
         locks: &LockService,
         now: i64,
     ) -> Response {
+        use overseer_proto::msg::{KickoffState, StepState};
         if !valid_id(slot) {
             return error(format!("invalid slot id {slot}"));
+        }
+        if let Some((n, state)) = step {
+            if !(1..=10).contains(&n) || state == StepState::Other {
+                return error(
+                    "step must be 1 to 10 with step_state doing, done, skipped or blocked",
+                );
+            }
         }
         let text = match clean_text(text, "report") {
             Ok(t) => t,
             Err(message) => return error(message),
         };
+        if let Some((n, state)) = step {
+            let running = self
+                .ledger
+                .kickoff(slot)
+                .ok()
+                .flatten()
+                .is_some_and(|k| k.state != KickoffState::Done);
+            if running {
+                let moved = self
+                    .ledger
+                    .set_kickoff_step(slot, n, state, now)
+                    .and_then(|_| {
+                        if n == 10 && state == StepState::Done {
+                            self.ledger.transaction(|conn| {
+                                crate::ledger::set_kickoff_state_on(
+                                    conn,
+                                    slot,
+                                    KickoffState::Done,
+                                    None,
+                                    now,
+                                )
+                            })?;
+                        }
+                        Ok(())
+                    });
+                if let Err(e) = moved {
+                    return error(format!("ledger: {e:#}"));
+                }
+            }
+        }
         let answered = self
             .ledger
             .add_report(slot, ReportKind::Report, &text, now)

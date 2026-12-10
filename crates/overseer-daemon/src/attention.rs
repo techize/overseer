@@ -416,7 +416,7 @@ const LOOK_EVERY: i64 = 60;
 /// Longest one git command may take before it counts as unknown.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The remote's main branch, first that exists.
-const MAIN_REFS: [&str; 3] = ["origin/HEAD", "origin/main", "origin/master"];
+pub(crate) const MAIN_REFS: [&str; 3] = ["origin/HEAD", "origin/main", "origin/master"];
 
 /// The last look at each slot's folder, refreshed at most every
 /// [`LOOK_EVERY`] seconds, or at once when the folder changes.

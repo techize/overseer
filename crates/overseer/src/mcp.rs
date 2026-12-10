@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use overseer_proto::{
     paths, slot_name, AskKind, Client, ItemDetail, Plan, PlanSlot, Request, Response, SlotId,
+    StepState,
 };
 use serde_json::{json, Value};
 
@@ -269,7 +270,9 @@ fn tools() -> Value {
                 "properties": {
                     "text": {"type": "string", "description": "Your progress."},
                     "doing": {"type": "string", "description": "What you are doing, when `text` is not given."},
-                    "next": {"type": "string", "description": "What comes next, when `text` is not given."}
+                    "next": {"type": "string", "description": "What comes next, when `text` is not given."},
+                    "step": {"type": "integer", "minimum": 1, "maximum": 10, "description": "During the kickoff: the step this report is about, 1 to 10."},
+                    "step_state": {"type": "string", "enum": ["doing", "done", "skipped", "blocked"], "description": "The state of `step`; give it with `step`."}
                 }
             }
         },
@@ -380,6 +383,31 @@ fn ask_kind_arg(args: &Value) -> Result<AskKind, String> {
         "ownership" => AskKind::Ownership,
         "scope" => AskKind::Scope,
         _ => return Err("kind must be next, approach, context, ownership or scope".into()),
+    })
+}
+
+/// The kickoff `step` of a `report_progress`, 1 to 10.
+fn step_arg(args: &Value) -> Result<Option<u8>, String> {
+    match args.get("step") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .filter(|n| (1..=10).contains(n))
+            .map(|n| Some(n as u8))
+            .ok_or_else(|| "`step` must be 1 to 10".into()),
+        Some(_) => Err("`step` must be 1 to 10".into()),
+    }
+}
+
+/// The `step_state` of a `report_progress`.
+fn step_state_arg(args: &Value) -> Result<Option<StepState>, String> {
+    Ok(match opt_str_arg(args, "step_state")?.as_deref() {
+        None => None,
+        Some("doing") => Some(StepState::Doing),
+        Some("done") => Some(StepState::Done),
+        Some("skipped") => Some(StepState::Skipped),
+        Some("blocked") => Some(StepState::Blocked),
+        Some(_) => return Err("step_state must be doing, done, skipped or blocked".into()),
     })
 }
 
@@ -673,6 +701,8 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
         "report_progress" => ToolPlan::Send(Request::ReportProgress {
             slot: own,
             text: progress_text(args)?,
+            step: step_arg(args)?,
+            step_state: step_state_arg(args)?,
         }),
         "set_board_summary" => ToolPlan::Send(Request::SetBoardSummary {
             from: slot,
@@ -1873,8 +1903,36 @@ mod tests {
         );
         assert!(matches!(
             &seen[0],
-            Request::ReportProgress { slot: 4, text } if text == "done"
+            Request::ReportProgress { slot: 4, text, step: None, step_state: None } if text == "done"
         ));
+    }
+
+    #[test]
+    fn report_progress_passes_the_step() {
+        let (_, seen) = call_with(
+            &tool(
+                "report_progress",
+                json!({"text": "prep done", "step": 3, "step_state": "done"}),
+            ),
+            Some(4),
+            Ok(Response::Ok),
+        );
+        assert!(matches!(
+            &seen[0],
+            Request::ReportProgress {
+                step: Some(3),
+                step_state: Some(StepState::Done),
+                ..
+            }
+        ));
+        for bad in [
+            json!({"text": "x", "step": 11, "step_state": "done"}),
+            json!({"text": "x", "step": 3, "step_state": "later"}),
+        ] {
+            let (out, seen) = call_with(&tool("report_progress", bad), Some(4), Ok(Response::Ok));
+            assert!(seen.is_empty());
+            assert_eq!(out.unwrap()["error"]["code"], -32602);
+        }
     }
 
     #[test]

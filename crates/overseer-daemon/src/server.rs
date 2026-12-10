@@ -2200,6 +2200,7 @@ fn handle_request(
                 worktree: slot_worktree(ctx.plans, ctx.manager, slot),
                 rules: Vec::new(),
                 current_session: ctx.plans.current_session.clone(),
+                ..KickoffFacts::default()
             };
             match crate::work::store::kickoff_text(
                 &template,
@@ -2342,12 +2343,24 @@ fn handle_request(
                 .collect();
             ctx.coord.request_status_all(&running, locks, unix_now())
         }
-        Request::ReportProgress { slot, text } => {
+        Request::ReportProgress {
+            slot,
+            text,
+            step,
+            step_state,
+        } => {
             let live_s0 = matches!(
                 manager.lock().unwrap().list()[0].state,
                 SlotState::Running { .. }
             );
-            ctx.coord.report(slot, &text, live_s0, locks, unix_now())
+            let step = match (step, step_state) {
+                (None, None) => None,
+                (Some(n), Some(state)) => Some((n, state)),
+                // Half a step is refused like a bad one.
+                (n, _) => Some((n.unwrap_or(0), overseer_proto::StepState::Other)),
+            };
+            ctx.coord
+                .report(slot, &text, step, live_s0, locks, unix_now())
         }
         Request::RequestApproval {
             slot,

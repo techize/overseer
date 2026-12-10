@@ -2140,6 +2140,11 @@ pub struct KickoffFacts {
     pub worktree: Option<PathBuf>,
     pub rules: Vec<String>,
     pub current_session: PathBuf,
+    /// The kickoff steps (#244), with the ticket key filled in; empty for
+    /// work that starts no kickoff.
+    pub kickoff_steps: String,
+    /// The line about the kickoff's context ask; empty for none.
+    pub context_ask: String,
 }
 
 /// The items of `mine` as lines: a bead whose ticket is also in `mine` is
@@ -2261,6 +2266,8 @@ pub(crate) fn fill_kickoff(
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        ("kickoff_steps", facts.kickoff_steps.trim().to_string()),
+        ("context_ask", facts.context_ask.trim().to_string()),
     ];
     let mut out: Vec<String> = Vec::new();
     // The last template line was a heading kept only if what follows stays.

@@ -4952,6 +4952,8 @@ impl Client {
         self.request(Request::ReportProgress {
             slot,
             text: text.into(),
+            step: None,
+            step_state: None,
         })
         .await
     }
@@ -5879,6 +5881,23 @@ async fn a_newer_plans_kickoff_replaces_the_pending_one() {
     let mut later = rig.slot3();
     later.kickoff = "Drop that, look at the logs.".into();
     let second = plan_of(vec![later]);
+    // S3's kickoff is not done yet, so no new entry for it (#244).
+    match c.propose(Some(0), second.clone()).await {
+        Response::Error { message } => assert_eq!(
+            message,
+            "S3 has a kickoff in progress; it must finish (or the slot be stopped) before a new plan entry"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let done = c
+        .request(Request::ReportProgress {
+            slot: 3,
+            text: "on the fix".into(),
+            step: Some(10),
+            step_state: Some(overseer_proto::StepState::Done),
+        })
+        .await;
+    assert_eq!(done, Response::Ok);
     assert!(matches!(
         c.propose(Some(0), second.clone()).await,
         Response::Text { .. }
@@ -8611,10 +8630,11 @@ async fn a_dropped_ticket_starts_in_its_own_worktree() {
         draft.brief
     );
     assert!(
-        draft.brief.contains("acceptance criteria"),
+        draft.brief.contains("/prep-backlog DEMO-12"),
         "{}",
         draft.brief
     );
+    assert!(draft.brief.contains("request_go"), "{}", draft.brief);
     // A draft changes nothing.
     assert!(!wt.exists());
     assert_eq!(item(&c.work().await, "DEMO-12").owner, None);
@@ -8643,7 +8663,8 @@ async fn a_dropped_ticket_starts_in_its_own_worktree() {
     rig.starts_reach(1).await;
     let prompt = rig.calls();
     let prompt = prompt.split_once(" -- ").unwrap().1;
-    assert!(prompt.contains("acceptance criteria"), "{prompt}");
+    assert!(prompt.contains("/prep-backlog DEMO-12"), "{prompt}");
+    assert!(prompt.contains("no context ask"), "{prompt}");
 
     // S4 is busy now: another drop on it is refused with what it runs.
     match c
@@ -8670,6 +8691,59 @@ async fn a_dropped_ticket_starts_in_its_own_worktree() {
         Response::Error { message } => assert!(message.contains("S4"), "{message}"),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_dropped_ticket_starts_a_kickoff() {
+    let (rig, _d, mut c) = drop_rig("drop-kickoff").await;
+    let draft = draft_of(
+        c.request(Request::PrepareStart {
+            slot: 3,
+            key: "DEMO-12".into(),
+            repo: None,
+        })
+        .await,
+    );
+    let resp = c
+        .request(Request::StartTicket {
+            slot: 3,
+            key: "DEMO-12".into(),
+            repo: draft.repo.clone(),
+            branch: draft.branch.clone(),
+        })
+        .await;
+    assert!(matches!(resp, Response::Text { .. }), "{resp:?}");
+    let k = c.coord().await.kickoffs;
+    assert_eq!(k.len(), 1);
+    assert_eq!(k[0].slot, 3);
+    assert_eq!(k[0].item, "DEMO-12");
+    assert_eq!(k[0].step, 1);
+    assert_eq!(k[0].state, overseer_proto::KickoffState::Running);
+    assert_eq!(k[0].branch, draft.branch);
+    assert_eq!(k[0].path.as_ref(), Some(&draft.worktree));
+    // Nothing in the worktree can be pushed before go: it is on no branch.
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&draft.worktree)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .status()
+        .unwrap();
+    assert!(!head.success());
+    // S0 is not running, so no context ask was filed.
+    assert_eq!(k[0].context_ask, None);
+    assert!(c.coord().await.asks.is_empty());
+    // The slot reports its steps.
+    rig.starts_reach(1).await;
+    let resp = c
+        .request(Request::ReportProgress {
+            slot: 3,
+            text: "prep".into(),
+            step: Some(3),
+            step_state: Some(overseer_proto::StepState::Doing),
+        })
+        .await;
+    assert_eq!(resp, Response::Ok);
+    assert_eq!(c.coord().await.kickoffs[0].step, 3);
 }
 
 #[tokio::test]

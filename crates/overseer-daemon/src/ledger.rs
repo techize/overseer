@@ -801,8 +801,6 @@ fn kickoffs_where(
 
 /// Starts `k.slot`'s kickoff at step 1, replacing any earlier one: one row
 /// per slot.
-// Kickoffs start and get their go from the coordinator (#244).
-#[allow(dead_code)]
 pub(crate) fn start_kickoff_on(conn: &Connection, k: &NewKickoff, now: i64) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO kickoffs
@@ -857,8 +855,6 @@ pub(crate) fn set_kickoff_go_request_on(
 /// `steered` are the user's decisions and keep `now` as `decided_at`;
 /// `steered` also goes back to step 8 `doing`. False when the slot has no
 /// kickoff.
-// Kickoffs start and get their go from the coordinator (#244).
-#[allow(dead_code)]
 pub(crate) fn set_kickoff_state_on(
     conn: &Connection,
     slot: SlotId,
