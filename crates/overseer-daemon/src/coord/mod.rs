@@ -565,6 +565,31 @@ impl CoordService {
             Ok(n) => changed |= n > 0,
             Err(e) => tracing::warn!("dropping {}'s approvals: {e:#}", slot_name(slot)),
         }
+        // A card waiting for go has lost its approval: the slot asks again
+        // with request_go if it comes back (#244).
+        if slot != 0 {
+            let waiting = self
+                .ledger
+                .kickoff(slot)
+                .ok()
+                .flatten()
+                .is_some_and(|k| k.state == overseer_proto::KickoffState::WaitingGo);
+            if waiting {
+                let back = self.ledger.transaction(|conn| {
+                    crate::ledger::set_kickoff_state_on(
+                        conn,
+                        slot,
+                        overseer_proto::KickoffState::Running,
+                        None,
+                        now,
+                    )
+                });
+                match back {
+                    Ok(_) => changed = true,
+                    Err(e) => tracing::warn!("{}'s kickoff card: {e:#}", slot_name(slot)),
+                }
+            }
+        }
         match self.asks_on_session_end(slot, locks, now) {
             Ok(c) => changed |= c,
             Err(e) => tracing::warn!("closing {}'s asks: {e:#}", slot_name(slot)),
@@ -792,7 +817,7 @@ impl CoordService {
             self.tell(locks, approval.slot, &relay, now)
                 .map_err(|e| anyhow::anyhow!("ledger: {e:#}"))
         } else {
-            self.relay_with_passes(&approval, &decision, locks, now)
+            self.relay_with_passes(&approval, &decision, None, locks, now)
         };
         if let Err(e) = sent {
             // Nothing was sent: leave it on the board.
@@ -804,11 +829,13 @@ impl CoordService {
     }
 
     /// Writes the approved text, then queues the relay and the passes for
-    /// `approval`'s commands together.
+    /// `approval`'s commands together. `extra` goes on the end of the
+    /// relay after a blank line (a kickoff's go line).
     fn relay_with_passes(
         &self,
         approval: &overseer_proto::msg::Approval,
         decision: &ApprovalDecision,
+        extra: Option<&str>,
         locks: &LockService,
         now: i64,
     ) -> anyhow::Result<()> {
@@ -840,6 +867,10 @@ impl CoordService {
             &lines,
             uses_text.then_some(path.as_path()),
         );
+        let relay = match extra {
+            Some(line) => format!("{relay}\n\n{line}"),
+            None => relay,
+        };
         let (id, slot) = (approval.id, approval.slot);
         locks
             .change("approval relay", |conn| {

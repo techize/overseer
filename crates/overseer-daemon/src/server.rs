@@ -1635,6 +1635,29 @@ fn handle_frame(
                 outbox.send(Frame::Response { seq, resp });
             });
         }
+        // Go on a kickoff makes a branch with git, so it is answered from a
+        // task (#244).
+        Frame::Request {
+            seq,
+            req: Request::DecideKickoff { slot, decision },
+        } => {
+            // Running or resumable: the slot's session can still be told.
+            let slot_live = valid_id(slot)
+                && matches!(
+                    manager.lock().unwrap().list()[slot as usize].state,
+                    SlotState::Running { .. } | SlotState::Resumable { .. }
+                );
+            let (coord, locks, courier) =
+                (ctx.coord.clone(), ctx.locks.clone(), ctx.courier.clone());
+            let outbox = outbox.clone();
+            store.spawn(async move {
+                let resp = coord
+                    .decide_kickoff(slot, &decision, slot_live, &locks, unix_now())
+                    .await;
+                courier.poke();
+                outbox.send(Frame::Response { seq, resp });
+            });
+        }
         // The end of day runs the notes folder's scripts (up to 180 s each)
         // and writes files, so both requests are answered from tasks.
         Frame::Request {
@@ -2441,6 +2464,27 @@ fn handle_request(
             ctx.coord
                 .overrule_ask(id, &text, slot_live, locks, unix_now())
         }
+        Request::RequestGo {
+            slot,
+            plan,
+            checks,
+            approvals,
+            targets,
+            split,
+            move_commands,
+            move_comment,
+        } => {
+            let go = crate::coord::kickoff::GoAsk {
+                plan,
+                checks,
+                approvals,
+                targets,
+                split,
+                move_commands,
+                move_comment,
+            };
+            ctx.coord.request_go(slot, &go, unix_now())
+        }
         Request::ProposePlan { from, plan } => {
             let owned = ctx.coord.gather(ctx.plans);
             ctx.coord.propose(from, plan, &owned.facts(), unix_now())
@@ -2451,6 +2495,7 @@ fn handle_request(
         Request::DecidePlan { .. } => err("not answered here".into()),
         Request::PrepareStart { .. }
         | Request::StartTicket { .. }
+        | Request::DecideKickoff { .. }
         | Request::EndOfDay { .. }
         | Request::SaveDay { .. } => err("not answered here".into()),
         // Always Ok: a hook runs inside Claude and must never see a failure

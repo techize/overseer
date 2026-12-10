@@ -5928,6 +5928,66 @@ async fn a_newer_plans_kickoff_replaces_the_pending_one() {
 }
 
 #[tokio::test]
+async fn go_through_the_socket() {
+    let rig = PlanRig::new("go-socket");
+    let (_d, mut c) = rig.start().await;
+    let (_s0, s3) = live_s0_and_s3(&mut c, "go-socket").await;
+    c.hook(hook(3, HookKind::UserPromptSubmit)).await;
+    let mut entry = rig.slot4();
+    entry.slot = 3;
+    entry.targets = vec![];
+    let p = plan_of(vec![entry]);
+    assert!(matches!(
+        c.propose(Some(0), p.clone()).await,
+        Response::Text { .. }
+    ));
+    assert!(matches!(c.approve(1, p).await, Response::Text { .. }));
+    let k = c.coord().await.kickoffs;
+    assert_eq!(k[0].item, "DEMO-12");
+    // S0 is running, so it was asked for outside context.
+    let ask = k[0].context_ask.expect("a context ask");
+    assert_eq!(c.coord().await.asks[0].id, ask);
+    let resp = c
+        .request(Request::RequestGo {
+            slot: 3,
+            plan: "Fix the parser.".into(),
+            checks: vec![],
+            approvals: vec![],
+            targets: vec![],
+            split: None,
+            move_commands: vec![
+                "acli jira workitem transition --key DEMO-12 --status \"In Progress\"".into(),
+            ],
+            move_comment: String::new(),
+        })
+        .await;
+    assert_eq!(
+        resp,
+        Response::Text {
+            text: "The kickoff for DEMO-12 is on the board; wait for go.".into()
+        }
+    );
+    // The move shows on the card, not in the approval list.
+    let v = c.coord().await;
+    assert!(v.approvals.is_empty());
+    assert!(v.kickoffs[0].move_approval.is_some());
+    let resp = c
+        .request(Request::DecideKickoff {
+            slot: 3,
+            decision: overseer_proto::KickoffDecision::Go,
+        })
+        .await;
+    assert_eq!(resp, Response::Ok);
+    c.hook(hook(3, HookKind::Stop)).await;
+    let got = s3.read_until("Go on DEMO-12.").await;
+    assert!(got.contains("Run exactly this, once:"), "{got}");
+    assert_eq!(
+        c.coord().await.kickoffs[0].state,
+        overseer_proto::KickoffState::Go
+    );
+}
+
+#[tokio::test]
 async fn approve_with_edits_says_so() {
     let rig = PlanRig::new("edits");
     let (_d, mut c) = rig.start().await;

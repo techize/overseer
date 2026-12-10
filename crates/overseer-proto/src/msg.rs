@@ -1424,6 +1424,29 @@ pub enum Request {
         id: i64,
         text: String,
     },
+    /// A slot puts its kickoff on the board for the user's go (#244), with
+    /// up to 3 In Progress move commands for a ticket.
+    RequestGo {
+        slot: SlotId,
+        plan: String,
+        #[serde(default)]
+        checks: Vec<DoneCheck>,
+        #[serde(default)]
+        approvals: Vec<ExpectedApproval>,
+        #[serde(default)]
+        targets: Vec<String>,
+        #[serde(default)]
+        split: Option<String>,
+        #[serde(default)]
+        move_commands: Vec<String>,
+        #[serde(default)]
+        move_comment: String,
+    },
+    /// The user's answer to `slot`'s kickoff card.
+    DecideKickoff {
+        slot: SlotId,
+        decision: KickoffDecision,
+    },
     /// Ask the daemon which build it runs.
     DaemonInfo,
     /// `Response::Text`: a slot's live screen as text, and what the relay
@@ -1724,6 +1747,20 @@ pub enum EscalatedWhy {
     OffTrack,
     #[serde(other)]
     Other,
+}
+
+/// The user's answer to a kickoff card (#244).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum KickoffDecision {
+    /// Go, and approve the In Progress move.
+    Go,
+    /// Go, but leave the ticket in To Do: the move is skipped.
+    GoKeepStage,
+    /// No go: the text goes to the slot, which reworks the plan.
+    Steer { text: String },
+    /// Go, with the move's comment edited.
+    EditComment { text: String },
 }
 
 /// The user's answer to an escalated ask.
@@ -3180,6 +3217,44 @@ mod tests {
             Request::OverruleAsk {
                 id: 7,
                 text: "Use jitter too.".into(),
+            },
+            Request::RequestGo {
+                slot: 3,
+                plan: "Add backoff.".into(),
+                checks: vec![DoneCheck {
+                    command: "cargo test retry".into(),
+                    passes: "all pass".into(),
+                    criterion: "1".into(),
+                }],
+                approvals: vec![ExpectedApproval {
+                    what: "PR into main".into(),
+                    target: "demo-api".into(),
+                    notify: String::new(),
+                }],
+                targets: vec!["repo:demo-api:main".into()],
+                split: Some("DEMO-13 for the docs".into()),
+                move_commands: vec!["acli jira workitem view DEMO-12".into()],
+                move_comment: "Picked up.".into(),
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::Go,
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::GoKeepStage,
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::Steer {
+                    text: "Smaller.".into(),
+                },
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::EditComment {
+                    text: "Picked up today.".into(),
+                },
             },
         ];
         for r in reqs {

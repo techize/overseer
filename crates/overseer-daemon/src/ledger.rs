@@ -767,6 +767,17 @@ fn kickoff_row(r: &rusqlite::Row) -> rusqlite::Result<(Kickoff, Option<i64>)> {
     ))
 }
 
+/// Stores a pending approval request; returns its id.
+pub(crate) fn add_approval_on(conn: &Connection, a: &NewApproval, now: i64) -> Result<i64> {
+    let commands = serde_json::to_string(a.commands)?;
+    conn.execute(
+        "INSERT INTO approvals (slot, title, kind, draft, at, target, notify, commands)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![a.slot, a.title, a.kind, a.draft, now, a.target, a.notify, commands],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 /// Approval `id`, whatever its state.
 pub(crate) fn approval_on(conn: &Connection, id: i64) -> Result<Option<Approval>> {
     use rusqlite::OptionalExtension;
@@ -823,8 +834,6 @@ pub(crate) fn start_kickoff_on(conn: &Connection, k: &NewKickoff, now: i64) -> R
 
 /// Puts `slot`'s go request on its kickoff: step 8 `doing`, state
 /// `waiting_go`. False when the slot has no kickoff.
-// Kickoffs start and get their go from the coordinator (#244).
-#[allow(dead_code)]
 pub(crate) fn set_kickoff_go_request_on(
     conn: &Connection,
     slot: SlotId,
@@ -2284,14 +2293,7 @@ impl Ledger {
 
     /// Records a pending approval request; returns its id.
     pub fn add_approval(&self, a: &NewApproval, now: i64) -> Result<i64> {
-        let conn = self.conn();
-        let commands = serde_json::to_string(a.commands)?;
-        conn.execute(
-            "INSERT INTO approvals (slot, title, kind, draft, at, target, notify, commands)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![a.slot, a.title, a.kind, a.draft, now, a.target, a.notify, commands],
-        )?;
-        Ok(conn.last_insert_rowid())
+        add_approval_on(&self.conn(), a, now)
     }
 
     /// Pending approval requests, oldest first. A kickoff's In Progress move

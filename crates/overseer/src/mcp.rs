@@ -359,6 +359,49 @@ fn ask_tools() -> Value {
                 },
                 "required": ["ask", "need", "checked"]
             }
+        },
+        {
+            "name": "request_go",
+            "description": "Put your kickoff on the board for the user's go (step 8): the plan, the done checks, the expected approvals, the targets, any Jira split, and for a ticket the 3 In Progress move commands with {text_file} for the comment. Wait for the answer typed in here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan": {"type": "string", "description": "What you will do: prep's review block, in short."},
+                    "checks": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "One per acceptance criterion: the command you run, what passing looks like, the criterion.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string"},
+                                "passes": {"type": "string"},
+                                "criterion": {"type": "string"}
+                            },
+                            "required": ["command", "passes", "criterion"]
+                        }
+                    },
+                    "approvals": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "description": "Each outward action you expect to ask for.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "what": {"type": "string"},
+                                "target": {"type": "string"},
+                                "notify": {"type": "string"}
+                            },
+                            "required": ["what", "target"]
+                        }
+                    },
+                    "targets": {"type": "array", "items": {"type": "string"}, "description": "The shared targets you will write to, like repo:demo-api:main."},
+                    "split": {"type": "string", "description": "A proposed Jira split, one line per sub-ticket. Leave out for none."},
+                    "move_commands": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "For a ticket: the assign, transition and comment commands. Leave out for a bead."},
+                    "move_comment": {"type": "string", "description": "The picked-up comment, read by {text_file}."}
+                },
+                "required": ["plan"]
+            }
         }
     ])
 }
@@ -592,6 +635,18 @@ pub(crate) fn plan_from_json(v: &Value) -> Result<Plan, String> {
     })
 }
 
+/// An optional array of objects (absent or null is empty), read into
+/// the field's type; `what` names the shape in the refusal.
+macro_rules! list_of {
+    ($args:expr, $name:literal, $what:literal) => {
+        match $args.get($name) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| format!("`{}` must be an array of {}", $name, $what)),
+        }
+    };
+}
+
 /// The tool call parsed into the request to send, before any slot check.
 fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPlan, String> {
     let own = slot.unwrap_or(0);
@@ -747,6 +802,22 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
                 default: opt_str_arg(args, "default")?,
             })
         }
+        "request_go" => ToolPlan::Send(Request::RequestGo {
+            slot: own,
+            plan: str_arg(args, "plan")?.to_owned(),
+            checks: list_of!(args, "checks", "objects with command, passes and criterion")?,
+            approvals: list_of!(args, "approvals", "objects with what and target")?,
+            targets: match args.get("targets") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => str_list_arg(args, "targets")?,
+            },
+            split: opt_str_arg(args, "split")?,
+            move_commands: match args.get("move_commands") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => str_list_arg(args, "move_commands")?,
+            },
+            move_comment: opt_str_arg(args, "move_comment")?.unwrap_or_default(),
+        }),
         other => return Err(format!("unknown tool `{other}`")),
     })
 }
@@ -1279,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_twenty_two_tools() {
+    fn tools_list_has_twenty_three_tools() {
         let (out, _) = call_with(&rpc("tools/list", json!({})), Some(1), Ok(Response::Ok));
         let out = out.unwrap();
         let names: Vec<&str> = out["result"]["tools"]
@@ -1312,10 +1383,48 @@ mod tests {
                 "request_approval",
                 "ask_s0",
                 "answer_slot",
-                "escalate_to_user"
+                "escalate_to_user",
+                "request_go"
             ]
         );
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
+    }
+
+    #[test]
+    fn request_go_is_from_the_calling_slot() {
+        let args = json!({
+            "plan": "Add backoff.",
+            "checks": [{"command": "cargo test retry", "passes": "all pass", "criterion": "1"}],
+            "approvals": [{"what": "PR into main", "target": "demo-api"}],
+            "targets": ["repo:demo-api:main"],
+            "move_commands": ["acli jira workitem assign --key DEMO-12 --assignee @me"],
+            "move_comment": "Picked up."
+        });
+        let (_, seen) = call_with(&tool("request_go", args), Some(3), Ok(Response::Ok));
+        match &seen[0] {
+            Request::RequestGo {
+                slot: 3,
+                checks,
+                approvals,
+                targets,
+                split: None,
+                move_commands,
+                move_comment,
+                ..
+            } => {
+                assert_eq!(checks[0].criterion, "1");
+                assert_eq!(approvals[0].notify, "");
+                assert_eq!(targets, &["repo:demo-api:main"]);
+                assert_eq!(move_commands.len(), 1);
+                assert_eq!(move_comment, "Picked up.");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A check needs all three fields.
+        let bad = json!({"plan": "p", "checks": [{"command": "x"}]});
+        let (out, seen) = call_with(&tool("request_go", bad), Some(3), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
     }
 
     #[test]

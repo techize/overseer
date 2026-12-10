@@ -6,12 +6,79 @@
 
 use std::path::Path;
 
-use overseer_proto::msg::{AskKind, ItemKind, PlanSlot, SlotId, WorkItem};
+use overseer_proto::msg::{
+    slot_name, ApprovalDecision, AskKind, DoneCheck, ExpectedApproval, ItemKind, KickoffDecision,
+    KickoffState, PlanSlot, Response, SlotId, WorkItem,
+};
 
-use super::CoordService;
-use crate::ledger::{start_kickoff_on, withdraw_asks_on, NewAsk, NewKickoff};
+use super::worktree::{start_branch, BranchOutcome};
+use super::{clean_text, clean_text_up_to, ApprovalAsk, CoordService, MAX_APPROVAL_DRAFT};
+use crate::ledger::{
+    set_kickoff_go_request_on, set_kickoff_state_on, start_kickoff_on, withdraw_asks_on, GoRequest,
+    NewApproval, NewAsk, NewKickoff,
+};
 use crate::locks::table::drop_ask_relays_on;
 use crate::locks::LockService;
+
+/// The longest kickoff plan, in characters.
+pub const MAX_PLAN: usize = 4000;
+/// The most done checks on one kickoff card.
+pub const MAX_CHECKS: usize = 20;
+/// The most expected approvals on one kickoff card.
+pub const MAX_APPROVALS: usize = 10;
+/// The most targets on one kickoff card.
+pub const MAX_TARGETS: usize = 20;
+
+/// A slot's `request_go`: what goes on its kickoff card.
+#[derive(Debug, Clone, Default)]
+pub struct GoAsk {
+    pub plan: String,
+    pub checks: Vec<DoneCheck>,
+    pub approvals: Vec<ExpectedApproval>,
+    pub targets: Vec<String>,
+    pub split: Option<String>,
+    pub move_commands: Vec<String>,
+    pub move_comment: String,
+}
+
+fn error(message: impl Into<String>) -> Response {
+    Response::Error {
+        message: message.into(),
+    }
+}
+
+/// The line that tells the slot it has its go. `branch` and `path` when
+/// the kickoff has a worktree; `taken` is the name go could not use.
+pub fn go_line(
+    key: &str,
+    branch: Option<(&str, &Path)>,
+    taken: Option<&str>,
+    keep_stage: bool,
+) -> String {
+    let mut line = match branch {
+        Some((name, path)) => {
+            let taken = taken.map_or_else(String::new, |t| format!(" ({t} was taken)"));
+            format!(
+                "Go on {key}. Your branch is {name}{taken}, in {}. Check that the draft fix is on it, then start the fix.",
+                path.display()
+            )
+        }
+        None => format!("Go on {key}. Start the fix."),
+    };
+    if keep_stage {
+        line.push_str(&format!(
+            " Do not run the move commands; {key} stays in To Do."
+        ));
+    }
+    line
+}
+
+/// The relay for a steer.
+pub fn steer_relay(key: &str, text: &str) -> String {
+    format!(
+        "The user steers the kickoff for {key}: {text}. Rework the plan and call request_go again."
+    )
+}
 
 /// The kickoff steps by number (index 0 is step 1).
 pub const STEP_NAMES: [&str; 10] = [
@@ -140,12 +207,225 @@ impl CoordService {
     }
 }
 
+impl CoordService {
+    /// `request_go` (step 8): puts `slot`'s kickoff on the board for the
+    /// user's go. A ticket's In Progress move commands are checked as a
+    /// `request_approval`'s are and stored as an approval of kind
+    /// `kickoff`; a bead has none. Nothing is stored on a refusal.
+    pub fn request_go(&self, slot: SlotId, go: &GoAsk, now: i64) -> Response {
+        let k = match self.ledger.kickoff(slot) {
+            Ok(Some(k)) => k,
+            Ok(None) => return error("there is no kickoff waiting for request_go"),
+            Err(e) => return error(format!("ledger: {e:#}")),
+        };
+        match k.state {
+            KickoffState::Running | KickoffState::Steered => {}
+            KickoffState::WaitingGo => return error("the kickoff is already waiting for go"),
+            _ => return error("there is no kickoff waiting for request_go"),
+        }
+        let plan = match clean_text_up_to(&go.plan, "plan", MAX_PLAN) {
+            Ok(p) => p,
+            Err(message) => return error(message),
+        };
+        if go.checks.len() > MAX_CHECKS {
+            return error(format!("give at most {MAX_CHECKS} checks"));
+        }
+        if go.approvals.len() > MAX_APPROVALS {
+            return error(format!("give at most {MAX_APPROVALS} approvals"));
+        }
+        if go.targets.len() > MAX_TARGETS {
+            return error(format!("give at most {MAX_TARGETS} targets"));
+        }
+        let split = go
+            .split
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace('\u{2014}', "-"));
+        let key = k.item.as_str();
+        let move_ask = if k.bead {
+            if !go.move_commands.is_empty() {
+                return error("a bead has no In Progress move; mark step 9 skipped");
+            }
+            None
+        } else {
+            if go.move_commands.is_empty() {
+                return error(format!(
+                    "give the In Progress move for {key} as 1 to 3 move_commands"
+                ));
+            }
+            let ask = ApprovalAsk {
+                title: format!("Move {key} to In Progress"),
+                kind: "kickoff".into(),
+                draft: go.move_comment.clone(),
+                target: format!("{key} (assign, In Progress, comment)"),
+                notify: format!("watchers of {key}"),
+                commands: go.move_commands.clone(),
+            };
+            if let Err(message) = self.check_ask(slot, &ask) {
+                return error(message);
+            }
+            Some(ask)
+        };
+        let g = GoRequest {
+            plan: &plan,
+            checks: &go.checks,
+            approvals: &go.approvals,
+            targets: &go.targets,
+            split: split.as_deref(),
+        };
+        let stored = self.ledger.transaction(|conn| {
+            let id = match &move_ask {
+                Some(a) => {
+                    let draft = if a.draft.trim().is_empty() {
+                        String::new()
+                    } else {
+                        a.draft.trim().replace('\u{2014}', "-")
+                    };
+                    let new = NewApproval {
+                        slot,
+                        title: &a.title,
+                        kind: &a.kind,
+                        draft: &draft,
+                        target: &a.target,
+                        notify: &a.notify,
+                        commands: &a.commands,
+                    };
+                    Some(crate::ledger::add_approval_on(conn, &new, now)?)
+                }
+                None => None,
+            };
+            set_kickoff_go_request_on(conn, slot, &g, id, now)
+        });
+        if let Err(e) = stored {
+            return error(format!("ledger: {e:#}"));
+        }
+        self.announce();
+        Response::Text {
+            text: format!("The kickoff for {key} is on the board; wait for go."),
+        }
+    }
+
+    /// The user's answer to `slot`'s kickoff card. Go (and Edit comment,
+    /// which is Go with the comment edited) makes the ticket's branch in
+    /// the worktree, approves the In Progress move with its passes and
+    /// tells the slot, in one relay. Go, keep in To Do skips the move.
+    /// Steer sends the text back and the slot asks again. `slot_live` says
+    /// the slot's session can still be told.
+    pub async fn decide_kickoff(
+        &self,
+        slot: SlotId,
+        d: &KickoffDecision,
+        slot_live: bool,
+        locks: &LockService,
+        now: i64,
+    ) -> Response {
+        // One answer at a time, so two clicks cannot both go.
+        let _one_at_a_time = self.starting.lock().await;
+        let name = slot_name(slot);
+        let k = match self.ledger.kickoff(slot) {
+            Ok(Some(k)) if k.state == KickoffState::WaitingGo => k,
+            Ok(_) => return error(format!("{name} has no kickoff waiting for go")),
+            Err(e) => return error(format!("ledger: {e:#}")),
+        };
+        if !slot_live {
+            return error(format!("{name} has ended"));
+        }
+        let key = k.item.clone();
+        let move_id = k.move_approval.as_ref().map(|a| a.id);
+        let skip_move = |why: &str| -> anyhow::Result<()> {
+            if let Some(id) = move_id {
+                self.ledger.decide_approval(id, why, now)?;
+            }
+            Ok(())
+        };
+        let decision = match d {
+            KickoffDecision::Steer { text } => {
+                let text = match clean_text(text, "steer") {
+                    Ok(t) => t,
+                    Err(message) => return error(message),
+                };
+                let done = skip_move("skipped")
+                    .and_then(|_| {
+                        self.ledger.transaction(|conn| {
+                            set_kickoff_state_on(conn, slot, KickoffState::Steered, None, now)
+                        })
+                    })
+                    .and_then(|_| self.tell(locks, slot, &steer_relay(&key, &text), now));
+                if let Err(e) = done {
+                    return error(format!("ledger: {e:#}"));
+                }
+                self.announce();
+                return Response::Ok;
+            }
+            KickoffDecision::Go => ApprovalDecision::Approve,
+            KickoffDecision::GoKeepStage => ApprovalDecision::Skip,
+            KickoffDecision::EditComment { text } => {
+                match clean_text_up_to(text, "edited comment", MAX_APPROVAL_DRAFT) {
+                    Ok(text) => ApprovalDecision::Edit { text },
+                    Err(message) => return error(message),
+                }
+            }
+        };
+        // The branch first: a git failure changes nothing.
+        let (branch, taken) = match (&k.path, &k.repo) {
+            (Some(path), Some(repo)) => match start_branch(path, repo, &k.branch).await {
+                Ok(BranchOutcome::Created(b)) => {
+                    let taken = (b != k.branch).then(|| k.branch.clone());
+                    (Some(b), taken)
+                }
+                Ok(BranchOutcome::AlreadyOn(b)) => (Some(b), None),
+                Err(e) => return error(e),
+            },
+            _ => (None, None),
+        };
+        let keep = decision == ApprovalDecision::Skip;
+        let line = go_line(
+            &key,
+            branch.as_deref().zip(k.path.as_deref()),
+            taken.as_deref(),
+            keep,
+        );
+        let state = match &decision {
+            ApprovalDecision::Approve => "approved",
+            ApprovalDecision::Edit { .. } => "edited",
+            ApprovalDecision::Skip => "skipped",
+        };
+        let approval = match move_id {
+            Some(id) => match self.ledger.decide_approval(id, state, now) {
+                Ok(a) => a,
+                Err(e) => return error(format!("ledger: {e:#}")),
+            },
+            None => None,
+        };
+        let sent = match approval.filter(|_| !keep) {
+            Some(a) => self.relay_with_passes(&a, &decision, Some(&line), locks, now),
+            None => self.tell(locks, slot, &line, now),
+        };
+        if let Err(e) = sent {
+            if let Some(id) = move_id {
+                let _ = self.ledger.reopen_approval(id);
+            }
+            return error(format!("{e:#}"));
+        }
+        let decided = self.ledger.transaction(|conn| {
+            set_kickoff_state_on(conn, slot, KickoffState::Go, branch.as_deref(), now)
+        });
+        if let Err(e) = decided {
+            tracing::warn!("{name}'s kickoff went but was not marked: {e:#}");
+        }
+        self.announce();
+        Response::Ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::coord::tests::rig;
-    use overseer_proto::msg::{AskState, PlanWorktree, Response, StepState};
-    use overseer_proto::KickoffState;
+    use crate::coord::tests::Rig;
+    use crate::coord::worktree::{ensure_kickoff_worktree, Worktree};
+    use overseer_proto::msg::{AskState, PlanWorktree, StepState};
     use std::path::PathBuf;
 
     pub(crate) fn entry(slot: SlotId, key: &str) -> PlanSlot {
@@ -318,5 +598,433 @@ mod tests {
         assert!(!steps.contains("{key}"));
         assert_eq!(step_name(3), "prep");
         assert_eq!(step_name(12), "step 12");
+    }
+
+    const ASSIGN: &str = "acli jira workitem assign --key DEMO-12 --assignee @me";
+    const MOVE: &str = "acli jira workitem transition --key DEMO-12 --status \"In Progress\"";
+    const COMMENT: &str = "acli jira workitem comment create --key DEMO-12 --body-file {text_file}";
+    const BRANCH: &str = "demo-12-fix-timeout";
+
+    fn refusal(r: Response) -> String {
+        match r {
+            Response::Error { message } => message,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A rig with S3's kickoff for DEMO-12 (or bead `ov-3`) in a detached
+    /// worktree of a temp `demo-api` repo with no remote.
+    struct Kick {
+        r: Rig,
+        repo: PathBuf,
+        path: PathBuf,
+    }
+
+    async fn kick(bead: bool, branch_exists: bool) -> Kick {
+        let r = rig();
+        let repo = r.dir.path().join("demo-api");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        if branch_exists {
+            git(&repo, &["branch", BRANCH]);
+        }
+        let root = r.dir.path().join("worktrees");
+        let path = match ensure_kickoff_worktree(&root, &repo, BRANCH).await.unwrap() {
+            Worktree::Created(p) | Worktree::Reused(p) => p,
+        };
+        let key = if bead { "ov-3" } else { "DEMO-12" };
+        let kind = if bead {
+            ItemKind::Bead
+        } else {
+            ItemKind::Ticket
+        };
+        r.coord
+            .begin_kickoff(
+                3,
+                &entry(3, key),
+                &[ticket(key, kind)],
+                Some((&repo, &path)),
+                false,
+                &r.locks,
+                10,
+            )
+            .unwrap();
+        Kick { r, repo, path }
+    }
+
+    fn go(commands: &[&str]) -> GoAsk {
+        GoAsk {
+            plan: "Add backoff to the retry.".into(),
+            checks: vec![DoneCheck {
+                command: "cargo test retry".into(),
+                passes: "all pass".into(),
+                criterion: "1".into(),
+            }],
+            approvals: vec![ExpectedApproval {
+                what: "PR into main".into(),
+                target: "demo-api".into(),
+                notify: "team default".into(),
+            }],
+            targets: vec!["repo:demo-api:main".into()],
+            split: None,
+            move_commands: commands.iter().map(|c| c.to_string()).collect(),
+            move_comment: if commands.contains(&COMMENT) {
+                "Picked up.".into()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    fn pending_to(r: &Rig, to: SlotId) -> Vec<overseer_proto::Relay> {
+        r.ledger
+            .lock_view(10, 3600)
+            .unwrap()
+            .relays
+            .into_iter()
+            .filter(|x| x.to == to && x.state == overseer_proto::RelayState::Pending)
+            .collect()
+    }
+
+    fn approval_state(r: &Rig, id: i64) -> String {
+        r.ledger
+            .transaction(|c| {
+                Ok(c.query_row(
+                    "SELECT state FROM approvals WHERE id = ?1",
+                    rusqlite::params![id],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_go_checks_the_move_commands_as_242_does() {
+        let k = kick(false, false).await;
+        let c = &k.r.coord;
+        assert_eq!(
+            refusal(c.request_go(3, &go(&["acli jira workitem view DEMO-12"]), 20)),
+            "command 1 does not match any outward action"
+        );
+        assert_eq!(
+            refusal(c.request_go(3, &go(&[ASSIGN, MOVE, COMMENT, ASSIGN]), 20)),
+            "give at most 3 commands"
+        );
+        assert_eq!(
+            refusal(c.request_go(3, &go(&[]), 20)),
+            "give the In Progress move for DEMO-12 as 1 to 3 move_commands"
+        );
+        let mut no_text = go(&[COMMENT]);
+        no_text.move_comment.clear();
+        assert_eq!(
+            refusal(c.request_go(3, &no_text, 20)),
+            "a command uses {text_file} but the draft is empty"
+        );
+        assert_eq!(
+            refusal(c.request_go(4, &go(&[ASSIGN]), 20)),
+            "there is no kickoff waiting for request_go"
+        );
+        // Nothing stored on a refusal.
+        let kick_row = k.r.ledger.kickoff(3).unwrap().unwrap();
+        assert_eq!(kick_row.state, KickoffState::Running);
+        assert!(kick_row.move_approval.is_none());
+        // A bead refuses move commands.
+        let b = kick(true, false).await;
+        assert_eq!(
+            refusal(b.r.coord.request_go(3, &go(&[ASSIGN]), 20)),
+            "a bead has no In Progress move; mark step 9 skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_go_puts_one_card_on_the_board() {
+        let k = kick(false, false).await;
+        assert_eq!(
+            k.r.coord.request_go(3, &go(&[ASSIGN, MOVE, COMMENT]), 20),
+            Response::Text {
+                text: "The kickoff for DEMO-12 is on the board; wait for go.".into()
+            }
+        );
+        let v = k.r.coord.view();
+        assert!(v.approvals.is_empty());
+        let card = &v.kickoffs[0];
+        assert_eq!((card.step, card.state), (8, KickoffState::WaitingGo));
+        assert_eq!(card.plan.as_deref(), Some("Add backoff to the retry."));
+        assert_eq!(card.checks.len(), 1);
+        let a = card.move_approval.as_ref().unwrap();
+        assert_eq!(a.commands, [ASSIGN, MOVE, COMMENT]);
+        assert_eq!(a.kind, "kickoff");
+        assert_eq!(a.title, "Move DEMO-12 to In Progress");
+        assert_eq!(a.target, "DEMO-12 (assign, In Progress, comment)");
+        assert_eq!(a.notify, "watchers of DEMO-12");
+        assert_eq!(a.draft, "Picked up.");
+        assert_eq!(
+            refusal(k.r.coord.request_go(3, &go(&[ASSIGN]), 30)),
+            "the kickoff is already waiting for go"
+        );
+    }
+
+    #[tokio::test]
+    async fn go_makes_passes_and_the_branch() {
+        let k = kick(false, false).await;
+        k.r.coord.request_go(3, &go(&[ASSIGN, MOVE, COMMENT]), 20);
+        let resp =
+            k.r.coord
+                .decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 30)
+                .await;
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(git(&k.path, &["branch", "--show-current"]), BRANCH);
+        let relays = pending_to(&k.r, 3);
+        assert_eq!(relays.len(), 1);
+        let text = &relays[0].text;
+        assert!(
+            text.starts_with("Approved: Move DEMO-12 to In Progress"),
+            "{text}"
+        );
+        assert!(text.contains("Run exactly this, once:"), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "Go on DEMO-12. Your branch is {BRANCH}, in {}. Check that the draft fix is on it, then start the fix.",
+                k.path.display()
+            )),
+            "{text}"
+        );
+        assert!(k.r.ledger.usable_passes(3, "Bash", 40).unwrap().is_empty());
+        k.r.ledger
+            .mark_relays_delivered(&[relays[0].id], 40)
+            .unwrap();
+        assert_eq!(k.r.ledger.usable_passes(3, "Bash", 40).unwrap().len(), 3);
+        let row = k.r.ledger.kickoff(3).unwrap().unwrap();
+        assert_eq!(row.state, KickoffState::Go);
+        assert_eq!(row.decided_at, Some(30));
+        assert_eq!(row.branch, BRANCH);
+        // A second click finds nothing waiting.
+        assert_eq!(
+            refusal(
+                k.r.coord
+                    .decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 50)
+                    .await
+            ),
+            "S3 has no kickoff waiting for go"
+        );
+    }
+
+    #[tokio::test]
+    async fn go_keep_in_to_do_makes_no_pass() {
+        let k = kick(false, false).await;
+        k.r.coord.request_go(3, &go(&[ASSIGN, MOVE, COMMENT]), 20);
+        let id =
+            k.r.ledger
+                .kickoff(3)
+                .unwrap()
+                .unwrap()
+                .move_approval
+                .unwrap()
+                .id;
+        let resp =
+            k.r.coord
+                .decide_kickoff(3, &KickoffDecision::GoKeepStage, true, &k.r.locks, 30)
+                .await;
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(approval_state(&k.r, id), "skipped");
+        let relays = pending_to(&k.r, 3);
+        assert!(
+            relays[0].text.contains("DEMO-12 stays in To Do"),
+            "{}",
+            relays[0].text
+        );
+        assert!(!relays[0].text.contains("Run exactly"));
+        k.r.ledger
+            .mark_relays_delivered(&[relays[0].id], 40)
+            .unwrap();
+        assert!(k.r.ledger.usable_passes(3, "Bash", 40).unwrap().is_empty());
+        assert_eq!(git(&k.path, &["branch", "--show-current"]), BRANCH);
+    }
+
+    #[tokio::test]
+    async fn steer_goes_back_to_step_8() {
+        let k = kick(false, false).await;
+        k.r.coord.request_go(3, &go(&[ASSIGN]), 20);
+        let id =
+            k.r.ledger
+                .kickoff(3)
+                .unwrap()
+                .unwrap()
+                .move_approval
+                .unwrap()
+                .id;
+        let steer = KickoffDecision::Steer {
+            text: "Fix the timeout only".into(),
+        };
+        assert_eq!(
+            k.r.coord
+                .decide_kickoff(3, &steer, true, &k.r.locks, 30)
+                .await,
+            Response::Ok
+        );
+        let row = k.r.ledger.kickoff(3).unwrap().unwrap();
+        assert_eq!(
+            (row.state, row.step, row.step_state),
+            (KickoffState::Steered, 8, StepState::Doing)
+        );
+        assert_eq!(approval_state(&k.r, id), "skipped");
+        assert_eq!(
+            pending_to(&k.r, 3)[0].text,
+            "The user steers the kickoff for DEMO-12: Fix the timeout only. Rework the plan and call request_go again."
+        );
+        // No branch, no pass.
+        assert!(git(&k.path, &["branch", "--show-current"]).is_empty());
+        assert!(k.r.ledger.usable_passes(3, "Bash", 40).unwrap().is_empty());
+        assert!(matches!(
+            k.r.coord.request_go(3, &go(&[ASSIGN]), 40),
+            Response::Text { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn edit_comment_approves_with_the_edit() {
+        let k = kick(false, false).await;
+        k.r.coord.request_go(3, &go(&[ASSIGN, MOVE, COMMENT]), 20);
+        let id =
+            k.r.ledger
+                .kickoff(3)
+                .unwrap()
+                .unwrap()
+                .move_approval
+                .unwrap()
+                .id;
+        let edit = KickoffDecision::EditComment {
+            text: "Picked up; fix by Friday.".into(),
+        };
+        assert_eq!(
+            k.r.coord
+                .decide_kickoff(3, &edit, true, &k.r.locks, 30)
+                .await,
+            Response::Ok
+        );
+        assert_eq!(
+            std::fs::read_to_string(k.r.coord.text_path(id)).unwrap(),
+            "Picked up; fix by Friday."
+        );
+        assert_eq!(approval_state(&k.r, id), "edited");
+        assert!(pending_to(&k.r, 3)[0]
+            .text
+            .starts_with("Approved with changes:"));
+    }
+
+    #[tokio::test]
+    async fn a_taken_branch_gets_the_next_suffix() {
+        let k = kick(false, false).await;
+        git(&k.repo, &["branch", BRANCH]);
+        k.r.coord.request_go(3, &go(&[ASSIGN]), 20);
+        k.r.coord
+            .decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 30)
+            .await;
+        let name = format!("{BRANCH}-2");
+        assert_eq!(git(&k.path, &["branch", "--show-current"]), name);
+        let text = &pending_to(&k.r, 3)[0].text;
+        assert!(
+            text.contains(&format!("Your branch is {name} ({BRANCH} was taken)")),
+            "{text}"
+        );
+        assert_eq!(k.r.ledger.kickoff(3).unwrap().unwrap().branch, name);
+    }
+
+    #[tokio::test]
+    async fn an_existing_branch_is_left_alone() {
+        let k = kick(false, true).await;
+        let tip = git(&k.path, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&k.path, &["branch", "--show-current"]), BRANCH);
+        k.r.coord.request_go(3, &go(&[ASSIGN]), 20);
+        assert_eq!(
+            k.r.coord
+                .decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 30)
+                .await,
+            Response::Ok
+        );
+        assert_eq!(git(&k.path, &["branch", "--show-current"]), BRANCH);
+        assert_eq!(git(&k.path, &["rev-parse", "HEAD"]), tip);
+        assert!(!pending_to(&k.r, 3)[0].text.contains("was taken"));
+    }
+
+    #[tokio::test]
+    async fn a_bead_skips_step_9() {
+        let k = kick(true, false).await;
+        assert!(matches!(
+            k.r.coord.request_go(3, &go(&[]), 20),
+            Response::Text { .. }
+        ));
+        assert!(k
+            .r
+            .ledger
+            .kickoff(3)
+            .unwrap()
+            .unwrap()
+            .move_approval
+            .is_none());
+        k.r.coord
+            .decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 30)
+            .await;
+        let text = &pending_to(&k.r, 3)[0].text;
+        assert!(text.starts_with("Go on ov-3."), "{text}");
+        assert!(!text.contains("Run exactly"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_ended_slot_cannot_go() {
+        let k = kick(false, false).await;
+        k.r.coord.request_go(3, &go(&[ASSIGN]), 20);
+        let id =
+            k.r.ledger
+                .kickoff(3)
+                .unwrap()
+                .unwrap()
+                .move_approval
+                .unwrap()
+                .id;
+        assert_eq!(
+            refusal(
+                k.r.coord
+                    .decide_kickoff(3, &KickoffDecision::Go, false, &k.r.locks, 30)
+                    .await
+            ),
+            "S3 has ended"
+        );
+        k.r.coord.session_ended(3, &k.r.locks);
+        assert_eq!(approval_state(&k.r, id), "dropped");
+        let row = k.r.ledger.kickoff(3).unwrap().unwrap();
+        assert_eq!(row.state, KickoffState::Running);
+        // A late Go finds no card.
+        assert_eq!(
+            refusal(
+                k.r.coord
+                    .decide_kickoff(3, &KickoffDecision::Go, true, &k.r.locks, 40)
+                    .await
+            ),
+            "S3 has no kickoff waiting for go"
+        );
+        // The resumed slot asks again.
+        assert!(matches!(
+            k.r.coord.request_go(3, &go(&[ASSIGN]), 50),
+            Response::Text { .. }
+        ));
     }
 }
