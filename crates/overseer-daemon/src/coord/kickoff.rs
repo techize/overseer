@@ -548,13 +548,38 @@ mod tests {
             );
         }
         assert_eq!(r.ledger.kickoff(3).unwrap().unwrap().step, 3);
-        r.coord.report(
-            3,
-            "on the fix",
-            Some((10, StepState::Done)),
-            false,
-            &r.locks,
-            40,
+        // Step 10 done before go is refused, and nothing moves.
+        assert_eq!(
+            r.coord.report(
+                3,
+                "on the fix",
+                Some((10, StepState::Done)),
+                false,
+                &r.locks,
+                35,
+            ),
+            Response::Error {
+                message:
+                    "step 10 is done only after go: call request_go and wait for go on the board"
+                        .into()
+            }
+        );
+        let k = r.ledger.kickoff(3).unwrap().unwrap();
+        assert_eq!((k.step, k.state), (3, KickoffState::Running));
+        assert!(r.ledger.slot_reports(3).unwrap()[0].text != "on the fix");
+        r.ledger
+            .transaction(|c| set_kickoff_state_on(c, 3, KickoffState::Go, None, 38))
+            .unwrap();
+        assert_eq!(
+            r.coord.report(
+                3,
+                "on the fix",
+                Some((10, StepState::Done)),
+                false,
+                &r.locks,
+                40,
+            ),
+            Response::Ok
         );
         let k = r.ledger.kickoff(3).unwrap().unwrap();
         assert_eq!((k.step, k.state), (10, KickoffState::Done));

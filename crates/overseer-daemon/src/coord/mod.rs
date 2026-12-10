@@ -692,12 +692,16 @@ impl CoordService {
             Err(message) => return error(message),
         };
         if let Some((n, state)) = step {
-            let running = self
-                .ledger
-                .kickoff(slot)
-                .ok()
-                .flatten()
+            let kickoff = self.ledger.kickoff(slot).ok().flatten();
+            let running = kickoff
+                .as_ref()
                 .is_some_and(|k| k.state != KickoffState::Done);
+            let finishing = n == 10 && state == StepState::Done;
+            if running && finishing && kickoff.is_some_and(|k| k.state != KickoffState::Go) {
+                return error(
+                    "step 10 is done only after go: call request_go and wait for go on the board",
+                );
+            }
             if running {
                 let moved = self
                     .ledger
@@ -745,6 +749,10 @@ impl CoordService {
     /// With `commands`, each must be one outward action, and a draft must
     /// be referenced as `{text_file}` by one of them.
     pub fn request_approval(&self, slot: SlotId, ask: &ApprovalAsk, now: i64) -> Response {
+        // That kind is the kickoff card's own move (#244).
+        if ask.kind.trim() == "kickoff" {
+            return error("kind kickoff is for request_go; give another kind");
+        }
         match self.check_ask(slot, ask) {
             Ok((title, kind, draft, target, notify)) => {
                 let new = NewApproval {
@@ -1232,6 +1240,14 @@ pub(crate) mod tests {
         assert_eq!(
             refusal(r.coord.request_approval(3, &two_lines, 10)),
             "the notify line must be one line"
+        );
+        let kickoff_kind = ApprovalAsk {
+            kind: " kickoff ".into(),
+            ..ask("Fixed.", &[COMMENT])
+        };
+        assert_eq!(
+            refusal(r.coord.request_approval(3, &kickoff_kind, 10)),
+            "kind kickoff is for request_go; give another kind"
         );
         assert!(r.ledger.pending_approvals().unwrap().is_empty());
         // A merge has no text.

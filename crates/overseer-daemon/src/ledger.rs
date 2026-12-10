@@ -2296,13 +2296,16 @@ impl Ledger {
         add_approval_on(&self.conn(), a, now)
     }
 
-    /// Pending approval requests, oldest first. A kickoff's In Progress move
-    /// (kind `kickoff`) is left out: it shows on the kickoff card (#244).
+    /// Pending approval requests, oldest first. A kickoff card's In
+    /// Progress move is left out: it shows on the card (#244).
     pub fn pending_approvals(&self) -> Result<Vec<Approval>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {APPROVAL_COLS} FROM approvals
-             WHERE state = 'pending' AND kind != 'kickoff' ORDER BY at, id"
+             WHERE state = 'pending'
+               AND id NOT IN (SELECT move_approval FROM kickoffs
+                              WHERE move_approval IS NOT NULL)
+             ORDER BY at, id"
         ))?;
         let rows = stmt.query_map([], approval_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -4346,6 +4349,22 @@ mod tests {
                 20,
             )
             .unwrap();
+        // Only the approval a kickoff card holds is left out, not every
+        // approval that happens to be of kind kickoff.
+        assert_eq!(l.pending_approvals().unwrap()[0].id, id);
+        let items = vec!["DEMO-12".to_string()];
+        let g = GoRequest {
+            plan: "Add backoff",
+            checks: &[],
+            approvals: &[],
+            targets: &[],
+            split: None,
+        };
+        l.transaction(|c| {
+            start_kickoff_on(c, &kickoff_for("DEMO-12", &items), 10)?;
+            set_kickoff_go_request_on(c, 3, &g, Some(id), 30)
+        })
+        .unwrap();
         assert!(l.pending_approvals().unwrap().is_empty());
         assert_eq!(l.approval(id).unwrap().unwrap().kind, "kickoff");
         assert_eq!(l.approval(99).unwrap(), None);
