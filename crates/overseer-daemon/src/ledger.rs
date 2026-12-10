@@ -449,7 +449,6 @@ const ASK_COLS: &str = "a.id, a.slot, a.item, a.kind, a.question, a.blocking, a.
 const ASK_FROM: &str = "asks a LEFT JOIN relays r ON r.id = a.relay";
 
 /// The stored `(reply_kind, reply)` of a user's reply.
-#[allow(dead_code)] // TASK2-REMOVE
 fn reply_cols(reply: &AskReply) -> (&'static str, Option<&str>) {
     match reply {
         AskReply::Answer { text } => ("answer", Some(text)),
@@ -510,7 +509,6 @@ fn asks_where(conn: &Connection, filter: &str, params: impl rusqlite::Params) ->
 }
 
 /// Records a new open ask at `now`; returns its id.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn add_ask_on(conn: &Connection, a: &NewAsk, now: i64) -> Result<i64> {
     conn.execute(
         "INSERT INTO asks (slot, item, kind, question, blocking, by_daemon, at, round_at)
@@ -529,7 +527,6 @@ pub(crate) fn add_ask_on(conn: &Connection, a: &NewAsk, now: i64) -> Result<i64>
 }
 
 /// Sets ask `id`'s current relay to S0 and when its round began.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn set_ask_relay_on(
     conn: &Connection,
     id: i64,
@@ -551,7 +548,6 @@ pub(crate) fn ask_on(conn: &Connection, id: i64) -> Result<Option<Ask>> {
 }
 
 /// The slot's own (not daemon-filed) ask that is open or escalated.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn slot_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>> {
     use rusqlite::OptionalExtension;
     Ok(conn
@@ -565,7 +561,6 @@ pub(crate) fn slot_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>
 }
 
 /// Any ask of the slot that is open or escalated.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn any_open_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>> {
     use rusqlite::OptionalExtension;
     Ok(conn
@@ -581,7 +576,6 @@ pub(crate) fn any_open_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<
 /// Answers ask `id` if it is open or escalated, moving it to `state`
 /// (`answered` or `settled`). False when it was not waiting.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn answer_ask_on(
     conn: &Connection,
     id: i64,
@@ -621,7 +615,6 @@ pub(crate) fn answer_ask_on(
 /// Escalates open ask `id` to the user. A default already kept (a late
 /// answer, or an earlier escalation) stays when `e.default` is `None`.
 /// False when it was not open.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn escalate_ask_on(
     conn: &Connection,
     id: i64,
@@ -648,7 +641,6 @@ pub(crate) fn escalate_ask_on(
 /// The user points S0 somewhere: escalated ask `id` is open again, marked
 /// pointed, its round restarted at `now` and its relay cleared until
 /// `set_ask_relay_on`. False when it was not escalated.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn point_ask_on(conn: &Connection, id: i64, reply: &AskReply, now: i64) -> Result<bool> {
     let (kind, text) = reply_cols(reply);
     let n = conn.execute(
@@ -661,7 +653,6 @@ pub(crate) fn point_ask_on(conn: &Connection, id: i64, reply: &AskReply, now: i6
 }
 
 /// Keeps `default` as ask `id`'s default, only when it has none.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn set_ask_default_on(conn: &Connection, id: i64, default: &str) -> Result<bool> {
     let n = conn.execute(
         "UPDATE asks SET default_answer = ?2 WHERE id = ?1 AND default_answer IS NULL",
@@ -672,7 +663,6 @@ pub(crate) fn set_ask_default_on(conn: &Connection, id: i64, default: &str) -> R
 
 /// Withdraws `slot`'s open and escalated asks, only those of `kinds` when
 /// given; returns their ids. Withdrawn asks keep no time of their own.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn withdraw_asks_on(
     conn: &Connection,
     slot: SlotId,
@@ -699,7 +689,6 @@ pub(crate) fn withdraw_asks_on(
 }
 
 /// Records the user's overrule of answered or settled ask `id`, once.
-#[allow(dead_code)] // TASK2-REMOVE
 pub(crate) fn overrule_ask_on(conn: &Connection, id: i64, text: &str, now: i64) -> Result<bool> {
     let n = conn.execute(
         "UPDATE asks SET overruled_at = ?2, overrule = ?3

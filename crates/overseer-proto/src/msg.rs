@@ -871,6 +871,9 @@ pub enum RelayKind {
     /// `... You now hold it.` for `target`. Dropped unsent when the slot no
     /// longer holds it.
     Lock { target: String },
+    /// A question to S0 or an answer about ask `ask` (#244), sent by
+    /// Overseer. It never counts toward a worker's one waiting message.
+    Ask { ask: i64 },
 }
 
 /// A message from one session (or Overseer, or you) to a slot's session.
@@ -3642,6 +3645,7 @@ mod tests {
             RelayKind::Lock {
                 target: "deploy:demo/api".into(),
             },
+            RelayKind::Ask { ask: 7 },
         ] {
             let relay = Relay {
                 id: 1,

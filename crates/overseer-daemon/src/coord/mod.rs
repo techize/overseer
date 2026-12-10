@@ -4,6 +4,7 @@
 //! Plans live in `plan`. Every change is announced with
 //! `Event::CoordChanged`.
 
+pub mod asks;
 pub mod passes;
 pub mod plan;
 pub mod start;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 
 use overseer_proto::msg::{
     slot_name, ActivityKind, ApprovalDecision, CoordView, Event, RelayKind, ReportKind, Response,
-    Sender, SlotId, SlotInfo, SlotState,
+    Sender, SlotCoord, SlotId, SlotInfo, SlotState,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -25,6 +26,8 @@ use crate::locks::table::queue_kind_on;
 use crate::locks::targets::segments;
 use crate::locks::{local_hhmm, LockService};
 use crate::manager::valid_id;
+use crate::session_logs::local_day_start;
+use crate::work::store::unix_now;
 
 use crate::outward::{parse_command, Outward, Planned};
 pub use passes::{Call, OutwardVerdict, NOT_APPROVED};
@@ -284,9 +287,15 @@ impl CoordService {
             status_asked: or_default("status requests", self.ledger.status_asked()),
             status_round: or_default("status round", self.ledger.status_round()),
             approvals: or_default("approvals", self.ledger.pending_approvals()),
-            asks: Vec::new(),
-            kickoffs: Vec::new(),
-            slots: Vec::new(),
+            asks: or_default("asks", self.ledger.asks_since(local_day_start(unix_now()))),
+            kickoffs: or_default("kickoffs", self.ledger.kickoffs()),
+            slots: (1..=6)
+                .map(|slot| SlotCoord {
+                    slot,
+                    last_decision: or_default("last decision", self.ledger.last_decision(slot)),
+                    idle_reason: None,
+                })
+                .collect(),
         }
     }
 
@@ -317,8 +326,10 @@ impl CoordService {
     /// A slot's session ended or was replaced: a status request it never
     /// answered goes, so the board does not show it against a session
     /// that is gone and a fresh session does not inherit it.
-    /// Its pending approval requests are dropped the same way.
-    pub fn session_ended(&self, slot: SlotId) {
+    /// Its pending approval requests are dropped the same way, and its asks
+    /// are withdrawn. When S0 ends, the asks it had open go to the user
+    /// (#244).
+    pub fn session_ended(&self, slot: SlotId, locks: &LockService) {
         let mut changed = match self.ledger.answer_status(slot) {
             Ok(answered) => answered.is_some(),
             Err(e) => {
@@ -330,6 +341,10 @@ impl CoordService {
         match self.ledger.drop_approvals(slot, now) {
             Ok(n) => changed |= n > 0,
             Err(e) => tracing::warn!("dropping {}'s approvals: {e:#}", slot_name(slot)),
+        }
+        match self.asks_on_session_end(slot, locks, now) {
+            Ok(c) => changed |= c,
+            Err(e) => tracing::warn!("closing {}'s asks: {e:#}", slot_name(slot)),
         }
         if changed {
             self.announce();
@@ -724,7 +739,7 @@ impl CoordService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use overseer_proto::{Relay, RelayKind, RelayState, Sender};
 

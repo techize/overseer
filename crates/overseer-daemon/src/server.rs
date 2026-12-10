@@ -378,7 +378,7 @@ pub async fn run_until(
     // daemon was down (Exited). An Empty slot may own items assigned ahead
     // of its start, so it keeps them.
     for slot in exited(&mgr.list()) {
-        session_over_rest(&coord, &store, slot, unix_now());
+        session_over_rest(&locks, &coord, &store, slot, unix_now());
     }
     let manager: Manager = Arc::new(Mutex::new(mgr));
     // Before the spooled hooks, so a new transcript among them is followed.
@@ -1078,8 +1078,14 @@ async fn check_session_logs(c: &LogCheck, slot: SlotId, ended: i64, worked_until
 /// The rest of a session's end, after its locks: the slot's items are
 /// released and a status request it never answered goes. Callers skip it
 /// once the daemon is stopping, so a session that outlives it keeps them.
-fn session_over_rest(coord: &CoordService, store: &Arc<WorkStore>, slot: SlotId, now: i64) {
-    coord.session_ended(slot);
+fn session_over_rest(
+    locks: &LockService,
+    coord: &CoordService,
+    store: &Arc<WorkStore>,
+    slot: SlotId,
+    now: i64,
+) {
+    coord.session_ended(slot, locks);
     store.release_slot(slot, now);
 }
 
@@ -1112,7 +1118,7 @@ fn session_over(
         return;
     }
     locks.on_session_ended(slot, now);
-    session_over_rest(coord, store, slot, now);
+    session_over_rest(locks, coord, store, slot, now);
 }
 
 /// Ends the locks, items and status request of each slot whose session
@@ -1146,7 +1152,7 @@ async fn watch_exits(
                 locks.reconcile_exits(&ended, unix_now());
                 if !locks.is_stopping() {
                     for slot in exited(&manager.lock().unwrap().list()) {
-                        session_over_rest(&coord, &store, slot, unix_now());
+                        session_over_rest(&locks, &coord, &store, slot, unix_now());
                     }
                 }
                 courier.poke();
@@ -2211,7 +2217,7 @@ fn handle_request(
                 valid_id(id) && matches!(m.list()[id as usize].state, SlotState::Running { .. });
             if !running {
                 locks.on_session_ended(id, unix_now());
-                ctx.coord.session_ended(id);
+                ctx.coord.session_ended(id, locks);
             }
             let started = m.start(id, label, &cwd, command, prompt);
             drop(m);

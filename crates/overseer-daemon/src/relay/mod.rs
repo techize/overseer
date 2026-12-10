@@ -94,6 +94,11 @@ pub fn send(
             ),
             _ => (None, None),
         };
+        // S0 answers a slot's open ask with answer_slot, so the answer is
+        // logged (#244).
+        if let Some(refusal) = crate::coord::asks::notify_refusal_on(conn, from, to)? {
+            return Ok(Err(refusal));
+        }
         match may_send(from, to, unanswered, waiting) {
             Ok(_) if !live => Ok(Err(format!("{} has no session to message.", slot_name(to)))),
             Ok(reply_to) => queue_relay_on(conn, &sender, to, text, reply_to, now).map(|_| Ok(())),
@@ -115,6 +120,30 @@ pub fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s0_notify_to_a_slot_with_an_open_ask_is_refused() {
+        let r = crate::coord::tests::rig();
+        let q = crate::coord::asks::AskQuestion {
+            question: "Which retry?".into(),
+            kind: overseer_proto::msg::AskKind::Next,
+            blocking: true,
+            item: None,
+        };
+        r.coord.ask_s0(3, &q, true, &r.locks, 10);
+        assert_eq!(
+            send(&r.locks, Some(0), 3, "Use backoff.", true, 20),
+            error("S3 has ask #1 open; answer it with answer_slot")
+        );
+        assert!(matches!(
+            send(&r.locks, None, 3, "Use backoff.", true, 20),
+            Response::Text { .. }
+        ));
+        assert!(matches!(
+            send(&r.locks, Some(0), 4, "Take DEMO-13 next.", true, 20),
+            Response::Text { .. }
+        ));
+    }
 
     #[test]
     fn jonathan_and_s0_always_pass_without_a_reply_to() {
