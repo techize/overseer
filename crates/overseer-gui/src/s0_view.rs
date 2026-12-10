@@ -8,8 +8,9 @@ use std::collections::HashSet;
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight, Window};
 use overseer_proto::{
-    age_text, slot_name, AnsweredBy, AskReply, AskState, CoordView, Kickoff, KickoffDecision,
-    KickoffState, LockView, Request, SlotId, SlotInfo, SlotState, StepState, STEP_NAMES,
+    age_text, slot_name, AnsweredBy, AskKind, AskReply, AskState, CoordView, Kickoff,
+    KickoffDecision, KickoffState, LockView, Request, SlotId, SlotInfo, SlotState, StepState,
+    STEP_NAMES,
 };
 
 use crate::app::{colors, OverseerApp};
@@ -37,6 +38,11 @@ pub struct EscalationRow {
     /// `S0's default: <text>` or `S0's default: none`.
     pub default: String,
     pub can_go_with_yours: bool,
+    /// Not for a scope change: S0 cannot answer one, so a pointer to S0
+    /// has nowhere to go.
+    pub can_point: bool,
+    /// An idle pickup: "Leave idle" answers it with nothing typed in.
+    pub can_leave_idle: bool,
 }
 
 /// The escalated asks oldest first, leaving out those answered here
@@ -65,6 +71,8 @@ pub fn escalation_rows(view: &CoordView, sent: &HashSet<i64>, now: i64) -> Vec<E
                 checked: a.checked.clone(),
                 default: format!("S0's default: {}", default.unwrap_or("none")),
                 can_go_with_yours: default.is_some(),
+                can_point: a.kind != AskKind::Scope,
+                can_leave_idle: a.kind == AskKind::Idle,
             }
         })
         .collect()
@@ -299,6 +307,17 @@ pub fn overrule(id: i64, text: &str) -> Result<Request, String> {
     })
 }
 
+/// Leave idle: the empty answer to an idle pickup, so nothing is typed
+/// into the slot and it is not picked up again until it next stops.
+pub fn leave_idle(id: i64) -> Request {
+    answer_ask(
+        id,
+        AskReply::Answer {
+            text: String::new(),
+        },
+    )
+}
+
 /// The request that answers `slot`'s kickoff card.
 pub fn decide_kickoff(slot: SlotId, d: KickoffDecision) -> Request {
     Request::DecideKickoff { slot, decision: d }
@@ -322,6 +341,8 @@ pub struct S0Box {
     pub field: TextField,
     /// A reply that is a pointer: "S0 should look here".
     pub pointer: bool,
+    /// Whether the pointer toggle is offered (not for a scope ask).
+    pub can_point: bool,
     pub error: Option<String>,
 }
 
@@ -341,6 +362,7 @@ impl S0Box {
             to,
             field: TextField::new(""),
             pointer: false,
+            can_point: true,
             error: None,
         }
     }
@@ -375,7 +397,9 @@ impl S0Box {
         match self.to {
             BoxFor::Overrule(id) => overrule(id, &text),
             _ if text.is_empty() => Err("the text is empty".into()),
-            BoxFor::Reply(id) if self.pointer => Ok(answer_ask(id, AskReply::Pointer { text })),
+            BoxFor::Reply(id) if self.pointer && self.can_point => {
+                Ok(answer_ask(id, AskReply::Pointer { text }))
+            }
             BoxFor::Reply(id) => Ok(answer_ask(id, AskReply::Answer { text })),
             BoxFor::Steer(slot) => Ok(decide_kickoff(slot, KickoffDecision::Steer { text })),
         }
@@ -456,12 +480,17 @@ fn heading(who: String, number: String, age: String, title: String) -> gpui::Div
 impl OverseerApp {
     /// Sends an answer to escalated ask `id` and hides its row.
     pub(crate) fn s0_answer(&mut self, id: i64, reply: AskReply, cx: &mut Context<Self>) {
+        self.s0_send_reply(id, answer_ask(id, reply), cx);
+    }
+
+    /// Sends `req`, an answer to escalated ask `id`, and hides its row.
+    fn s0_send_reply(&mut self, id: i64, req: Request, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
         self.status = None;
         self.asks_sent.insert(id);
-        self.send(answer_ask(id, reply), cx);
+        self.send(req, cx);
         cx.notify();
     }
 
@@ -539,6 +568,7 @@ impl OverseerApp {
         let b = self.s0_box.as_ref().filter(|b| b.to == to)?;
         let focused = self.s0_focus.clone();
         let pointer = b.pointer;
+        let can_point = b.can_point;
         let hint = match to {
             BoxFor::Reply(_) => "Your answer. Enter sends, Esc cancels",
             BoxFor::Overrule(_) => "What S0 should have said. Enter sends, Esc cancels",
@@ -579,7 +609,7 @@ impl OverseerApp {
                         .child(button(("s0-cancel", 0), "Cancel", colors::MUTED).on_click(
                             cx.listener(|this, _, window, cx| this.close_s0_box(window, cx)),
                         ))
-                        .children(matches!(to, BoxFor::Reply(_)).then(|| {
+                        .children((matches!(to, BoxFor::Reply(_)) && can_point).then(|| {
                             button(
                                 ("s0-pointer", 0),
                                 if pointer {
@@ -616,15 +646,30 @@ impl OverseerApp {
             .enumerate()
             .map(|(n, r)| {
                 let id = r.id;
+                let can_point = r.can_point;
                 let title = match &r.item {
                     Some(item) => format!("{item}: {}", one_line(&r.need, 160)),
                     None => one_line(&r.need, 160),
                 };
                 let mut buttons = div().flex().gap_1().child(
                     button(("s0-reply", n), "Reply", colors::ACCENT).on_click(cx.listener(
-                        move |this, _, window, cx| this.open_s0_box(BoxFor::Reply(id), window, cx),
+                        move |this, _, window, cx| {
+                            this.open_s0_box(BoxFor::Reply(id), window, cx);
+                            if let Some(b) = this.s0_box.as_mut() {
+                                b.can_point = can_point;
+                            }
+                        },
                     )),
                 );
+                if r.can_leave_idle {
+                    buttons = buttons.child(
+                        button(("s0-leave-idle", n), "Leave idle", colors::TEXT_DIM).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.s0_send_reply(id, leave_idle(id), cx)
+                            }),
+                        ),
+                    );
+                }
                 buttons = if r.can_go_with_yours {
                     buttons.child(
                         button(("s0-yours", n), "Go with yours", colors::TEXT_DIM).on_click(
@@ -922,6 +967,9 @@ mod tests {
         assert_eq!(rows[0].id, 2, "oldest first");
         assert_eq!(rows[0].default, "S0's default: none");
         assert!(!rows[0].can_go_with_yours);
+        // A scope change is the user's alone: no pointer to S0.
+        assert!(!rows[0].can_point && !rows[0].can_leave_idle);
+        assert!(rows[1].can_point && !rows[1].can_leave_idle);
         let r = &rows[1];
         assert_eq!(r.who, "S3");
         assert_eq!(r.number, "ask #1");
@@ -932,6 +980,27 @@ mod tests {
         assert!(r.can_go_with_yours);
         let sent: HashSet<i64> = [2].into();
         assert_eq!(escalation_rows(&v, &sent, 600).len(), 1);
+        v.asks = vec![Ask {
+            kind: AskKind::Idle,
+            blocking: false,
+            by_daemon: true,
+            ..ask(4, 3, AskState::Escalated)
+        }];
+        let rows = escalation_rows(&v, &HashSet::new(), 600);
+        assert!(rows[0].can_leave_idle && rows[0].can_point);
+    }
+
+    #[test]
+    fn leave_idle_sends_an_empty_answer() {
+        assert_eq!(
+            leave_idle(4),
+            Request::AnswerAsk {
+                id: 4,
+                reply: AskReply::Answer {
+                    text: String::new()
+                }
+            }
+        );
     }
 
     #[test]
@@ -1166,6 +1235,18 @@ mod tests {
                 }
             ))
         );
+        // A box for a scope ask has no pointer; its text is an answer.
+        b.can_point = false;
+        assert_eq!(
+            b.request(),
+            Ok(answer_ask(
+                7,
+                AskReply::Answer {
+                    text: "Use backoff.".into()
+                }
+            ))
+        );
+        b.can_point = true;
         let mut s = S0Box::new(BoxFor::Steer(3));
         s.insert("Smaller.");
         assert_eq!(

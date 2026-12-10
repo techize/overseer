@@ -499,6 +499,11 @@ impl CoordService {
         now: i64,
     ) -> Response {
         let reply = match reply {
+            // Empty is "leave it idle", for an idle pickup only (checked
+            // below, once the ask is read).
+            AskReply::Answer { text } if text.trim().is_empty() => AskReply::Answer {
+                text: String::new(),
+            },
             AskReply::Answer { text } => match clean_text_up_to(text, "answer", MAX_TEXT) {
                 Ok(text) => AskReply::Answer { text },
                 Err(message) => return error(message),
@@ -534,6 +539,25 @@ impl CoordService {
                     }
                     relay_on(conn, a.slot, id, &go_with_yours_relay(id, default), now)?;
                 }
+                AskReply::Answer { text } if text.is_empty() && a.kind != AskKind::Idle => {
+                    return Ok(Err("the answer is empty".into()));
+                }
+                // Leave idle: settled, nothing typed in, so the slot starts
+                // no turn and is not picked up again until it next stops.
+                AskReply::Answer { text } if text.is_empty() => {
+                    if !answer_ask_on(
+                        conn,
+                        id,
+                        "",
+                        "the user",
+                        AnsweredBy::User,
+                        AskState::Settled,
+                        Some(&reply),
+                        now,
+                    )? {
+                        return Ok(Err(format!("ask #{id} is not waiting")));
+                    }
+                }
                 AskReply::Answer { text } => {
                     if !answer_ask_on(
                         conn,
@@ -551,6 +575,11 @@ impl CoordService {
                     if s0_live {
                         relay_on(conn, 0, id, &fyi_relay(a.slot, id, text), now)?;
                     }
+                }
+                AskReply::Pointer { .. } if a.kind == AskKind::Scope => {
+                    return Ok(Err(format!(
+                        "ask #{id} is a scope change, which S0 cannot answer; answer it yourself"
+                    )));
                 }
                 AskReply::Pointer { text } => {
                     if !s0_live {
@@ -1198,6 +1227,60 @@ mod tests {
             refusal(r.coord.answer_slot(Some(0), 2, " ", "", &r.locks, 40)),
             "the answer is empty"
         );
+    }
+
+    #[test]
+    fn the_user_can_leave_an_idle_slot_idle() {
+        let r = rig();
+        let new = NewAsk {
+            slot: 3,
+            item: None,
+            kind: AskKind::Idle,
+            question: "S3 ended its turn and has been idle 1m.",
+            blocking: false,
+            by_daemon: true,
+        };
+        // S0 is down: the pickup goes straight to the user.
+        let id = r.coord.file_ask(&new, false, &r.locks, 5).unwrap();
+        assert_eq!(
+            r.ledger.ask(id).unwrap().unwrap().state,
+            AskState::Escalated
+        );
+        let before = pending(&r, 3).len();
+        let leave = AskReply::Answer { text: " ".into() };
+        assert_eq!(
+            r.coord.answer_ask(id, &leave, false, &r.locks, 20),
+            Response::Ok
+        );
+        // Nothing is typed into the slot, so it starts no turn.
+        assert_eq!(pending(&r, 3).len(), before);
+        let a = r.ledger.ask(id).unwrap().unwrap();
+        assert_eq!(
+            (a.state, a.answered_by, a.answer.as_deref()),
+            (AskState::Settled, Some(AnsweredBy::User), Some(""))
+        );
+        // Any other escalated ask still needs words.
+        ask(&r, AskKind::Next, true, false);
+        assert_eq!(
+            refusal(r.coord.answer_ask(2, &leave, false, &r.locks, 30)),
+            "the answer is empty"
+        );
+    }
+
+    #[test]
+    fn a_scope_ask_takes_no_pointer() {
+        let r = rig();
+        ask(&r, AskKind::Scope, true, true);
+        r.coord
+            .escalate(Some(0), 1, &escalation(None), &r.locks, 20);
+        let pointer = AskReply::Pointer {
+            text: "the 2pm call notes".into(),
+        };
+        assert_eq!(
+            refusal(r.coord.answer_ask(1, &pointer, true, &r.locks, 30)),
+            "ask #1 is a scope change, which S0 cannot answer; answer it yourself"
+        );
+        assert_eq!(r.ledger.ask(1).unwrap().unwrap().state, AskState::Escalated);
     }
 
     /// Marks every pending relay to `to` delivered at `at`.
