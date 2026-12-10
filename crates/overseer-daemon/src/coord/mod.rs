@@ -360,10 +360,15 @@ impl CoordService {
             last_stop: memo.as_ref().map(|m| m.at),
             picked_stop: memo.as_ref().filter(|m| m.picked).map(|m| m.at),
             pending_relays: lock_view.pending_for(slot),
+            // Its own blocking ask, or the context ask its kickoff waits
+            // on at step 2: either way it waits on S0.
             blocking_ask: asks
                 .iter()
                 .filter(mine)
-                .find(|a| !a.by_daemon && a.blocking && a.state == AskState::Open)
+                .find(|a| {
+                    a.state == AskState::Open
+                        && ((!a.by_daemon && a.blocking) || a.kind == AskKind::Context)
+                })
                 .map(|a| (a.id, a.at)),
             idle_ask: asks
                 .iter()

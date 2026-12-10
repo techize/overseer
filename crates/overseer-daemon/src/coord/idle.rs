@@ -455,6 +455,35 @@ mod tests {
     }
 
     #[test]
+    fn an_open_context_ask_is_waiting_on_s0() {
+        let r = rig();
+        let new = crate::ledger::NewAsk {
+            slot: 3,
+            item: Some("DEMO-12"),
+            kind: AskKind::Context,
+            question: "Gather outside context for DEMO-12.",
+            blocking: false,
+            by_daemon: true,
+        };
+        let id = r.coord.file_ask(&new, true, &r.locks, 90).unwrap();
+        stop(&r, 3, "Waiting for context.", 100);
+        let slots = [slot(0, 100), slot(3, 100)];
+        r.coord.tick(&slots, &r.locks, &work(), 200);
+        let asks = r.ledger.live_asks().unwrap();
+        assert_eq!(asks.len(), 1, "no idle pickup: {asks:?}");
+        assert_eq!(asks[0].id, id);
+        let reason = r
+            .coord
+            .view()
+            .slots
+            .into_iter()
+            .find(|s| s.slot == 3)
+            .unwrap()
+            .idle_reason;
+        assert_eq!(reason.as_deref(), Some("waiting on S0 (ask #1, 1m)"));
+    }
+
+    #[test]
     fn view_carries_the_idle_reason() {
         let r = rig();
         stop(&r, 3, "Tests pass.", 100);
