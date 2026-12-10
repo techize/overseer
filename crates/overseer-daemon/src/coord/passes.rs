@@ -149,11 +149,18 @@ impl CoordService {
     }
 
     /// The `PermissionRequest` answer: true only when every outward command
-    /// in `call` has a pass armed for `slot` in the last minute.
+    /// in `call` has a pass armed for `slot` in the last minute, and a Bash
+    /// line holds nothing else but plain `cd`s. The allow covers the whole
+    /// line, so anything more is left to the user's prompt.
     pub fn answer_permission(&self, slot: SlotId, call: &Call, now: i64) -> bool {
         let Some((tool, wanted)) = self.outward_parts(slot, call) else {
             return false;
         };
+        if let Call::Bash { command, cwd } = call {
+            if !self.outward().only_outward_and_cd(command, cwd) {
+                return false;
+            }
+        }
         match self.ledger.armed_passes(slot, &tool, now) {
             Ok(armed) => pick(&wanted, &armed, |w, p| Self::fits(call, w, p)).is_some(),
             Err(e) => {
@@ -347,6 +354,30 @@ mod tests {
         assert!(r
             .coord
             .answer_permission(3, &bash("cd demo-api && bb pr create --title t"), 111));
+    }
+
+    #[test]
+    fn the_prompt_is_answered_only_for_the_approved_commands_and_cd() {
+        let r = rig();
+        approve(&r, "Fixed.", &[COMMENT], 100);
+        let cmd = filled(&r);
+        assert_eq!(
+            r.coord.check_outward(3, &bash(&cmd), Some("t1"), 110),
+            OutwardVerdict::Armed
+        );
+        assert!(r.coord.answer_permission(3, &bash(&cmd), 111));
+        assert!(r
+            .coord
+            .answer_permission(3, &bash(&format!("cd demo-api && {cmd}")), 111));
+        for line in [
+            format!("{cmd} && aws s3 rm s3://demo-bucket/x --profile demo"),
+            format!("aws s3 ls; {cmd}"),
+            format!("{cmd} | tee out.txt"),
+            format!("cd $(mktemp -d) && {cmd}"),
+            format!("cd demo-api extra && {cmd}"),
+        ] {
+            assert!(!r.coord.answer_permission(3, &bash(&line), 111), "{line}");
+        }
     }
 
     #[test]

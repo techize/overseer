@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use overseer_proto::msg::{slot_name, SlotId};
 use serde_json::Value;
 
-use crate::locks::targets::segments;
+use crate::locks::targets::{segments, write_segments, Segment};
 
 /// The outward actions a fresh config lists.
 pub const DEFAULT_OUTWARD: [&str; 13] = [
@@ -116,6 +116,12 @@ fn glob_matches(glob: &str, name: &str) -> bool {
     g[gi..].iter().all(|&c| c == '*')
 }
 
+/// True for `cd <dir>` with a literal folder: no expansion that could run
+/// something.
+fn plain_cd(words: &[String]) -> bool {
+    matches!(words, [cd, dir] if cd == "cd" && !dir.contains(['$', '`']))
+}
+
 /// The configured outward actions, parsed.
 #[derive(Debug, Clone, Default)]
 pub struct Outward {
@@ -151,13 +157,28 @@ impl Outward {
         }
         segments(command, cwd)
             .into_iter()
-            .filter(|seg| {
-                let text = seg.text.trim();
-                let words = seg.words.join(" ");
-                self.patterns.iter().any(|p| p.bash_matches(text, &words))
-            })
+            .filter(|seg| self.segment_hits(seg))
             .map(|seg| seg.text.trim().to_string())
             .collect()
+    }
+
+    /// True when the segment `seg` of a Bash line is an outward action.
+    fn segment_hits(&self, seg: &Segment) -> bool {
+        let text = seg.text.trim();
+        let words = seg.words.join(" ");
+        self.patterns.iter().any(|p| p.bash_matches(text, &words))
+    }
+
+    /// True when the Bash line `command` has an outward action and every
+    /// command in it is one or a plain `cd <dir>`, none with a redirection. Only such a
+    /// line may skip the user's own permission prompt: anything else in it
+    /// would ride along unasked.
+    pub fn only_outward_and_cd(&self, command: &str, cwd: &Path) -> bool {
+        let segs = write_segments(command, cwd);
+        segs.iter().any(|seg| self.segment_hits(seg))
+            && segs.iter().all(|seg| {
+                seg.redirects.is_empty() && (plain_cd(&seg.words) || self.segment_hits(seg))
+            })
     }
 
     /// True when the tool `tool` (an MCP tool name) is an outward action.
@@ -345,6 +366,22 @@ mod tests {
             defaults().bash_hits("cd demo-api && bb pr create --title t", &cwd()),
             ["bb pr create --title t"]
         );
+    }
+
+    #[test]
+    fn only_outward_and_cd_allows_nothing_else() {
+        let o = defaults();
+        assert!(o.only_outward_and_cd("bb pr merge 4", &cwd()));
+        assert!(o.only_outward_and_cd("cd demo-api && bb pr merge 4", &cwd()));
+        for line in [
+            "bb pr merge 4 && rm -rf demo",
+            "bb pr merge 4 > out.txt",
+            "cd demo-api",
+            "cd `pwd` && bb pr merge 4",
+            "",
+        ] {
+            assert!(!o.only_outward_and_cd(line, &cwd()), "{line}");
+        }
     }
 
     #[test]
