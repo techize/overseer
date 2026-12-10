@@ -428,6 +428,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cat_of_the_text_file_is_one_command() {
+        let planned = parse_command(
+            r#"acli jira workitem comment create --key DEMO-12 --body "$(cat {text_file})""#,
+        )
+        .unwrap();
+        let Planned::Bash { command } = planned.fill(
+            Path::new("/h/Application Support/Overseer/approvals/7.txt"),
+            "Fixed.",
+        ) else {
+            panic!("bash");
+        };
+        assert_eq!(segments(&command, &cwd()).len(), 1);
+        assert_eq!(defaults().bash_hits(&command, &cwd()), [command.as_str()]);
+    }
+
+    #[test]
     fn fill_puts_the_text_into_a_tool_input() {
         let planned = parse_command(
             r#"mcp__x__slack_send_message {"channel_id":"C1","message":"{text_file}"}"#,

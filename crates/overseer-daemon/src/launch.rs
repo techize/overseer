@@ -53,6 +53,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0xa42447895b9553b8, // before the doing/next report named the `text` field (#148)
     0x1ae8217e8ade3aae, // before workers were told not to use SendMessage (#220)
     0x6dba49324799623a, // before workers asked for approval through the board (#224)
+    0x32145655420ff331, // before outward actions (#242)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -1931,7 +1932,27 @@ mod tests {
             WORKER_ROLE.trim_end()
         );
         assert!(!roles.join("worker.md.new").exists());
-        assert!(WORKER_ROLE.contains("call `request_approval` with a short title"));
+        assert!(WORKER_ROLE.contains("call `request_approval` with a short `title`"));
+    }
+
+    const BEFORE_OUTWARD_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-outward/worker.md");
+
+    #[test]
+    fn a_worker_role_from_before_outward_is_upgraded() {
+        assert!(PREVIOUS_WORKER.contains(&text_hash(BEFORE_OUTWARD_WORKER)));
+        let dir = temp("beforeoutward");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_OUTWARD_WORKER).unwrap();
+        let path = ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap().trim_end(),
+            WORKER_ROLE.trim_end()
+        );
+        assert!(!roles.join("worker.md.new").exists());
+        assert!(WORKER_ROLE.contains("the exact `commands` you will run with `{text_file}`"));
+        assert!(WORKER_ROLE.contains("Never ask in the terminal for an outward action."));
     }
 
     #[test]
@@ -2162,7 +2183,7 @@ mod tests {
             "{off}"
         );
         assert!(
-            off.ends_with("Do not also ask in the terminal.\n"),
+            off.ends_with("put it on the board with `request_approval`.\n"),
             "{off:?}"
         );
         assert!(!off.contains("\n\n\n"), "{off:?}");
