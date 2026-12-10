@@ -229,6 +229,10 @@ pub struct HookEvent {
     /// The question or permission prompt this event carries, if any.
     #[serde(default)]
     pub prompt: Option<PromptInfo>,
+    /// On a main-session `Stop`: the first lines of what the turn said
+    /// last, for S0's idle pickup (#244).
+    #[serde(default)]
+    pub last_words: Option<String>,
 }
 
 /// What a session is asking you, as the hook saw it.
@@ -638,6 +642,26 @@ pub struct ItemDetail {
     /// Why the fetch failed, when it did.
     #[serde(default)]
     pub error: Option<String>,
+    /// Who the ticket is assigned to in Jira, by display name.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// The tickets Jira links this one to.
+    #[serde(default)]
+    pub links: Vec<ItemLink>,
+}
+
+/// A ticket another links to, as the detail view shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemLink {
+    pub key: String,
+    /// How this ticket relates to it, from this ticket's side: `blocks`,
+    /// `is duplicated by`.
+    pub relation: String,
+    pub status: String,
+    /// It is being worked on: in progress or review in Jira, or owned by a
+    /// slot.
+    #[serde(default)]
+    pub in_flight: bool,
 }
 
 /// An open pull request.
@@ -871,6 +895,13 @@ pub enum RelayKind {
     /// `... You now hold it.` for `target`. Dropped unsent when the slot no
     /// longer holds it.
     Lock { target: String },
+    /// A question to S0 or an answer about ask `ask` (#244), sent by
+    /// Overseer. It never counts toward a worker's one waiting message.
+    Ask { ask: i64 },
+    /// A kind this build does not know, from a newer daemon. Treated as a
+    /// note.
+    #[serde(other)]
+    Other,
 }
 
 /// A message from one session (or Overseer, or you) to a slot's session.
@@ -1315,10 +1346,15 @@ pub enum Request {
     },
     /// The user asks every running slot (S1 to S6) for a short status.
     RequestStatusAll,
-    /// A slot reports its progress.
+    /// A slot reports its progress, and with `step` and `step_state` where
+    /// its kickoff is (#244).
     ReportProgress {
         slot: SlotId,
         text: String,
+        #[serde(default)]
+        step: Option<u8>,
+        #[serde(default)]
+        step_state: Option<StepState>,
     },
     /// S0 sets the board summary.
     SetBoardSummary {
@@ -1349,6 +1385,78 @@ pub enum Request {
     DecideApproval {
         id: i64,
         decision: ApprovalDecision,
+    },
+    /// A slot asks S0 (#244). Answered with `Response::Text`.
+    AskS0 {
+        slot: SlotId,
+        question: String,
+        kind: AskKind,
+        #[serde(default)]
+        blocking: bool,
+        /// The ticket or bead it is about.
+        #[serde(default)]
+        item: Option<String>,
+    },
+    /// S0 answers ask `ask`; `from` is the calling slot.
+    AnswerSlot {
+        #[serde(default)]
+        from: Option<SlotId>,
+        ask: i64,
+        answer: String,
+        /// Where the answer came from, in one line.
+        #[serde(default)]
+        source: String,
+    },
+    /// S0 sends ask `ask` to the user as one item.
+    EscalateToUser {
+        #[serde(default)]
+        from: Option<SlotId>,
+        ask: i64,
+        need: String,
+        #[serde(default)]
+        checked: Vec<String>,
+        #[serde(default)]
+        default: Option<String>,
+    },
+    /// The user answers escalated ask `id`.
+    AnswerAsk {
+        id: i64,
+        reply: AskReply,
+    },
+    /// The user overrules S0's answer to ask `id`.
+    OverruleAsk {
+        id: i64,
+        text: String,
+    },
+    /// A slot puts its kickoff on the board for the user's go (#244), with
+    /// up to 3 In Progress move commands for a ticket.
+    RequestGo {
+        slot: SlotId,
+        plan: String,
+        #[serde(default)]
+        checks: Vec<DoneCheck>,
+        #[serde(default)]
+        approvals: Vec<ExpectedApproval>,
+        #[serde(default)]
+        targets: Vec<String>,
+        #[serde(default)]
+        split: Option<String>,
+        #[serde(default)]
+        move_commands: Vec<String>,
+        #[serde(default)]
+        move_comment: String,
+    },
+    /// The user's answer to `slot`'s kickoff card.
+    DecideKickoff {
+        slot: SlotId,
+        decision: KickoffDecision,
+    },
+    /// S0 (`from` 0) or the user (`from` none) cancels `slot`'s kickoff:
+    /// its card, its move approval and any passes go.
+    CancelKickoff {
+        #[serde(default)]
+        from: Option<SlotId>,
+        slot: SlotId,
     },
     /// Ask the daemon which build it runs.
     DaemonInfo,
@@ -1548,6 +1656,16 @@ pub struct CoordView {
     /// Drafts waiting for the user's approval, oldest first.
     #[serde(default)]
     pub approvals: Vec<Approval>,
+    /// Every open and escalated ask, and today's answered and settled ones
+    /// (#244).
+    #[serde(default)]
+    pub asks: Vec<Ask>,
+    /// One per slot with a kickoff.
+    #[serde(default)]
+    pub kickoffs: Vec<Kickoff>,
+    /// Per-slot coordinator data.
+    #[serde(default)]
+    pub slots: Vec<SlotCoord>,
 }
 
 /// A slot's draft waiting for the user's approval.
@@ -1582,6 +1700,262 @@ pub enum ApprovalDecision {
         text: String,
     },
     Skip,
+}
+
+/// What a slot asks S0 about (#244). `Idle` asks are filed by the daemon
+/// for a slot that ended its turn and stayed idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskKind {
+    Next,
+    Approach,
+    Context,
+    Ownership,
+    Scope,
+    Idle,
+    #[serde(other)]
+    Other,
+}
+
+/// Where an ask is. `Answered`: S0 answered and the slot has it.
+/// `Settled`: the user answered, directly or through S0 after a pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskState {
+    Open,
+    Answered,
+    Escalated,
+    Settled,
+    Withdrawn,
+    #[serde(other)]
+    Other,
+}
+
+/// Who gave an ask its answer: S0, the user, or S0's default accepted by
+/// the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    S0,
+    User,
+    Default,
+    #[serde(other)]
+    Other,
+}
+
+/// Why an ask reached the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalatedWhy {
+    /// S0 escalated it.
+    S0,
+    Scope,
+    /// S0 was not running.
+    NoS0,
+    /// S0 did not answer in time.
+    Timeout,
+    /// A slot picked up idle too often with no progress.
+    OffTrack,
+    #[serde(other)]
+    Other,
+}
+
+/// The user's answer to a kickoff card (#244).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum KickoffDecision {
+    /// Go, and approve the In Progress move.
+    Go,
+    /// Go, but leave the ticket in To Do: the move is skipped.
+    GoKeepStage,
+    /// No go: the text goes to the slot, which reworks the plan.
+    Steer { text: String },
+    /// Go, with the move's comment edited.
+    EditComment { text: String },
+}
+
+/// The user's answer to an escalated ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum AskReply {
+    /// The text goes to the slot as the answer.
+    Answer { text: String },
+    /// The text goes to S0, which must then answer.
+    Pointer { text: String },
+    /// S0's default goes to the slot.
+    GoWithYours,
+}
+
+/// A slot's question to S0 and everything that happened to it (#244).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ask {
+    pub id: i64,
+    pub slot: SlotId,
+    /// The ticket or bead it is about.
+    #[serde(default)]
+    pub item: Option<String>,
+    pub kind: AskKind,
+    pub question: String,
+    #[serde(default)]
+    pub blocking: bool,
+    /// Filed by the daemon for the slot (context and idle asks).
+    #[serde(default)]
+    pub by_daemon: bool,
+    pub state: AskState,
+    /// When it was asked (unix seconds).
+    pub at: i64,
+    /// When its current relay to S0 was typed in.
+    #[serde(default)]
+    pub delivered_at: Option<i64>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub answered_at: Option<i64>,
+    #[serde(default)]
+    pub answered_by: Option<AnsweredBy>,
+    /// The user item: what the slot needs, in one line.
+    #[serde(default)]
+    pub need: Option<String>,
+    /// The user item: what S0 looked at and found, up to 5 lines.
+    #[serde(default)]
+    pub checked: Vec<String>,
+    /// The user item: what S0 would do.
+    #[serde(default)]
+    pub default_answer: Option<String>,
+    #[serde(default)]
+    pub escalated_at: Option<i64>,
+    #[serde(default)]
+    pub escalated_why: Option<EscalatedWhy>,
+    /// The user pointed S0 somewhere; S0 may not escalate it again.
+    #[serde(default)]
+    pub pointed: bool,
+    #[serde(default)]
+    pub reply: Option<AskReply>,
+    #[serde(default)]
+    pub overruled_at: Option<i64>,
+    #[serde(default)]
+    pub overrule: Option<String>,
+    /// When the current round with S0 began: the ask, or the user's latest
+    /// pointer. The deadline counts from it.
+    #[serde(default)]
+    pub round_at: i64,
+}
+
+/// The kickoff steps by name (#244), step 1 first.
+pub const STEP_NAMES: [&str; 10] = [
+    "ownership",
+    "context",
+    "prep",
+    "done checks",
+    "outward actions",
+    "targets",
+    "scope",
+    "go",
+    "in progress",
+    "worktree",
+];
+
+/// A kickoff step's state, as the slot reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    Doing,
+    Done,
+    Skipped,
+    Blocked,
+    #[serde(other)]
+    Other,
+}
+
+/// Where a slot's kickoff is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KickoffState {
+    Running,
+    WaitingGo,
+    Go,
+    Steered,
+    Done,
+    #[serde(other)]
+    Other,
+}
+
+/// One acceptance criterion as a check the slot runs itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneCheck {
+    /// The exact command.
+    pub command: String,
+    /// What passing looks like.
+    pub passes: String,
+    /// The criterion it covers.
+    pub criterion: String,
+}
+
+/// An outward action the slot expects to ask approval for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedApproval {
+    pub what: String,
+    pub target: String,
+    #[serde(default)]
+    pub notify: String,
+}
+
+/// A slot's kickoff: the 10 steps before work on the fix starts (#244).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kickoff {
+    pub slot: SlotId,
+    /// The ticket or bead the kickoff is keyed on.
+    pub item: String,
+    /// Every item of the plan entry, `item` first.
+    #[serde(default)]
+    pub items: Vec<String>,
+    #[serde(default)]
+    pub bead: bool,
+    /// The current step, 1 to 10.
+    pub step: u8,
+    pub step_state: StepState,
+    pub step_since: i64,
+    pub state: KickoffState,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<DoneCheck>,
+    #[serde(default)]
+    pub approvals: Vec<ExpectedApproval>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub split: Option<String>,
+    /// The In Progress move, an approval of kind `kickoff`.
+    #[serde(default)]
+    pub move_approval: Option<Approval>,
+    /// The context ask filed when the kickoff started.
+    #[serde(default)]
+    pub context_ask: Option<i64>,
+    /// The branch made on Go.
+    pub branch: String,
+    #[serde(default)]
+    pub repo: Option<PathBuf>,
+    /// The slot's worktree.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    pub started_at: i64,
+    #[serde(default)]
+    pub decided_at: Option<i64>,
+}
+
+/// What the board keeps per slot for the coordinator's side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotCoord {
+    pub slot: SlotId,
+    /// The newest answered or settled ask, for "S0's last decision".
+    #[serde(default)]
+    pub last_decision: Option<i64>,
+    /// Why the slot is idle, in one line.
+    #[serde(default)]
+    pub idle_reason: Option<String>,
 }
 
 impl CoordView {
@@ -1903,6 +2277,10 @@ pub enum AttentionKind {
     PrQuiet,
     /// A slot's branch is many commits behind the remote's main branch.
     BehindMain,
+    /// An ask S0 could not settle, or that reached you without it (#244).
+    S0Ask,
+    /// A kickoff card waiting for your go (#244).
+    Kickoff,
     /// A kind this build does not know, so a newer daemon cannot break an
     /// older client. Clients leave these out of what they show.
     #[serde(other)]
@@ -2291,6 +2669,29 @@ mod tests {
     }
 
     #[test]
+    fn older_clients_read_the_new_kinds_as_other() {
+        // The kinds as a client from before #244 knew them.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Before {
+            NeedsYou,
+            #[serde(other)]
+            Other,
+        }
+        for (kind, name) in [
+            (AttentionKind::S0Ask, "\"s0_ask\""),
+            (AttentionKind::Kickoff, "\"kickoff\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), name);
+            assert_eq!(serde_json::from_str::<Before>(name).unwrap(), Before::Other);
+        }
+        assert_eq!(
+            serde_json::from_str::<Before>("\"needs_you\"").unwrap(),
+            Before::NeedsYou
+        );
+    }
+
+    #[test]
     fn unknown_span_kind_reads_as_other() {
         let sp: Span =
             serde_json::from_str(r#"{"from":1,"to":2,"kind":"from_the_future"}"#).unwrap();
@@ -2565,7 +2966,123 @@ mod tests {
                 notify: String::new(),
                 commands: vec![],
             }],
+            asks: vec![],
+            kickoffs: vec![],
+            slots: vec![],
         }
+    }
+
+    fn demo_ask() -> Ask {
+        Ask {
+            id: 7,
+            slot: 3,
+            item: Some("DEMO-12".into()),
+            kind: AskKind::Approach,
+            question: "Which retry?".into(),
+            blocking: true,
+            by_daemon: false,
+            state: AskState::Open,
+            at: 100,
+            delivered_at: Some(110),
+            answer: None,
+            source: None,
+            answered_at: None,
+            answered_by: None,
+            need: Some("A retry policy".into()),
+            checked: vec!["ticket description".into()],
+            default_answer: Some("Use backoff.".into()),
+            escalated_at: Some(700),
+            escalated_why: Some(EscalatedWhy::Timeout),
+            pointed: true,
+            reply: Some(AskReply::Pointer {
+                text: "the 2pm call notes".into(),
+            }),
+            overruled_at: None,
+            overrule: None,
+            round_at: 800,
+        }
+    }
+
+    fn demo_kickoff() -> Kickoff {
+        Kickoff {
+            slot: 3,
+            item: "DEMO-12".into(),
+            items: vec!["DEMO-12".into()],
+            bead: false,
+            step: 3,
+            step_state: StepState::Doing,
+            step_since: 200,
+            state: KickoffState::Running,
+            plan: Some("Add backoff".into()),
+            checks: vec![DoneCheck {
+                command: "cargo test retry".into(),
+                passes: "all pass".into(),
+                criterion: "criterion 1".into(),
+            }],
+            approvals: vec![ExpectedApproval {
+                what: "PR into main".into(),
+                target: "demo-api".into(),
+                notify: "team default".into(),
+            }],
+            targets: vec!["repo:demo-api:main".into()],
+            split: None,
+            move_approval: None,
+            context_ask: Some(8),
+            branch: "demo-12-fix-timeout".into(),
+            repo: Some(PathBuf::from("/r/demo-api")),
+            path: Some(PathBuf::from("/w/demo-api-demo-12-fix-timeout")),
+            started_at: 150,
+            decided_at: None,
+        }
+    }
+
+    #[test]
+    fn coord_view_without_asks_still_parses() {
+        let mut v = serde_json::to_value(coord()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        for k in ["asks", "kickoffs", "slots"] {
+            assert!(obj.remove(k).is_some(), "{k}");
+        }
+        let c: CoordView = serde_json::from_value(v).unwrap();
+        assert!(c.asks.is_empty() && c.kickoffs.is_empty() && c.slots.is_empty());
+    }
+
+    #[test]
+    fn unknown_ask_kinds_read_as_other() {
+        let k: AskKind = serde_json::from_str(r#""later""#).unwrap();
+        assert_eq!(k, AskKind::Other);
+        let s: AskState = serde_json::from_str(r#""later""#).unwrap();
+        assert_eq!(s, AskState::Other);
+        let s: KickoffState = serde_json::from_str(r#""later""#).unwrap();
+        assert_eq!(s, KickoffState::Other);
+        assert_eq!(
+            serde_json::to_string(&EscalatedWhy::NoS0).unwrap(),
+            r#""no_s0""#
+        );
+        assert_eq!(
+            serde_json::to_string(&KickoffState::WaitingGo).unwrap(),
+            r#""waiting_go""#
+        );
+    }
+
+    #[test]
+    fn asks_and_kickoffs_round_trip() {
+        fn rt<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
+            let back: T = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+            assert_eq!(back, v);
+        }
+        rt(demo_ask());
+        rt(demo_kickoff());
+        rt(AskReply::GoWithYours);
+        rt(SlotCoord {
+            slot: 3,
+            last_decision: Some(7),
+            idle_reason: Some("idle".into()),
+        });
+        let mut c = coord();
+        c.asks.push(demo_ask());
+        c.kickoffs.push(demo_kickoff());
+        rt(c);
     }
 
     #[test]
@@ -2670,6 +3187,8 @@ mod tests {
             Request::ReportProgress {
                 slot: 3,
                 text: "done".into(),
+                step: Some(3),
+                step_state: Some(StepState::Done),
             },
             Request::SetBoardSummary {
                 from: None,
@@ -2711,6 +3230,92 @@ mod tests {
                 id: 7,
                 decision: ApprovalDecision::Skip,
             },
+            Request::AskS0 {
+                slot: 3,
+                question: "Which retry?".into(),
+                kind: AskKind::Approach,
+                blocking: true,
+                item: Some("DEMO-12".into()),
+            },
+            Request::AnswerSlot {
+                from: Some(0),
+                ask: 7,
+                answer: "Use backoff.".into(),
+                source: "ticket description".into(),
+            },
+            Request::EscalateToUser {
+                from: Some(0),
+                ask: 7,
+                need: "A retry policy".into(),
+                checked: vec!["ticket description".into()],
+                default: Some("Use backoff.".into()),
+            },
+            Request::AnswerAsk {
+                id: 7,
+                reply: AskReply::Answer {
+                    text: "Use jitter.".into(),
+                },
+            },
+            Request::AnswerAsk {
+                id: 7,
+                reply: AskReply::Pointer {
+                    text: "the 2pm call notes".into(),
+                },
+            },
+            Request::AnswerAsk {
+                id: 7,
+                reply: AskReply::GoWithYours,
+            },
+            Request::OverruleAsk {
+                id: 7,
+                text: "Use jitter too.".into(),
+            },
+            Request::RequestGo {
+                slot: 3,
+                plan: "Add backoff.".into(),
+                checks: vec![DoneCheck {
+                    command: "cargo test retry".into(),
+                    passes: "all pass".into(),
+                    criterion: "1".into(),
+                }],
+                approvals: vec![ExpectedApproval {
+                    what: "PR into main".into(),
+                    target: "demo-api".into(),
+                    notify: String::new(),
+                }],
+                targets: vec!["repo:demo-api:main".into()],
+                split: Some("DEMO-13 for the docs".into()),
+                move_commands: vec!["acli jira workitem view DEMO-12".into()],
+                move_comment: "Picked up.".into(),
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::Go,
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::GoKeepStage,
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::Steer {
+                    text: "Smaller.".into(),
+                },
+            },
+            Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::EditComment {
+                    text: "Picked up today.".into(),
+                },
+            },
+            Request::CancelKickoff {
+                from: Some(0),
+                slot: 3,
+            },
+            Request::CancelKickoff {
+                from: None,
+                slot: 3,
+            },
         ];
         for r in reqs {
             let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
@@ -2724,6 +3329,19 @@ mod tests {
             Request::RequestApproval { kind, target, notify, commands, .. }
                 if kind.is_empty() && target.is_empty() && notify.is_empty() && commands.is_empty()
         ));
+        let ask: Request =
+            serde_json::from_str(r#"{"type":"AskS0","slot":3,"question":"q","kind":"next"}"#)
+                .unwrap();
+        assert_eq!(
+            ask,
+            Request::AskS0 {
+                slot: 3,
+                question: "q".into(),
+                kind: AskKind::Next,
+                blocking: false,
+                item: None,
+            }
+        );
         // A view from an older daemon has no approvals.
         let mut old = serde_json::to_value(coord()).unwrap();
         old.as_object_mut().unwrap().remove("approvals");
@@ -2812,6 +3430,7 @@ mod tests {
             start_source: None,
             reason: None,
             prompt: None,
+            last_words: None,
         }));
         let back: Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(back, req);
@@ -3281,6 +3900,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_relay_kind_reads_as_other() {
+        let json = r#"{"id":1,"at":2,"from":{"type":"Overseer"},"to":3,"text":"hi","state":"Pending","delivered_at":null,"dropped_at":null,"kind":{"type":"Recall","ask":7}}"#;
+        let relay: Relay = serde_json::from_str(json).unwrap();
+        assert_eq!(relay.kind, RelayKind::Other);
+        let back = serde_json::to_string(&relay).unwrap();
+        assert_eq!(serde_json::from_str::<Relay>(&back).unwrap(), relay);
+    }
+
+    #[test]
     fn relay_kinds_and_drop_reasons_round_trip() {
         for kind in [
             RelayKind::Note,
@@ -3288,6 +3916,7 @@ mod tests {
             RelayKind::Lock {
                 target: "deploy:demo/api".into(),
             },
+            RelayKind::Ask { ask: 7 },
         ] {
             let relay = Relay {
                 id: 1,
@@ -3324,6 +3953,16 @@ mod tests {
     }
 
     #[test]
+    fn item_detail_without_assignee_or_links_parses() {
+        let d: ItemDetail = serde_json::from_str(
+            r#"{"key":"DEMO-1","kind":"Ticket","title":"T","status":"To Do"}"#,
+        )
+        .unwrap();
+        assert_eq!(d.assignee, None);
+        assert!(d.links.is_empty());
+    }
+
+    #[test]
     fn work_responses_round_trip() {
         for resp in [
             Response::Work(view()),
@@ -3344,6 +3983,8 @@ mod tests {
                 overview: None,
                 fetched_at: None,
                 error: None,
+                assignee: None,
+                links: vec![],
             }),
             Response::NeedsConfirm {
                 message: "S2 is busy".into(),

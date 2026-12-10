@@ -9,7 +9,8 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use overseer_proto::{
-    paths, slot_name, Client, ItemDetail, Plan, PlanSlot, Request, Response, SlotId,
+    paths, slot_name, AskKind, Client, ItemDetail, Plan, PlanSlot, Request, Response, SlotId,
+    StepState,
 };
 use serde_json::{json, Value};
 
@@ -56,7 +57,7 @@ const NOT_IN_A_SLOT: &str = "This session is not in an Overseer slot.";
 type Call<'a> = dyn FnMut(Request) -> Result<Response, String> + 'a;
 
 fn tools() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "claim_target",
             "description": "Claim a shared target (for example repo:demo-api:main, uat/root, or an ArgoCD app) before changing it. If another session holds it you are queued and told when it is yours.",
@@ -269,7 +270,9 @@ fn tools() -> Value {
                 "properties": {
                     "text": {"type": "string", "description": "Your progress."},
                     "doing": {"type": "string", "description": "What you are doing, when `text` is not given."},
-                    "next": {"type": "string", "description": "What comes next, when `text` is not given."}
+                    "next": {"type": "string", "description": "What comes next, when `text` is not given."},
+                    "step": {"type": "integer", "minimum": 1, "maximum": 10, "description": "During the kickoff: the step this report is about, 1 to 10."},
+                    "step_state": {"type": "string", "enum": ["doing", "done", "skipped", "blocked"], "description": "The state of `step`; give it with `step`."}
                 }
             }
         },
@@ -305,7 +308,161 @@ fn tools() -> Value {
                 "required": ["title", "target", "notify", "draft"]
             }
         }
+    ]);
+    if let (Some(list), Value::Array(more)) = (tools.as_array_mut(), ask_tools()) {
+        list.extend(more);
+    }
+    tools
+}
+
+/// The tools for asking S0 and for S0's answers (#244), kept apart so one
+/// `json!` stays within the macro's recursion limit.
+fn ask_tools() -> Value {
+    json!([
+        {
+            "name": "ask_s0",
+            "description": "Ask S0, the coordinator, when you need to know what to do next, which approach to take, missing context, or whether you may take the ticket. Use kind scope for adding or dropping work, changing acceptance criteria or a Jira split; that goes to the user. The answer is typed in here. With blocking false, carry on meanwhile. Never covers an outward action.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The question, with what you already know."},
+                    "kind": {"type": "string", "enum": ["next", "approach", "context", "ownership", "scope"], "description": "What it is about."},
+                    "blocking": {"type": "boolean", "description": "True when you cannot go on without the answer."},
+                    "item": {"type": "string", "description": "The ticket or bead it is about, for example DEMO-12."}
+                },
+                "required": ["question", "kind", "blocking"]
+            }
+        },
+        {
+            "name": "answer_slot",
+            "description": "Coordinator only. Answer a slot's ask. The answer goes to the slot and into the decisions log the user reads. source is one line: where the answer came from.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ask": {"type": "integer", "description": "The ask number, 7 for ask #7."},
+                    "answer": {"type": "string", "description": "The answer. Empty only for an idle pickup you leave idle on purpose."},
+                    "source": {"type": "string", "description": "Where it came from, in one line: ticket description, #platform thread 9 Dec, my judgement."}
+                },
+                "required": ["ask", "answer", "source"]
+            }
+        },
+        {
+            "name": "escalate_to_user",
+            "description": "Coordinator only. Send an ask you cannot settle to the user as one item: need (one line), checked (up to 5 short lines of what you looked at and found) and default (what you would do). Once per ask.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ask": {"type": "integer", "description": "The ask number, 7 for ask #7."},
+                    "need": {"type": "string", "description": "What the slot needs, in one line."},
+                    "checked": {"type": "array", "items": {"type": "string"}, "maxItems": 5, "description": "What you looked at and found, one short line each."},
+                    "default": {"type": "string", "description": "What you would do. Required unless the kind is scope and you have no view."}
+                },
+                "required": ["ask", "need", "checked"]
+            }
+        },
+        {
+            "name": "request_go",
+            "description": "Put your kickoff on the board for the user's go (step 8): the plan, the done checks, the expected approvals, the targets, any Jira split, and for a ticket the 3 In Progress move commands with {text_file} for the comment. Wait for the answer typed in here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan": {"type": "string", "description": "What you will do: prep's review block, in short."},
+                    "checks": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "One per acceptance criterion: the command you run, what passing looks like, the criterion.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string"},
+                                "passes": {"type": "string"},
+                                "criterion": {"type": "string"}
+                            },
+                            "required": ["command", "passes", "criterion"]
+                        }
+                    },
+                    "approvals": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "description": "Each outward action you expect to ask for.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "what": {"type": "string"},
+                                "target": {"type": "string"},
+                                "notify": {"type": "string"}
+                            },
+                            "required": ["what", "target"]
+                        }
+                    },
+                    "targets": {"type": "array", "items": {"type": "string"}, "description": "The shared targets you will write to, like repo:demo-api:main."},
+                    "split": {"type": "string", "description": "A proposed Jira split, one line per sub-ticket. Leave out for none."},
+                    "move_commands": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "For a ticket: the assign, transition and comment commands. Leave out for a bead."},
+                    "move_comment": {"type": "string", "description": "The picked-up comment, read by {text_file}."}
+                },
+                "required": ["plan"]
+            }
+        },
+        {
+            "name": "cancel_kickoff",
+            "description": "Coordinator only. Cancel a slot's kickoff that will not finish: the slot stopped mid-kickoff, or never reported step 10 after go. Its card, its In Progress move approval and any unused passes go, and the slot is told to stop the kickoff steps. Then you can give the slot a new plan entry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slot": {"type": ["string", "integer"], "description": "The slot, S3 or 3."}
+                },
+                "required": ["slot"]
+            }
+        }
     ])
+}
+
+/// An ask number: `7`, or `"7"` or `"#7"`.
+fn ask_arg(args: &Value) -> Result<i64, String> {
+    let bad = || "`ask` must be an ask number like 7".to_string();
+    match args.get("ask") {
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(bad),
+        Some(Value::String(s)) => s.trim().trim_start_matches('#').parse().map_err(|_| bad()),
+        Some(_) => Err(bad()),
+        None => Err("missing `ask`".into()),
+    }
+}
+
+/// The `kind` of an `ask_s0`.
+fn ask_kind_arg(args: &Value) -> Result<AskKind, String> {
+    Ok(match str_arg(args, "kind")? {
+        "next" => AskKind::Next,
+        "approach" => AskKind::Approach,
+        "context" => AskKind::Context,
+        "ownership" => AskKind::Ownership,
+        "scope" => AskKind::Scope,
+        _ => return Err("kind must be next, approach, context, ownership or scope".into()),
+    })
+}
+
+/// The kickoff `step` of a `report_progress`, 1 to 10.
+fn step_arg(args: &Value) -> Result<Option<u8>, String> {
+    match args.get("step") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .filter(|n| (1..=10).contains(n))
+            .map(|n| Some(n as u8))
+            .ok_or_else(|| "`step` must be 1 to 10".into()),
+        Some(_) => Err("`step` must be 1 to 10".into()),
+    }
+}
+
+/// The `step_state` of a `report_progress`.
+fn step_state_arg(args: &Value) -> Result<Option<StepState>, String> {
+    Ok(match opt_str_arg(args, "step_state")?.as_deref() {
+        None => None,
+        Some("doing") => Some(StepState::Doing),
+        Some("done") => Some(StepState::Done),
+        Some("skipped") => Some(StepState::Skipped),
+        Some("blocked") => Some(StepState::Blocked),
+        Some(_) => return Err("step_state must be doing, done, skipped or blocked".into()),
+    })
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
@@ -327,6 +484,10 @@ fn detail_text(d: &ItemDetail) -> String {
     );
     if let Some(stage) = d.stage {
         out.push_str(&format!(" \u{b7} Stage: {}", stage.label()));
+    }
+    if d.kind == overseer_proto::ItemKind::Ticket {
+        let who = d.assignee.as_deref().unwrap_or("unassigned");
+        out.push_str(&format!("\nAssignee: {who}"));
     }
     out.push_str("\n\n");
     let body = d.body.as_deref().filter(|b| !b.trim().is_empty());
@@ -352,6 +513,16 @@ fn detail_text(d: &ItemDetail) -> String {
     }
     if !d.depends_on.is_empty() {
         out.push_str(&format!("\n\nDepends on: {}", d.depends_on.join(", ")));
+    }
+    if !d.links.is_empty() {
+        out.push_str("\n\nLinks:");
+        for l in &d.links {
+            let flight = if l.in_flight { " \u{b7} in flight" } else { "" };
+            out.push_str(&format!(
+                "\n- {} ({}) {}{flight}",
+                l.key, l.relation, l.status
+            ));
+        }
     }
     if !d.prs.is_empty() {
         out.push_str("\n\nPull requests:");
@@ -475,6 +646,18 @@ pub(crate) fn plan_from_json(v: &Value) -> Result<Plan, String> {
     })
 }
 
+/// An optional array of objects (absent or null is empty), read into
+/// the field's type; `what` names the shape in the refusal.
+macro_rules! list_of {
+    ($args:expr, $name:literal, $what:literal) => {
+        match $args.get($name) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| format!("`{}` must be an array of {}", $name, $what)),
+        }
+    };
+}
+
 /// The tool call parsed into the request to send, before any slot check.
 fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPlan, String> {
     let own = slot.unwrap_or(0);
@@ -584,6 +767,8 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
         "report_progress" => ToolPlan::Send(Request::ReportProgress {
             slot: own,
             text: progress_text(args)?,
+            step: step_arg(args)?,
+            step_state: step_state_arg(args)?,
         }),
         "set_board_summary" => ToolPlan::Send(Request::SetBoardSummary {
             from: slot,
@@ -600,6 +785,56 @@ fn tool_request(name: &str, args: &Value, slot: Option<SlotId>) -> Result<ToolPl
                 None | Some(Value::Null) => Vec::new(),
                 Some(_) => str_list_arg(args, "commands")?,
             },
+        }),
+        "ask_s0" => ToolPlan::Send(Request::AskS0 {
+            slot: own,
+            question: str_arg(args, "question")?.to_owned(),
+            kind: ask_kind_arg(args)?,
+            blocking: opt_bool_arg(args, "blocking")?
+                .ok_or_else(|| "missing `blocking`".to_string())?,
+            item: opt_str_arg(args, "item")?,
+        }),
+        "answer_slot" => ToolPlan::Send(Request::AnswerSlot {
+            from: slot,
+            ask: ask_arg(args)?,
+            answer: str_arg(args, "answer")?.to_owned(),
+            source: str_arg(args, "source")?.to_owned(),
+        }),
+        "escalate_to_user" => {
+            let checked = str_list_arg(args, "checked")?;
+            if checked.len() > 5 {
+                return Err("`checked` has at most 5 lines".into());
+            }
+            ToolPlan::Send(Request::EscalateToUser {
+                from: slot,
+                ask: ask_arg(args)?,
+                need: str_arg(args, "need")?.to_owned(),
+                checked,
+                default: opt_str_arg(args, "default")?,
+            })
+        }
+        "request_go" => ToolPlan::Send(Request::RequestGo {
+            slot: own,
+            plan: str_arg(args, "plan")?.to_owned(),
+            checks: list_of!(args, "checks", "objects with command, passes and criterion")?,
+            approvals: list_of!(args, "approvals", "objects with what and target")?,
+            targets: match args.get("targets") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => str_list_arg(args, "targets")?,
+            },
+            split: opt_str_arg(args, "split")?,
+            move_commands: match args.get("move_commands") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => str_list_arg(args, "move_commands")?,
+            },
+            move_comment: opt_str_arg(args, "move_comment")?.unwrap_or_default(),
+        }),
+        "cancel_kickoff" => ToolPlan::Send(Request::CancelKickoff {
+            from: slot,
+            slot: args
+                .get("slot")
+                .and_then(slot_arg)
+                .ok_or_else(|| "`slot` must be a slot like S3 or 3".to_string())?,
         }),
         other => return Err(format!("unknown tool `{other}`")),
     })
@@ -1133,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_nineteen_tools() {
+    fn tools_list_has_twenty_three_tools() {
         let (out, _) = call_with(&rpc("tools/list", json!({})), Some(1), Ok(Response::Ok));
         let out = out.unwrap();
         let names: Vec<&str> = out["result"]["tools"]
@@ -1163,10 +1398,147 @@ mod tests {
                 "request_status",
                 "report_progress",
                 "set_board_summary",
-                "request_approval"
+                "request_approval",
+                "ask_s0",
+                "answer_slot",
+                "escalate_to_user",
+                "request_go",
+                "cancel_kickoff"
             ]
         );
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 24);
+    }
+
+    #[test]
+    fn cancel_kickoff_sends_the_caller_and_the_slot() {
+        for slot in [json!(3), json!("S3")] {
+            let (_, seen) = call_with(
+                &tool("cancel_kickoff", json!({ "slot": slot })),
+                Some(0),
+                Ok(Response::Ok),
+            );
+            assert_eq!(
+                seen[0],
+                Request::CancelKickoff {
+                    from: Some(0),
+                    slot: 3
+                }
+            );
+        }
+        let (out, seen) = call_with(
+            &tool("cancel_kickoff", json!({"slot": "three"})),
+            Some(0),
+            Ok(Response::Ok),
+        );
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn request_go_is_from_the_calling_slot() {
+        let args = json!({
+            "plan": "Add backoff.",
+            "checks": [{"command": "cargo test retry", "passes": "all pass", "criterion": "1"}],
+            "approvals": [{"what": "PR into main", "target": "demo-api"}],
+            "targets": ["repo:demo-api:main"],
+            "move_commands": ["acli jira workitem assign --key DEMO-12 --assignee @me"],
+            "move_comment": "Picked up."
+        });
+        let (_, seen) = call_with(&tool("request_go", args), Some(3), Ok(Response::Ok));
+        match &seen[0] {
+            Request::RequestGo {
+                slot: 3,
+                checks,
+                approvals,
+                targets,
+                split: None,
+                move_commands,
+                move_comment,
+                ..
+            } => {
+                assert_eq!(checks[0].criterion, "1");
+                assert_eq!(approvals[0].notify, "");
+                assert_eq!(targets, &["repo:demo-api:main"]);
+                assert_eq!(move_commands.len(), 1);
+                assert_eq!(move_comment, "Picked up.");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A check needs all three fields.
+        let bad = json!({"plan": "p", "checks": [{"command": "x"}]});
+        let (out, seen) = call_with(&tool("request_go", bad), Some(3), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn ask_s0_is_from_the_calling_slot() {
+        let args = json!({
+            "question": "Which retry?",
+            "kind": "approach",
+            "blocking": true,
+            "item": "DEMO-12"
+        });
+        let (_, seen) = call_with(&tool("ask_s0", args), Some(3), Ok(Response::Ok));
+        assert_eq!(
+            seen[0],
+            Request::AskS0 {
+                slot: 3,
+                question: "Which retry?".into(),
+                kind: AskKind::Approach,
+                blocking: true,
+                item: Some("DEMO-12".into()),
+            }
+        );
+        let later = json!({"question": "q", "kind": "later", "blocking": false});
+        let (out, seen) = call_with(&tool("ask_s0", later), Some(3), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        let out = out.unwrap();
+        assert_eq!(out["error"]["code"], -32602);
+        assert!(out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("kind must be next, approach, context, ownership or scope"));
+        let no_blocking = json!({"question": "q", "kind": "next"});
+        let (out, seen) = call_with(&tool("ask_s0", no_blocking), Some(3), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn answer_and_escalate_send_the_caller() {
+        let args = json!({"ask": 7, "answer": "Use backoff.", "source": "ticket description"});
+        let (_, seen) = call_with(&tool("answer_slot", args), Some(0), Ok(Response::Ok));
+        assert_eq!(
+            seen[0],
+            Request::AnswerSlot {
+                from: Some(0),
+                ask: 7,
+                answer: "Use backoff.".into(),
+                source: "ticket description".into(),
+            }
+        );
+        let args =
+            json!({"ask": "#7", "need": "A retry policy", "checked": ["ticket description"]});
+        let (_, seen) = call_with(&tool("escalate_to_user", args), Some(0), Ok(Response::Ok));
+        assert_eq!(
+            seen[0],
+            Request::EscalateToUser {
+                from: Some(0),
+                ask: 7,
+                need: "A retry policy".into(),
+                checked: vec!["ticket description".into()],
+                default: None,
+            }
+        );
+        let six = json!({"ask": 7, "need": "n", "checked": ["1", "2", "3", "4", "5", "6"], "default": "d"});
+        let (out, seen) = call_with(&tool("escalate_to_user", six), Some(0), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
+        let bad = json!({"ask": "seven", "answer": "a", "source": "s"});
+        let (out, seen) = call_with(&tool("answer_slot", bad), Some(0), Ok(Response::Ok));
+        assert!(seen.is_empty());
+        assert_eq!(out.unwrap()["error"]["code"], -32602);
     }
 
     fn demo_detail() -> ItemDetail {
@@ -1187,7 +1559,42 @@ mod tests {
             overview: None,
             fetched_at: None,
             error: None,
+            assignee: None,
+            links: vec![],
         }
+    }
+
+    #[test]
+    fn detail_text_shows_assignee_and_links() {
+        let d = ItemDetail {
+            assignee: Some("Alex Demo".into()),
+            links: vec![
+                overseer_proto::ItemLink {
+                    key: "DEMO-9".into(),
+                    relation: "is duplicated by".into(),
+                    status: "Done".into(),
+                    in_flight: false,
+                },
+                overseer_proto::ItemLink {
+                    key: "DEMO-14".into(),
+                    relation: "blocks".into(),
+                    status: "In Progress".into(),
+                    in_flight: true,
+                },
+            ],
+            ..demo_detail()
+        };
+        let text = detail_text(&d);
+        assert!(text.contains("\nAssignee: Alex Demo\n"), "{text}");
+        assert!(
+            text.contains(
+                "\n\nLinks:\n- DEMO-9 (is duplicated by) Done\n- DEMO-14 (blocks) In Progress \u{b7} in flight"
+            ),
+            "{text}"
+        );
+        let text = detail_text(&demo_detail());
+        assert!(text.contains("\nAssignee: unassigned\n"), "{text}");
+        assert!(!text.contains("Links:"));
     }
 
     #[test]
@@ -1224,7 +1631,7 @@ mod tests {
         assert_eq!(
             detail_text(&d),
             format!(
-                "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: High \u{b7} Stage: {label}\n\nLogin fails on retry.\n\nNotes:\ntried a reset\n\nDepends on: DEMO-3, DEMO-4\n\nPull requests:\n- demo-api #7 Retry the login\n\nChild beads:\n- ov-3 open Add the retry\n\nFolder: /demo/DEMO-12"
+                "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: High \u{b7} Stage: {label}\nAssignee: unassigned\n\nLogin fails on retry.\n\nNotes:\ntried a reset\n\nDepends on: DEMO-3, DEMO-4\n\nPull requests:\n- demo-api #7 Retry the login\n\nChild beads:\n- ov-3 open Add the retry\n\nFolder: /demo/DEMO-12"
             )
         );
     }
@@ -1238,11 +1645,11 @@ mod tests {
         };
         assert_eq!(
             detail_text(&d),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
         );
         assert_eq!(
             detail_text(&demo_detail()),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nNo description"
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nNo description"
         );
     }
 
@@ -1256,7 +1663,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&d),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nCould not fetch the description: acli failed\n\nLast fetched copy:\nLogin fails on retry."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nCould not fetch the description: acli failed\n\nLast fetched copy:\nLogin fails on retry."
         );
         let blank = ItemDetail {
             body: Some("  \n".into()),
@@ -1264,7 +1671,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&blank),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nCould not fetch the description: acli failed\n\nFrom the folder overview: A demo project."
         );
     }
 
@@ -1276,7 +1683,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&d),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nFrom the folder overview: A demo project."
         );
         let blank = ItemDetail {
             body: Some(" ".into()),
@@ -1284,7 +1691,7 @@ mod tests {
         };
         assert_eq!(
             detail_text(&blank),
-            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\n\nFrom the folder overview: A demo project."
+            "DEMO-12 Fix the login\nStatus: In Progress \u{b7} Priority: not set\nAssignee: unassigned\n\nFrom the folder overview: A demo project."
         );
     }
 
@@ -1649,8 +2056,36 @@ mod tests {
         );
         assert!(matches!(
             &seen[0],
-            Request::ReportProgress { slot: 4, text } if text == "done"
+            Request::ReportProgress { slot: 4, text, step: None, step_state: None } if text == "done"
         ));
+    }
+
+    #[test]
+    fn report_progress_passes_the_step() {
+        let (_, seen) = call_with(
+            &tool(
+                "report_progress",
+                json!({"text": "prep done", "step": 3, "step_state": "done"}),
+            ),
+            Some(4),
+            Ok(Response::Ok),
+        );
+        assert!(matches!(
+            &seen[0],
+            Request::ReportProgress {
+                step: Some(3),
+                step_state: Some(StepState::Done),
+                ..
+            }
+        ));
+        for bad in [
+            json!({"text": "x", "step": 11, "step_state": "done"}),
+            json!({"text": "x", "step": 3, "step_state": "later"}),
+        ] {
+            let (out, seen) = call_with(&tool("report_progress", bad), Some(4), Ok(Response::Ok));
+            assert!(seen.is_empty());
+            assert_eq!(out.unwrap()["error"]["code"], -32602);
+        }
     }
 
     #[test]

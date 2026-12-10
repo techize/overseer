@@ -8,6 +8,10 @@
     "priority": {
       "name": "High"
     },
+    "assignee": {
+      "accountId": "demo-account-1",
+      "displayName": "Alex Demo"
+    },
     "description": {
       "type": "doc",
       "version": 1,
@@ -108,6 +112,48 @@
           ]
         }
       ]
-    }
+    },
+    "issuelinks": [
+      {
+        "id": "10001",
+        "type": {
+          "name": "Duplicate",
+          "inward": "is duplicated by",
+          "outward": "duplicates"
+        },
+        "inwardIssue": {
+          "key": "DEMO-9",
+          "fields": {
+            "summary": "Older detail view",
+            "status": {
+              "name": "Done",
+              "statusCategory": {
+                "key": "done"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "10002",
+        "type": {
+          "name": "Blocks",
+          "inward": "is blocked by",
+          "outward": "blocks"
+        },
+        "outwardIssue": {
+          "key": "DEMO-14",
+          "fields": {
+            "summary": "Board polish",
+            "status": {
+              "name": "In Progress",
+              "statusCategory": {
+                "key": "indeterminate"
+              }
+            }
+          }
+        }
+      }
+    ]
   }
 }

@@ -7,10 +7,11 @@ use bytes::Bytes;
 use overseer_daemon::locks::targets::{default_patterns, load_patterns, Pattern};
 use overseer_daemon::{run, DaemonConfig};
 use overseer_proto::{
-    read_frame, write_frame, Activity, ActivityKind, ApprovalDecision, BashCheck, BoardView,
-    ClaimKind, CoordView, Event, Frame, HookEvent, HookKind, ItemKind, LockView, Plan,
-    PlanDecision, PlanSlot, PlanState, PlanTarget, PlanWorktree, RelayKind, RelayState, ReportKind,
-    Request, Response, Sender, SlotInfo, SlotState, SourceStatus, WorkItem, WorkView,
+    read_frame, write_frame, Activity, ActivityKind, ApprovalDecision, AskKind, AskReply, AskState,
+    BashCheck, BoardView, ClaimKind, CoordView, Event, Frame, HookEvent, HookKind, ItemKind,
+    LockView, Plan, PlanDecision, PlanSlot, PlanState, PlanTarget, PlanWorktree, RelayKind,
+    RelayState, ReportKind, Request, Response, Sender, SlotInfo, SlotState, SourceStatus, WorkItem,
+    WorkView,
 };
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
@@ -965,6 +966,7 @@ fn hook(slot: u8, event: HookKind) -> HookEvent {
         start_source: None,
         reason: None,
         prompt: None,
+        last_words: None,
     }
 }
 
@@ -4950,6 +4952,8 @@ impl Client {
         self.request(Request::ReportProgress {
             slot,
             text: text.into(),
+            step: None,
+            step_state: None,
         })
         .await
     }
@@ -5404,6 +5408,92 @@ async fn approvals_go_when_the_session_ends() {
     assert!(is_error(&resp, "no approval #1 is waiting"), "{resp:?}");
 }
 
+// ---- Asks (#244) ----
+
+impl Client {
+    async fn ask_s0(&mut self, slot: u8, question: &str) -> Response {
+        self.request(Request::AskS0 {
+            slot,
+            question: question.into(),
+            kind: AskKind::Approach,
+            blocking: true,
+            item: Some("DEMO-12".into()),
+        })
+        .await
+    }
+
+    async fn answer_ask(&mut self, id: i64, reply: AskReply) -> Response {
+        self.request(Request::AnswerAsk { id, reply }).await
+    }
+}
+
+#[tokio::test]
+async fn ask_answer_through_the_socket() {
+    let (s0, s3) = (box_stub("ask-s0"), box_stub("ask-s3"));
+    let d = start_daemon_with(temp_socket(), s0.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(0, &s0).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(0, HookKind::SessionStart)).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    assert_eq!(
+        c.ask_s0(3, "Which retry?").await,
+        Response::Text {
+            text: "ask #1 is with S0; the answer will be typed in here".into()
+        }
+    );
+    s0.read_until("Overseer: S3 asks (ask #1").await;
+    let resp = c
+        .request(Request::AnswerSlot {
+            from: Some(0),
+            ask: 1,
+            answer: "Use backoff.".into(),
+            source: "ticket description".into(),
+        })
+        .await;
+    assert_eq!(resp, Response::Ok);
+    s3.read_until("Overseer: S0 answers ask #1:").await;
+    let asks = c.board().await.coord.asks;
+    assert_eq!(asks[0].state, AskState::Answered);
+    assert_eq!(asks[0].answer.as_deref(), Some("Use backoff."));
+}
+
+#[tokio::test]
+async fn escalation_answered_by_the_user() {
+    let s3 = box_stub("escalate-s3");
+    let d = start_daemon_with(temp_socket(), s3.env()).await;
+    let mut c = Client::connect(&d.socket).await;
+    c.start_stub(3, &s3).await;
+    c.hook(hook(3, HookKind::SessionStart)).await;
+    let resp = c.ask_s0(3, "Which retry?").await;
+    assert!(matches!(resp, Response::Text { .. }), "{resp:?}");
+    let asks = c.coord().await.asks;
+    assert_eq!(asks[0].state, AskState::Escalated);
+    s3.read_until("Overseer: ask #1 is with the user.").await;
+    let resp = c.answer_ask(1, AskReply::GoWithYours).await;
+    assert!(is_error(&resp, "ask #1 has no default"), "{resp:?}");
+    let reply = AskReply::Answer {
+        text: "Use backoff.".into(),
+    };
+    assert_eq!(c.answer_ask(1, reply.clone()).await, Response::Ok);
+    // Typed in once S3 is idle again; here it is queued for it.
+    let to_s3: Vec<String> = c
+        .locks()
+        .await
+        .relays
+        .into_iter()
+        .filter(|r| r.to == 3)
+        .map(|r| r.text)
+        .collect();
+    assert!(
+        to_s3.contains(&"The user answers ask #1: Use backoff.".to_string()),
+        "{to_s3:?}"
+    );
+    let resp = c.answer_ask(1, reply).await;
+    assert!(is_error(&resp, "ask #1 is not waiting"), "{resp:?}");
+    assert_eq!(c.coord().await.asks[0].state, AskState::Settled);
+}
+
 #[tokio::test]
 async fn status_of_a_stopped_slot_is_refused() {
     let d = start_daemon().await;
@@ -5791,33 +5881,111 @@ async fn a_newer_plans_kickoff_replaces_the_pending_one() {
     let mut later = rig.slot3();
     later.kickoff = "Drop that, look at the logs.".into();
     let second = plan_of(vec![later]);
+    // S3's kickoff is not done yet, so no new entry for it (#244).
+    match c.propose(Some(0), second.clone()).await {
+        Response::Error { message } => assert_eq!(
+            message,
+            "S3 has a kickoff in progress; it must finish (or the slot be stopped) before a new plan entry"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // S0 cancels it, and S3 can take the new entry.
+    let cancelled = c
+        .request(Request::CancelKickoff {
+            from: Some(0),
+            slot: 3,
+        })
+        .await;
+    assert!(matches!(cancelled, Response::Text { .. }), "{cancelled:?}");
     assert!(matches!(
         c.propose(Some(0), second.clone()).await,
         Response::Text { .. }
     ));
     assert!(matches!(c.approve(2, second).await, Response::Text { .. }));
     let v = c.locks().await;
-    let to_s3: Vec<_> = v
+    let mut to_s3: Vec<_> = v
         .relays
         .iter()
-        .filter(|r| r.to == 3)
-        .map(|r| (r.kind.clone(), r.state, r.drop_reason.clone()))
+        .filter(|r| r.to == 3 && r.kind != RelayKind::Note)
+        .map(|r| (r.id, r.kind.clone(), r.state, r.drop_reason.clone()))
         .collect();
+    to_s3.sort_by_key(|r| r.0);
+    let to_s3: Vec<_> = to_s3.into_iter().map(|(_, k, s, d)| (k, s, d)).collect();
+    // Each plan's brief, then its kickoff steps on their own.
+    let dropped = (
+        RelayKind::Kickoff { plan: 1 },
+        RelayState::Dropped,
+        Some("replaced by plan 2's kickoff".to_string()),
+    );
+    let pending = (RelayKind::Kickoff { plan: 2 }, RelayState::Pending, None);
     assert_eq!(
         to_s3,
-        vec![
-            (RelayKind::Kickoff { plan: 2 }, RelayState::Pending, None),
-            (
-                RelayKind::Kickoff { plan: 1 },
-                RelayState::Dropped,
-                Some("replaced by plan 2's kickoff".to_string())
-            ),
-        ]
+        vec![dropped.clone(), dropped, pending.clone(), pending]
     );
     // Only plan 2's kickoff is typed in once S3 is idle.
     c.hook(hook(3, HookKind::Stop)).await;
     let got = s3.read_until("Drop that, look at the logs.").await;
     assert!(!got.contains("Pick this up next."), "{got}");
+}
+
+#[tokio::test]
+async fn go_through_the_socket() {
+    let rig = PlanRig::new("go-socket");
+    let (_d, mut c) = rig.start().await;
+    let (_s0, s3) = live_s0_and_s3(&mut c, "go-socket").await;
+    c.hook(hook(3, HookKind::UserPromptSubmit)).await;
+    let mut entry = rig.slot4();
+    entry.slot = 3;
+    entry.targets = vec![];
+    let p = plan_of(vec![entry]);
+    assert!(matches!(
+        c.propose(Some(0), p.clone()).await,
+        Response::Text { .. }
+    ));
+    assert!(matches!(c.approve(1, p).await, Response::Text { .. }));
+    let k = c.coord().await.kickoffs;
+    assert_eq!(k[0].item, "DEMO-12");
+    // S0 is running, so it was asked for outside context.
+    let ask = k[0].context_ask.expect("a context ask");
+    assert_eq!(c.coord().await.asks[0].id, ask);
+    let resp = c
+        .request(Request::RequestGo {
+            slot: 3,
+            plan: "Fix the parser.".into(),
+            checks: vec![],
+            approvals: vec![],
+            targets: vec![],
+            split: None,
+            move_commands: vec![
+                "acli jira workitem transition --key DEMO-12 --status \"In Progress\"".into(),
+            ],
+            move_comment: String::new(),
+        })
+        .await;
+    assert_eq!(
+        resp,
+        Response::Text {
+            text: "The kickoff for DEMO-12 is on the board; wait for go.".into()
+        }
+    );
+    // The move shows on the card, not in the approval list.
+    let v = c.coord().await;
+    assert!(v.approvals.is_empty());
+    assert!(v.kickoffs[0].move_approval.is_some());
+    let resp = c
+        .request(Request::DecideKickoff {
+            slot: 3,
+            decision: overseer_proto::KickoffDecision::Go,
+        })
+        .await;
+    assert_eq!(resp, Response::Ok);
+    c.hook(hook(3, HookKind::Stop)).await;
+    let got = s3.read_until("Go on DEMO-12.").await;
+    assert!(got.contains("Run exactly this, once:"), "{got}");
+    assert_eq!(
+        c.coord().await.kickoffs[0].state,
+        overseer_proto::KickoffState::Go
+    );
 }
 
 #[tokio::test]
@@ -8523,10 +8691,11 @@ async fn a_dropped_ticket_starts_in_its_own_worktree() {
         draft.brief
     );
     assert!(
-        draft.brief.contains("acceptance criteria"),
+        draft.brief.contains("/prep-backlog DEMO-12"),
         "{}",
         draft.brief
     );
+    assert!(draft.brief.contains("request_go"), "{}", draft.brief);
     // A draft changes nothing.
     assert!(!wt.exists());
     assert_eq!(item(&c.work().await, "DEMO-12").owner, None);
@@ -8555,7 +8724,8 @@ async fn a_dropped_ticket_starts_in_its_own_worktree() {
     rig.starts_reach(1).await;
     let prompt = rig.calls();
     let prompt = prompt.split_once(" -- ").unwrap().1;
-    assert!(prompt.contains("acceptance criteria"), "{prompt}");
+    assert!(prompt.contains("/prep-backlog DEMO-12"), "{prompt}");
+    assert!(prompt.contains("no context ask"), "{prompt}");
 
     // S4 is busy now: another drop on it is refused with what it runs.
     match c
@@ -8582,6 +8752,59 @@ async fn a_dropped_ticket_starts_in_its_own_worktree() {
         Response::Error { message } => assert!(message.contains("S4"), "{message}"),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_dropped_ticket_starts_a_kickoff() {
+    let (rig, _d, mut c) = drop_rig("drop-kickoff").await;
+    let draft = draft_of(
+        c.request(Request::PrepareStart {
+            slot: 3,
+            key: "DEMO-12".into(),
+            repo: None,
+        })
+        .await,
+    );
+    let resp = c
+        .request(Request::StartTicket {
+            slot: 3,
+            key: "DEMO-12".into(),
+            repo: draft.repo.clone(),
+            branch: draft.branch.clone(),
+        })
+        .await;
+    assert!(matches!(resp, Response::Text { .. }), "{resp:?}");
+    let k = c.coord().await.kickoffs;
+    assert_eq!(k.len(), 1);
+    assert_eq!(k[0].slot, 3);
+    assert_eq!(k[0].item, "DEMO-12");
+    assert_eq!(k[0].step, 1);
+    assert_eq!(k[0].state, overseer_proto::KickoffState::Running);
+    assert_eq!(k[0].branch, draft.branch);
+    assert_eq!(k[0].path.as_ref(), Some(&draft.worktree));
+    // Nothing in the worktree can be pushed before go: it is on no branch.
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&draft.worktree)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .status()
+        .unwrap();
+    assert!(!head.success());
+    // S0 is not running, so no context ask was filed.
+    assert_eq!(k[0].context_ask, None);
+    assert!(c.coord().await.asks.is_empty());
+    // The slot reports its steps.
+    rig.starts_reach(1).await;
+    let resp = c
+        .request(Request::ReportProgress {
+            slot: 3,
+            text: "prep".into(),
+            step: Some(3),
+            step_state: Some(overseer_proto::StepState::Doing),
+        })
+        .await;
+    assert_eq!(resp, Response::Ok);
+    assert_eq!(c.coord().await.kickoffs[0].step, 3);
 }
 
 #[tokio::test]

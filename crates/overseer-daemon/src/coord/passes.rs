@@ -122,6 +122,11 @@ impl CoordService {
         tool_use_id: Option<&str>,
         now: i64,
     ) -> OutwardVerdict {
+        if let Call::Bash { command, cwd } = call {
+            if self.push_before_go(slot, command, cwd) {
+                return OutwardVerdict::Deny(super::kickoff::NO_PUSH_BEFORE_GO.into());
+            }
+        }
         let Some((tool, wanted)) = self.outward_parts(slot, call) else {
             return OutwardVerdict::NotOutward;
         };
@@ -263,6 +268,7 @@ mod tests {
             start_source: None,
             reason: None,
             prompt: None,
+            last_words: None,
         }
     }
 

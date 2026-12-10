@@ -140,9 +140,10 @@ pub(crate) const SESSION_ENDED: &str = "session ended";
 /// The `kind` and `ref` columns for a relay kind.
 fn relay_kind_cols(k: &RelayKind) -> (&'static str, Option<String>) {
     match k {
-        RelayKind::Note => ("note", None),
+        RelayKind::Note | RelayKind::Other => ("note", None),
         RelayKind::Kickoff { plan } => ("kickoff", Some(plan.to_string())),
         RelayKind::Lock { target } => ("lock", Some(target.clone())),
+        RelayKind::Ask { ask } => ("ask", Some(ask.to_string())),
     }
 }
 
@@ -157,6 +158,7 @@ fn relay_kind_from(id: i64, kind: Option<&str>, r: Option<String>) -> RelayKind 
         (Some("lock"), Some(target)) => Some(RelayKind::Lock {
             target: target.into(),
         }),
+        (Some("ask"), Some(ask)) => ask.parse().ok().map(|ask| RelayKind::Ask { ask }),
         _ => None,
     };
     read.unwrap_or_else(|| {
@@ -664,6 +666,23 @@ fn give_up_notice_hold_on(conn: &Connection, relay: i64, now: i64) -> Result<Opt
         .optional()?;
     held.map(|(target, slot)| hand_on(conn, &target, slot, None, None, now))
         .transpose()
+}
+
+/// Drops every relay about ask `ask` still waiting to be typed in, saying
+/// `reason`. Returns how many.
+pub(crate) fn drop_ask_relays_on(
+    conn: &Connection,
+    ask: i64,
+    reason: &str,
+    now: i64,
+) -> Result<usize> {
+    Ok(conn.execute(
+        &format!(
+            "UPDATE relays SET dropped_at = ?2, drop_reason = ?3
+             WHERE kind = 'ask' AND ref = ?1 AND {PENDING}"
+        ),
+        params![ask.to_string(), now, reason],
+    )?)
 }
 
 /// The relay with `id`, whatever its state.
@@ -1585,6 +1604,7 @@ mod tests {
                 RelayKind::Note,
                 RelayKind::Kickoff { plan: 19 },
                 RelayKind::Lock { target: T.into() },
+                RelayKind::Ask { ask: 7 },
             ];
             for (n, k) in kinds.iter().enumerate() {
                 queue_kind_on(c, &Sender::Overseer, 2, &format!("m{n}"), None, k, 10)?;

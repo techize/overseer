@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use overseer_proto::git::repo_branch;
 use overseer_proto::{
-    ActivityKind, AttentionItem, AttentionKind, AttentionView, BuildState, DayView, Event,
-    LockView, PullRequest, RelayState, Report, ReportKind, SlotId, SlotInfo, SlotState, WorkView,
-    JIRA_OFF,
+    slot_name, ActivityKind, Ask, AskState, AttentionItem, AttentionKind, AttentionView,
+    BuildState, DayView, Event, Kickoff, KickoffState, LockView, PullRequest, RelayState, Report,
+    ReportKind, SlotId, SlotInfo, SlotState, WorkView, JIRA_OFF,
 };
 use tokio::sync::broadcast;
 
@@ -50,6 +50,10 @@ pub struct Inputs<'a> {
     /// The notes folder when Overseer commits it itself, so changes there
     /// are never a slot's to commit.
     pub notes: Option<&'a Path>,
+    /// The coordinator's asks: an escalated one is waiting on you (#244).
+    pub asks: &'a [Ask],
+    /// Every slot's kickoff: one waiting for go is waiting on you.
+    pub kickoffs: &'a [Kickoff],
     pub now: i64,
 }
 
@@ -123,6 +127,8 @@ pub fn derive(i: &Inputs) -> Vec<AttentionItem> {
     for pr in &i.work.prs {
         pr_items(i, pr, &mut items);
     }
+    ask_items(i, &mut items);
+    kickoff_items(i, &mut items);
     items.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.key.cmp(&b.key)));
     items
 }
@@ -192,6 +198,8 @@ fn settled(ready: Readiness, key: &str) -> bool {
         AttentionKind::NeedsYou
         | AttentionKind::RelayStuck
         | AttentionKind::Notice
+        | AttentionKind::S0Ask
+        | AttentionKind::Kickoff
         | AttentionKind::Other => true,
     }
 }
@@ -349,6 +357,21 @@ impl AttentionService {
             }
         };
         let mut reports = read_reports();
+        let read_coord = {
+            let ledger = ledger.clone();
+            move || {
+                let asks = ledger.live_asks().unwrap_or_else(|e| {
+                    tracing::warn!("attention: reading asks failed: {e:#}");
+                    Vec::new()
+                });
+                let kickoffs = ledger.kickoffs().unwrap_or_else(|e| {
+                    tracing::warn!("attention: reading kickoffs failed: {e:#}");
+                    Vec::new()
+                });
+                (asks, kickoffs)
+            }
+        };
+        let (mut asks, mut kickoffs) = read_coord();
         let task = svc.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TICK);
@@ -366,12 +389,17 @@ impl AttentionService {
                         Ok(Event::LocksChanged(v)) => lock_view = v,
                         Ok(Event::WorkChanged(v)) => work = v,
                         Ok(Event::TimelineChanged(v)) => day = v,
-                        Ok(Event::CoordChanged(v)) => reports = v.reports,
+                        Ok(Event::CoordChanged(v)) => {
+                            reports = v.reports;
+                            asks = v.asks;
+                            kickoffs = v.kickoffs;
+                        }
                         Ok(_) => continue,
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             (slots, lock_view, work) = reread();
                             day = timeline.current();
                             reports = read_reports();
+                            (asks, kickoffs) = read_coord();
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
@@ -400,6 +428,8 @@ impl AttentionService {
                     nudges,
                     reports: &reports,
                     notes: notes.as_deref(),
+                    asks: &asks,
+                    kickoffs: &kickoffs,
                     now: unix_now(),
                 });
                 let mut ready = readiness(&work, &day, started);
@@ -416,7 +446,7 @@ const LOOK_EVERY: i64 = 60;
 /// Longest one git command may take before it counts as unknown.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The remote's main branch, first that exists.
-const MAIN_REFS: [&str; 3] = ["origin/HEAD", "origin/main", "origin/master"];
+pub(crate) const MAIN_REFS: [&str; 3] = ["origin/HEAD", "origin/main", "origin/master"];
 
 /// The last look at each slot's folder, refreshed at most every
 /// [`LOOK_EVERY`] seconds, or at once when the folder changes.
@@ -534,7 +564,64 @@ fn kind_name(kind: AttentionKind) -> &'static str {
         AttentionKind::Uncommitted => "uncommitted",
         AttentionKind::PrQuiet => "pr_quiet",
         AttentionKind::BehindMain => "behind_main",
+        AttentionKind::S0Ask => "s0_ask",
+        AttentionKind::Kickoff => "kickoff",
         AttentionKind::Other => "other",
+    }
+}
+
+/// `S3 DEMO-12`, or `S3` when there is no item.
+fn who_on(slot: SlotId, item: Option<&str>) -> String {
+    match item {
+        Some(item) => format!("{} {item}", slot_name(slot)),
+        None => slot_name(slot),
+    }
+}
+
+/// One item per escalated ask, until the user answers it.
+fn ask_items(i: &Inputs, out: &mut Vec<AttentionItem>) {
+    for a in i.asks.iter().filter(|a| a.state == AskState::Escalated) {
+        let need = a.need.as_deref().unwrap_or(&a.question);
+        out.push(AttentionItem {
+            key: format!("{}:{}", kind_name(AttentionKind::S0Ask), a.id),
+            kind: AttentionKind::S0Ask,
+            slot: Some(a.slot),
+            pr: None,
+            url: None,
+            since: a.escalated_at.unwrap_or(a.at),
+            text: format!("{}: {}", who_on(a.slot, a.item.as_deref()), one_line(need)),
+            dismissed: false,
+        });
+    }
+}
+
+/// One item per kickoff waiting for go whose slot can still be told.
+fn kickoff_items(i: &Inputs, out: &mut Vec<AttentionItem>) {
+    for k in i
+        .kickoffs
+        .iter()
+        .filter(|k| k.state == KickoffState::WaitingGo)
+    {
+        let live = i.slots.iter().any(|s| {
+            s.id == k.slot
+                && matches!(
+                    s.state,
+                    SlotState::Running { .. } | SlotState::Resumable { .. }
+                )
+        });
+        if !live {
+            continue;
+        }
+        out.push(AttentionItem {
+            key: format!("{}:{}", kind_name(AttentionKind::Kickoff), k.slot),
+            kind: AttentionKind::Kickoff,
+            slot: Some(k.slot),
+            pr: None,
+            url: None,
+            since: k.step_since,
+            text: format!("{}: kickoff waiting for go", who_on(k.slot, Some(&k.item))),
+            dismissed: false,
+        });
     }
 }
 
@@ -953,6 +1040,8 @@ mod tests {
         nudges: Nudges,
         reports: Vec<Report>,
         notes: Option<PathBuf>,
+        asks: Vec<Ask>,
+        kickoffs: Vec<Kickoff>,
         now: i64,
     }
 
@@ -970,6 +1059,8 @@ mod tests {
                 nudges: Nudges::default(),
                 reports: vec![],
                 notes: None,
+                asks: vec![],
+                kickoffs: vec![],
                 now: NOW,
             }
         }
@@ -987,6 +1078,8 @@ mod tests {
                 nudges: self.nudges,
                 reports: &self.reports,
                 notes: self.notes.as_deref(),
+                asks: &self.asks,
+                kickoffs: &self.kickoffs,
                 now: self.now,
             })
         }
@@ -2075,5 +2168,67 @@ mod tests {
         plain.cwd = Some(tmp.path().to_path_buf());
         look.refresh(&[plain], 2, 1240).await;
         assert_eq!(look.facts()[&1], facts(None, None, None));
+    }
+
+    fn ask_in(id: i64, state: &str) -> Ask {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "slot": 3, "item": "DEMO-12", "kind": "approach",
+            "question": "Which retry?", "blocking": true, "state": state, "at": 100,
+            "need": "A retry policy\nfor demo-api", "escalated_at": 200
+        }))
+        .unwrap()
+    }
+
+    fn kickoff_in(slot: SlotId, state: &str) -> Kickoff {
+        serde_json::from_value(serde_json::json!({
+            "slot": slot, "item": "DEMO-12", "step": 8, "step_state": "doing",
+            "step_since": 300, "state": state, "branch": "demo-12-fix-timeout",
+            "started_at": 50
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_escalated_ask_is_one_item_until_answered() {
+        let mut w = World::new();
+        w.asks = vec![ask_in(7, "escalated"), ask_in(8, "open")];
+        let items: Vec<_> = w
+            .derive()
+            .into_iter()
+            .filter(|i| i.kind == AttentionKind::S0Ask)
+            .collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "s0_ask:7");
+        assert_eq!(items[0].slot, Some(3));
+        assert_eq!(items[0].since, 200);
+        assert_eq!(items[0].text, "S3 DEMO-12: A retry policy for demo-api");
+        w.asks = vec![ask_in(7, "settled")];
+        assert!(w.derive().iter().all(|i| i.kind != AttentionKind::S0Ask));
+    }
+
+    #[test]
+    fn a_kickoff_waiting_for_go_is_one_item() {
+        let mut w = World::new();
+        w.slots = vec![slot(3, None), slot(4, None)];
+        w.slots[1].state = SlotState::Exited {
+            code: Some(0),
+            at: 1,
+        };
+        w.kickoffs = vec![
+            kickoff_in(3, "waiting_go"),
+            kickoff_in(4, "waiting_go"),
+            kickoff_in(5, "running"),
+        ];
+        let items: Vec<_> = w
+            .derive()
+            .into_iter()
+            .filter(|i| i.kind == AttentionKind::Kickoff)
+            .collect();
+        assert_eq!(items.len(), 1, "an exited slot's card is left out");
+        assert_eq!(items[0].key, "kickoff:3");
+        assert_eq!(items[0].since, 300);
+        assert_eq!(items[0].text, "S3 DEMO-12: kickoff waiting for go");
+        assert!(settled(Readiness::default(), "kickoff:3"));
+        assert!(settled(Readiness::default(), "s0_ask:7"));
     }
 }

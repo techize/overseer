@@ -127,6 +127,88 @@ pub async fn ensure_worktree(root: &Path, repo: &Path, ticket: &str) -> Result<W
     }
 }
 
+/// The worktree a kickoff starts in (#244), at the same path as
+/// [`ensure_worktree`] and reused the same way. A branch `branch` that
+/// already exists is checked out as it is, so earlier work is not hidden.
+/// Otherwise the worktree is detached at the remote's main branch (or at
+/// `HEAD` when there is no remote), on no branch, so nothing in it can be
+/// pushed until go makes the branch. Never fetches.
+pub async fn ensure_kickoff_worktree(
+    root: &Path,
+    repo: &Path,
+    branch: &str,
+) -> Result<Worktree, String> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("could not create {}: {e}", root.display()))?;
+    let path = worktree_path(root, repo, branch);
+    if path.exists() {
+        let mine = common_dir(repo).await;
+        let theirs = common_dir(&path).await;
+        return match (mine, theirs) {
+            (Some(a), Some(b)) if a == b => Ok(Worktree::Reused(path)),
+            _ => Err(format!(
+                "{} exists and is not a worktree of {}",
+                path.display(),
+                repo.display()
+            )),
+        };
+    }
+    let path_arg = path.to_string_lossy().into_owned();
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_exists = git(repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+        .await?
+        .ok;
+    let out = if branch_exists {
+        git(repo, &["worktree", "add", "--", &path_arg, branch]).await?
+    } else {
+        let mut at = "HEAD";
+        for main in crate::attention::MAIN_REFS {
+            let spec = format!("{main}^{{commit}}");
+            if git(repo, &["rev-parse", "--verify", "--quiet", &spec])
+                .await?
+                .ok
+            {
+                at = main;
+                break;
+            }
+        }
+        git(repo, &["worktree", "add", "--detach", "--", &path_arg, at]).await?
+    };
+    if out.ok {
+        Ok(Worktree::Created(path))
+    } else {
+        Err(first_line(&out.stderr))
+    }
+}
+
+/// What go did to a kickoff's worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchOutcome {
+    /// The branch was made here and checked out.
+    Created(String),
+    /// The worktree was already on this branch, and was left alone.
+    AlreadyOn(String),
+}
+
+/// Puts the kickoff worktree at `path` on its branch: left alone when it
+/// is already on one; otherwise `git switch -c` with `branch`, or the next
+/// free suffix when `repo` already has that name. The draft carries over.
+pub async fn start_branch(path: &Path, repo: &Path, branch: &str) -> Result<BranchOutcome, String> {
+    let head = git(path, &["symbolic-ref", "-q", "--short", "HEAD"]).await?;
+    if head.ok {
+        return Ok(BranchOutcome::AlreadyOn(head.stdout.trim().to_string()));
+    }
+    let repo = repo.to_path_buf();
+    let name = super::start::unique_branch(branch, |b| super::start::has_branch(&repo, b))
+        .ok_or_else(|| format!("every branch name from {branch} on is taken"))?;
+    let out = git(path, &["switch", "-c", &name]).await?;
+    if out.ok {
+        Ok(BranchOutcome::Created(name))
+    } else {
+        Err(first_line(&out.stderr))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +332,82 @@ mod tests {
         assert!(msg.contains("DEMO-12"), "{msg}");
         let bad = ensure_worktree(&root, &repo, "a..b").await.unwrap_err();
         assert!(!bad.starts_with("Preparing worktree"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn a_new_ticket_starts_detached_at_main() {
+        let (_d, repo, root) = fixture();
+        let w = ensure_kickoff_worktree(&root, &repo, "demo-12-fix-timeout")
+            .await
+            .unwrap();
+        let p = root.join("demo-api-demo-12-fix-timeout");
+        assert_eq!(w, Worktree::Created(p.clone()));
+        let detached = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&p)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .status()
+            .unwrap();
+        assert!(!detached.success());
+        assert!(!super::super::start::has_branch(
+            &repo,
+            "demo-12-fix-timeout"
+        ));
+        assert_eq!(
+            sh(&p, &["rev-parse", "HEAD"]),
+            sh(&repo, &["rev-parse", "HEAD"])
+        );
+        let again = ensure_kickoff_worktree(&root, &repo, "demo-12-fix-timeout")
+            .await
+            .unwrap();
+        assert_eq!(again, Worktree::Reused(p));
+    }
+
+    #[tokio::test]
+    async fn an_existing_branch_is_checked_out_as_it_is() {
+        let (_d, repo, root) = fixture();
+        sh(&repo, &["switch", "-q", "-c", "demo-12-fix-timeout"]);
+        std::fs::write(repo.join("b.txt"), "b").unwrap();
+        sh(&repo, &["add", "b.txt"]);
+        sh(&repo, &["commit", "-q", "-m", "earlier work"]);
+        let tip = sh(&repo, &["rev-parse", "HEAD"]);
+        sh(&repo, &["switch", "-q", "main"]);
+        let Worktree::Created(p) = ensure_kickoff_worktree(&root, &repo, "demo-12-fix-timeout")
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created")
+        };
+        assert_eq!(sh(&p, &["branch", "--show-current"]), "demo-12-fix-timeout");
+        assert_eq!(sh(&p, &["rev-parse", "HEAD"]), tip);
+        // Go leaves it alone.
+        assert_eq!(
+            start_branch(&p, &repo, "demo-12-fix-timeout").await,
+            Ok(BranchOutcome::AlreadyOn("demo-12-fix-timeout".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn go_makes_the_branch_or_the_next_free_one() {
+        let (_d, repo, root) = fixture();
+        let Worktree::Created(p) = ensure_kickoff_worktree(&root, &repo, "demo-12-fix-timeout")
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created")
+        };
+        std::fs::write(p.join("draft.txt"), "draft").unwrap();
+        // The name was taken after the start.
+        sh(&repo, &["branch", "demo-12-fix-timeout"]);
+        assert_eq!(
+            start_branch(&p, &repo, "demo-12-fix-timeout").await,
+            Ok(BranchOutcome::Created("demo-12-fix-timeout-2".into()))
+        );
+        assert_eq!(
+            sh(&p, &["branch", "--show-current"]),
+            "demo-12-fix-timeout-2"
+        );
+        assert!(p.join("draft.txt").exists());
     }
 
     #[test]

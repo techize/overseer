@@ -433,6 +433,9 @@ pub fn empty_coord() -> CoordView {
         status_asked: Vec::new(),
         status_round: None,
         approvals: Vec::new(),
+        asks: Vec::new(),
+        kickoffs: Vec::new(),
+        slots: Vec::new(),
     }
 }
 
@@ -541,6 +544,8 @@ pub struct OverseerApp {
     pub(crate) reply_focus: FocusHandle,
     /// The pane's entries, kept at the bottom as they grow unless scrolled up.
     pub(crate) pane_scroll: gpui::ScrollHandle,
+    /// The board column's scroll position.
+    pub(crate) board_scroll: gpui::ScrollHandle,
     /// The slot, session and entry count the pane last drew, so new entries
     /// can be told from a redraw.
     pub(crate) pane_seen: (SlotId, String, usize),
@@ -576,6 +581,17 @@ pub struct OverseerApp {
     /// hidden at once; one it refuses shows again (#235).
     pub(crate) approvals_sent: HashSet<i64>,
     pub(crate) approval_focus: FocusHandle,
+    /// Escalated asks answered here, hidden until the daemon's next view.
+    pub(crate) asks_sent: HashSet<i64>,
+    /// Kickoff cards answered here, by slot, hidden the same way.
+    pub(crate) kickoffs_sent: HashSet<SlotId>,
+    /// Kickoff cards whose whole plan is shown.
+    pub(crate) kickoff_open: HashSet<SlotId>,
+    /// The open reply, overrule or steer box of the S0 area.
+    pub(crate) s0_box: Option<crate::s0_view::S0Box>,
+    pub(crate) s0_focus: FocusHandle,
+    /// The S0 decisions log is open.
+    pub(crate) s0_log_open: bool,
     /// The last detail request number, so a late reply can be told apart.
     detail_req: u64,
     /// The owned item whose detail the session panel shows instead of its
@@ -684,6 +700,7 @@ impl OverseerApp {
             pane_drag: None,
             reply_focus: cx.focus_handle(),
             pane_scroll: gpui::ScrollHandle::new(),
+            board_scroll: gpui::ScrollHandle::new(),
             pane_seen: (SlotId::MAX, String::new(), 0),
             timeline_open: false,
             notified_push: None,
@@ -703,6 +720,12 @@ impl OverseerApp {
             approval_open: HashSet::new(),
             approvals_sent: HashSet::new(),
             approval_focus: cx.focus_handle(),
+            asks_sent: HashSet::new(),
+            kickoffs_sent: HashSet::new(),
+            kickoff_open: HashSet::new(),
+            s0_box: None,
+            s0_focus: cx.focus_handle(),
+            s0_log_open: false,
             detail_req: 0,
             terminals: HashMap::new(),
             dialog: None,
@@ -1144,6 +1167,16 @@ impl OverseerApp {
             Request::DecideApproval { id, .. } => Some(*id),
             _ => None,
         };
+        let answered_ask = match &req {
+            Request::AnswerAsk { id, .. } => Some(*id),
+            _ => None,
+        };
+        let decided_kickoff = match &req {
+            Request::DecideKickoff { slot, .. } | Request::CancelKickoff { slot, .. } => {
+                Some(*slot)
+            }
+            _ => None,
+        };
         let undismiss = match &req {
             Request::DismissAttention { key, since, text } => {
                 Some((key.clone(), *since, text.clone()))
@@ -1162,6 +1195,12 @@ impl OverseerApp {
                     // A refused answer shows its approval again.
                     if let Some(id) = decided {
                         this.approvals_sent.remove(&id);
+                    }
+                    if let Some(id) = answered_ask {
+                        this.asks_sent.remove(&id);
+                    }
+                    if let Some(slot) = decided_kickoff {
+                        this.kickoffs_sent.remove(&slot);
                     }
                     // A failed stop abandons its restart.
                     if let Some(id) = restart_slot {
@@ -2426,6 +2465,21 @@ impl OverseerApp {
             .retain(|id| view.approvals.iter().any(|a| a.id == *id));
         self.approvals_sent
             .retain(|id| view.approvals.iter().any(|a| a.id == *id));
+        self.asks_sent.retain(|id| {
+            view.asks
+                .iter()
+                .any(|a| a.id == *id && a.state == overseer_proto::AskState::Escalated)
+        });
+        let waiting = |slot: &SlotId| {
+            view.kickoffs
+                .iter()
+                .any(|k| k.slot == *slot && k.state == overseer_proto::KickoffState::WaitingGo)
+        };
+        self.kickoffs_sent.retain(waiting);
+        self.kickoff_open.retain(waiting);
+        if self.s0_box.as_ref().is_some_and(|b| !b.still_open(&view)) {
+            self.s0_box = None;
+        }
         if self
             .approval_edit
             .as_ref()

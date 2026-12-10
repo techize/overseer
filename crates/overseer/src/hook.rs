@@ -212,7 +212,29 @@ pub fn parse_hook(event: &str, slot_env: &str, stdin: &[u8]) -> Option<HookEvent
         }
         .map(|r| one_line(&r, REASON_MAX)),
         prompt: prompt_of(event_name, &json),
+        last_words: (event == HookKind::Stop && text("agent_id").is_none())
+            .then(|| text("last_assistant_message"))
+            .flatten()
+            .and_then(|m| last_words(&m)),
     })
+}
+
+/// Lines of a main-session `Stop`'s last message kept for S0's idle pickup.
+const LAST_WORDS_LINES: usize = 20;
+/// Characters of it kept at most.
+const LAST_WORDS_MAX: usize = 2000;
+
+/// The first [`LAST_WORDS_LINES`] lines of `message`, at most
+/// [`LAST_WORDS_MAX`] characters; `None` when it says nothing.
+fn last_words(message: &str) -> Option<String> {
+    let text = message
+        .trim()
+        .lines()
+        .take(LAST_WORDS_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text: String = text.chars().take(LAST_WORDS_MAX).collect();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// What an MCP server's `Elicitation` asks of the user, in one line:
@@ -709,6 +731,7 @@ pub fn run(event: &str) {
 mod tests {
     use super::*;
     use overseer_proto::HookKind;
+    use serde_json::json;
 
     #[test]
     fn parses_post_tool_use_bash() {
@@ -791,6 +814,33 @@ mod tests {
         let ev = parse_hook("Notification", "S1", note).unwrap();
         assert_eq!(ev.notification_type.as_deref(), Some("idle_prompt"));
         assert_eq!(ev.tool_use_id, None);
+    }
+
+    #[test]
+    fn stop_carries_the_last_words() {
+        let lines: Vec<String> = (1..=25).map(|n| format!("line {n}")).collect();
+        let stdin = json!({"last_assistant_message": lines.join("\n")}).to_string();
+        let ev = parse_hook("Stop", "S3", stdin.as_bytes()).unwrap();
+        let words = ev.last_words.unwrap();
+        assert_eq!(words.lines().count(), 20);
+        assert!(words.starts_with("line 1\n") && words.ends_with("line 20"));
+        let side = json!({"agent_id": "ag-1", "last_assistant_message": "Done."}).to_string();
+        assert_eq!(
+            parse_hook("Stop", "S3", side.as_bytes())
+                .unwrap()
+                .last_words,
+            None
+        );
+        let other = json!({"last_assistant_message": "Done."}).to_string();
+        assert_eq!(
+            parse_hook("SubagentStop", "S3", other.as_bytes())
+                .unwrap()
+                .last_words,
+            None
+        );
+        let long = json!({"last_assistant_message": "x".repeat(3000)}).to_string();
+        let ev = parse_hook("Stop", "S3", long.as_bytes()).unwrap();
+        assert_eq!(ev.last_words.unwrap().chars().count(), 2000);
     }
 
     #[test]

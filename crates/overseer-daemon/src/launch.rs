@@ -22,6 +22,9 @@ const KICKOFF: &str = include_str!("roles/kickoff.md");
 pub const ASSIGNMENT: &str = include_str!("roles/assignment.md");
 /// The brief for a ticket dropped onto a free slot from the board.
 pub const START: &str = include_str!("roles/start.md");
+/// The ten kickoff steps every ticket runs before work on the fix (#244),
+/// added to the start and assignment briefs.
+pub const KICKOFF_STEPS: &str = include_str!("roles/kickoff_steps.md");
 /// Added to every role when the Teamwork Graph CLI is on the session's PATH
 /// and the `twg` setting is on. Not a file in `<state>/roles/`: it is added
 /// after the role is filled in, so edited roles get it too.
@@ -41,6 +44,7 @@ const PREVIOUS_COORDINATOR: &[u64] = &[
     0xbbd3513e7aa77734, // phase 5
     0x44b728f090b64d9f, // before the user's name was a placeholder
     0x7757a9a9bae5e1c2, // before S0 read tickets in full
+    0x017e86523e0bd37f, // before S0 answered first (#244)
 ];
 const PREVIOUS_WORKER: &[u64] = &[
     0x215de771dfd84eb4,
@@ -54,6 +58,7 @@ const PREVIOUS_WORKER: &[u64] = &[
     0x1ae8217e8ade3aae, // before workers were told not to use SendMessage (#220)
     0x6dba49324799623a, // before workers asked for approval through the board (#224)
     0x32145655420ff331, // before outward actions (#242)
+    0x27f62894771120ce, // before S0 answered first (#244)
 ];
 const PREVIOUS_KICKOFF: &[u64] = &[
     0x05db44420ef92039, // phase 5
@@ -61,6 +66,10 @@ const PREVIOUS_KICKOFF: &[u64] = &[
 const PREVIOUS_ASSIGNMENT: &[u64] = &[
     0x7563493817edf95a, // phase 5
     0x4f54f33f72ec31cf, // before the notes folder wording
+    0x54b2a6cd3ab94451, // before the kickoff steps (#244)
+];
+const PREVIOUS_START: &[u64] = &[
+    0x42edd4ec92e61d76, // before the kickoff steps (#244)
 ];
 
 fn text_hash(text: &str) -> u64 {
@@ -168,7 +177,18 @@ pub fn assignment_template(state_dir: &Path) -> io::Result<String> {
 
 /// The drop-to-start brief from `<state>/roles/start.md`.
 pub fn start_template(state_dir: &Path) -> io::Result<String> {
-    let path = ensure_template(&state_dir.join("roles"), "start.md", START, &[])?;
+    let path = ensure_template(&state_dir.join("roles"), "start.md", START, PREVIOUS_START)?;
+    std::fs::read_to_string(path)
+}
+
+/// The kickoff steps from `<state>/roles/kickoff_steps.md`.
+pub fn kickoff_steps(state_dir: &Path) -> io::Result<String> {
+    let path = ensure_template(
+        &state_dir.join("roles"),
+        "kickoff_steps.md",
+        KICKOFF_STEPS,
+        &[],
+    )?;
     std::fs::read_to_string(path)
 }
 
@@ -592,6 +612,8 @@ pub fn write_slot_files(
     )?;
     ensure_template(&roles, "kickoff.md", KICKOFF, PREVIOUS_KICKOFF)?;
     ensure_template(&roles, "assignment.md", ASSIGNMENT, PREVIOUS_ASSIGNMENT)?;
+    ensure_template(&roles, "start.md", START, PREVIOUS_START)?;
+    ensure_template(&roles, "kickoff_steps.md", KICKOFF_STEPS, &[])?;
     let template_path = if slot == 0 { coordinator } else { worker };
     let template = std::fs::read_to_string(&template_path)?;
     if lacks_brain_rules(&template, dirs.brain_writer) {
@@ -1955,6 +1977,95 @@ mod tests {
         assert!(WORKER_ROLE.contains("Never ask in the terminal for an outward action."));
     }
 
+    const BEFORE_S0_FIRST_START: &str =
+        include_str!("../tests/fixtures/roles-before-s0-first/start.md");
+    const BEFORE_S0_FIRST_ASSIGNMENT: &str =
+        include_str!("../tests/fixtures/roles-before-s0-first/assignment.md");
+    const BEFORE_S0_FIRST_WORKER: &str =
+        include_str!("../tests/fixtures/roles-before-s0-first/worker.md");
+    const BEFORE_S0_FIRST_COORDINATOR: &str =
+        include_str!("../tests/fixtures/roles-before-s0-first/coordinator.md");
+
+    #[test]
+    fn a_worker_role_from_before_s0_first_is_upgraded() {
+        assert!(PREVIOUS_WORKER.contains(&text_hash(BEFORE_S0_FIRST_WORKER)));
+        let roles = temp("workers0first").join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("worker.md"), BEFORE_S0_FIRST_WORKER).unwrap();
+        ensure_template(&roles, "worker.md", WORKER_ROLE, PREVIOUS_WORKER).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(roles.join("worker.md")).unwrap(),
+            WORKER_ROLE
+        );
+        assert!(!roles.join("worker.md.new").exists());
+        assert!(WORKER_ROLE.contains("`ask_s0`") && WORKER_ROLE.contains("`kind: scope`"));
+    }
+
+    #[test]
+    fn a_coordinator_role_from_before_s0_first_is_upgraded() {
+        assert!(PREVIOUS_COORDINATOR.contains(&text_hash(BEFORE_S0_FIRST_COORDINATOR)));
+        let roles = temp("coords0first").join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("coordinator.md"), BEFORE_S0_FIRST_COORDINATOR).unwrap();
+        ensure_template(
+            &roles,
+            "coordinator.md",
+            COORDINATOR_ROLE,
+            PREVIOUS_COORDINATOR,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(roles.join("coordinator.md")).unwrap(),
+            COORDINATOR_ROLE
+        );
+        assert!(!roles.join("coordinator.md.new").exists());
+        assert!(COORDINATOR_ROLE.contains("Answering slots"));
+        assert!(COORDINATOR_ROLE.contains("`answer_slot`"));
+        assert!(COORDINATOR_ROLE.contains("Slack and meetings were not searched"));
+    }
+
+    #[test]
+    fn a_start_role_from_before_s0_first_is_upgraded() {
+        assert!(PREVIOUS_START.contains(&text_hash(BEFORE_S0_FIRST_START)));
+        let dir = temp("starts0first");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("start.md"), BEFORE_S0_FIRST_START).unwrap();
+        assert_eq!(start_template(&dir).unwrap(), START);
+        assert!(!roles.join("start.md.new").exists());
+        assert!(START.contains("{kickoff_steps}") && START.contains("{context_ask}"));
+        // An edited one is kept, with the new default beside it.
+        std::fs::write(roles.join("start.md"), "Mine: {items}").unwrap();
+        assert_eq!(start_template(&dir).unwrap(), "Mine: {items}");
+        assert!(roles.join("start.md.new").exists());
+    }
+
+    #[test]
+    fn an_assignment_role_from_before_s0_first_is_upgraded() {
+        assert!(PREVIOUS_ASSIGNMENT.contains(&text_hash(BEFORE_S0_FIRST_ASSIGNMENT)));
+        let dir = temp("assigns0first");
+        let roles = dir.join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("assignment.md"), BEFORE_S0_FIRST_ASSIGNMENT).unwrap();
+        assert_eq!(assignment_template(&dir).unwrap(), ASSIGNMENT);
+        assert!(!roles.join("assignment.md.new").exists());
+        assert!(ASSIGNMENT.contains("{kickoff_steps}") && ASSIGNMENT.contains("{context_ask}"));
+    }
+
+    #[test]
+    fn the_kickoff_steps_are_a_template_too() {
+        let dir = temp("kickoffsteps");
+        assert_eq!(kickoff_steps(&dir).unwrap(), KICKOFF_STEPS);
+        assert!(dir.join("roles/kickoff_steps.md").exists());
+        for step in 1..=10 {
+            assert!(
+                KICKOFF_STEPS.contains(&format!("\n{step}. ")),
+                "step {step}"
+            );
+        }
+        assert!(!KICKOFF_STEPS.contains('\u{2014}'));
+    }
+
     #[test]
     fn worker_role_from_before_reentry_upgrades() {
         assert_eq!(text_hash(BEFORE_REENTRY_WORKER), 0x97d8166a334cb45c);
@@ -1993,7 +2104,8 @@ mod tests {
 
     #[test]
     fn worker_role_says_workers_may_message_s0() {
-        assert!(WORKER_ROLE.contains("You may message S0 at any time"));
+        assert!(WORKER_ROLE.contains("`notify_session` to S0 is for housekeeping only"));
+        assert!(WORKER_ROLE.contains("go to S0 with `ask_s0`"));
         assert!(WORKER_ROLE.contains("cannot start a conversation with another worker"));
     }
 

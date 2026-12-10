@@ -323,6 +323,21 @@ pub const CATALOGUE: &[Spec] = &[
          amber from here and red from 95.",
         |c| SettingValue::Int(i64::from(c.compact_warn_pct)),
     ),
+    daemon_note(
+        "s0_answer_secs",
+        SESSIONS,
+        SettingKind::Int { min: 60, max: 7200 },
+        "How long S0 has to answer a slot's question once it is typed in, before the \
+         question comes to you.",
+        |c| int(c.s0_answer_secs),
+    ),
+    daemon_note(
+        "s0_ask_secs",
+        SESSIONS,
+        SettingKind::Int { min: 60, max: 7200 },
+        "How long a slot's question may wait for S0 in all, before it comes to you.",
+        |c| int(c.s0_ask_secs),
+    ),
     daemon(
         "sprint_name",
         SPRINT,

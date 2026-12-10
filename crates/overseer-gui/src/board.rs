@@ -6,7 +6,8 @@
 //! without a window.
 //!
 //! A running claude slot also carries its hook-reported activity: the badge
-//! then says Working, Needs you or Your turn with the time in that state, and a
+//! then says Working, Needs you or Your turn (Waiting on S0 while S0 holds
+//! the idle slot) with the time in that state, and a
 //! line under the cwd says what it is doing or why it needs you. A running
 //! slot without activity (any other command) keeps the plain Running badge,
 //! with its command (`htop`) on the line under the cwd.
@@ -19,13 +20,14 @@ use std::path::Path;
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight, Window};
 use overseer_proto::{
     slot_name, Activity, ActivityKind, BrainView, BuildState, ClaimKind, CoordView, ItemKind,
-    LockView, PlanState, QueueEntry, QueueState, RelayState, Sender, SlotId, SlotInfo, SlotState,
-    SourceStatus, Usage, WorkItem, WorkView, PRS_OFF,
+    Kickoff, LockView, PlanState, QueueEntry, QueueState, RelayState, Sender, SlotId, SlotInfo,
+    SlotState, SourceStatus, Usage, WorkItem, WorkView, PRS_OFF,
 };
 
 use overseer_proto::usage::COMPACT_RED_PCT;
 
 use crate::app::{colors, open_external, OverseerApp};
+use crate::s0_view::OneLine;
 use crate::sprint_view::{is_http_url, slot_branches, TextTooltip};
 use crate::start_card::DraggedTicket;
 
@@ -75,6 +77,9 @@ pub struct CardModel {
     pub pending: Option<String>,
     /// Why a running slot that is not working waits, if Overseer knows.
     pub wait_reason: Option<WaitReason>,
+    /// Why a running slot is idle, as the coordinator sees it (#244):
+    /// `waiting on S0 (ask #7, 2m)`, `done, PR #44 up`.
+    pub idle_reason: Option<String>,
 }
 
 /// Why a slot waits, in the order the card picks them: the first that
@@ -403,6 +408,32 @@ pub fn activity_state(a: &Activity, now: i64) -> String {
     format!("{word} {}", format_elapsed(now - a.since))
 }
 
+/// Whether an idle slot's reason says S0 holds it: an open ask or an idle
+/// pickup (#244).
+pub fn waits_on_s0(idle_reason: Option<&str>) -> bool {
+    idle_reason.is_some_and(|r| r.trim_start().starts_with("waiting on S0"))
+}
+
+/// The badge text: [`activity_state`], except that an idle slot S0 holds
+/// says `Waiting on S0` with the same timer rather than `Your turn`.
+pub fn badge_state(a: &Activity, idle_reason: Option<&str>, now: i64) -> String {
+    if a.kind == ActivityKind::Idle && waits_on_s0(idle_reason) {
+        format!("Waiting on S0 {}", format_elapsed(now - a.since))
+    } else {
+        activity_state(a, now)
+    }
+}
+
+/// The kickoff step's colour on the slot header: muted while it runs as
+/// it should, the warning colour only when the step is blocked.
+pub fn kickoff_color(blocked: bool) -> u32 {
+    if blocked {
+        colors::ORANGE
+    } else {
+        colors::MUTED
+    }
+}
+
 /// The line that says what the session is up to: the tool while working,
 /// the reason while it needs you, and while idle only what the turn left
 /// running or scheduled (the last tool is stale by then).
@@ -481,6 +512,10 @@ pub struct HeaderLine {
     pub usage: Option<String>,
     /// A rate-limit window close to full, and its colour.
     pub limit: Option<(String, u32)>,
+    /// The kickoff step while one runs: `kickoff 3/10 prep` (#244).
+    pub kickoff: Option<String>,
+    /// The kickoff step is blocked, so its text shows as a warning.
+    pub kickoff_blocked: bool,
 }
 
 /// The header line for slot `id`, given the repo and branch its checkout
@@ -493,6 +528,7 @@ pub fn header_line(
     on: Option<&(String, String)>,
     context: Option<ContextUse>,
     usage: Option<&Usage>,
+    kickoff: Option<&Kickoff>,
 ) -> Option<HeaderLine> {
     let ticket = owned_by(work, id)
         .into_iter()
@@ -515,7 +551,11 @@ pub fn header_line(
     let limit = usage.and_then(limit_chip);
     let context_hover = context.and(usage).and_then(context_hover);
     let usage = usage.and_then(usage_text);
+    let kickoff_blocked =
+        kickoff.is_some_and(|k| k.step_state == overseer_proto::StepState::Blocked);
+    let kickoff = kickoff.and_then(crate::s0_view::step_text);
     (ticket.is_some()
+        || kickoff.is_some()
         || branch.is_some()
         || context.is_some()
         || usage.is_some()
@@ -528,6 +568,8 @@ pub fn header_line(
         context_hover,
         usage,
         limit,
+        kickoff,
+        kickoff_blocked,
     })
 }
 
@@ -689,6 +731,7 @@ pub fn card_model(
     home: Option<&Path>,
     work: &WorkView,
     locks: &LockView,
+    coord: &CoordView,
 ) -> CardModel {
     let cwd = info.cwd.as_deref().map(|p| tilde(p, home));
     let title = slot_title(info);
@@ -698,6 +741,11 @@ pub fn card_model(
     let lock_pills = lock_pills(locks, info.id, now);
     let pending = pending_label(locks.pending_for(info.id));
     let wait_reason = wait_reason(info, now, work, locks);
+    let idle_reason = coord
+        .slots
+        .iter()
+        .find(|c| c.slot == info.id)
+        .and_then(|c| c.idle_reason.clone());
     match &info.state {
         SlotState::Empty => CardModel {
             title,
@@ -712,6 +760,7 @@ pub fn card_model(
             waiting_on,
             pending,
             wait_reason: None,
+            idle_reason: None,
         },
         SlotState::Running { pid, since } => {
             let (mut badge, mut tone, now_doing) = match &info.activity {
@@ -728,11 +777,12 @@ pub fn card_model(
                         } else {
                             "●"
                         },
-                        activity_state(a, now)
+                        badge_state(a, idle_reason.as_deref(), now)
                     ),
                     match a.kind {
                         ActivityKind::Working => Tone::Working,
                         ActivityKind::NeedsYou => Tone::NeedsYou,
+                        ActivityKind::Idle if waits_on_s0(idle_reason.as_deref()) => Tone::Idle,
                         ActivityKind::Idle => Tone::YourTurn,
                     },
                     activity_detail(a),
@@ -759,6 +809,7 @@ pub fn card_model(
                 waiting_on,
                 pending,
                 wait_reason,
+                idle_reason: idle_reason.filter(|_| !working),
             }
         }
         SlotState::Exited { code, .. } => CardModel {
@@ -777,6 +828,7 @@ pub fn card_model(
             waiting_on,
             pending,
             wait_reason: None,
+            idle_reason: None,
         },
         SlotState::Resumable { .. } => CardModel {
             title,
@@ -791,6 +843,7 @@ pub fn card_model(
             waiting_on,
             pending,
             wait_reason: None,
+            idle_reason: None,
         },
     }
 }
@@ -1253,6 +1306,12 @@ fn render_header_line(
                         .child(title),
                 )
         }))
+        .children(l.kickoff.map(|k| {
+            div()
+                .flex_none()
+                .text_color(rgb(kickoff_color(l.kickoff_blocked)))
+                .child(k)
+        }))
         .children(l.branch.map(|b| {
             div()
                 .min_w(px(0.))
@@ -1324,7 +1383,14 @@ fn render_header_line(
 impl OverseerApp {
     fn render_card(&self, id: SlotId, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
         let info = &self.slots[id as usize];
-        let m = card_model(info, now, self.home.as_deref(), &self.work, &self.locks);
+        let m = card_model(
+            info,
+            now,
+            self.home.as_deref(),
+            &self.work,
+            &self.locks,
+            &self.coord,
+        );
         let locks_waited = self.locks.waiting_on(id).len();
         let empty = m.tone == Tone::Empty;
         let selected = self.selected == id;
@@ -1344,6 +1410,7 @@ impl OverseerApp {
             on.first().map(|(_, on)| on),
             context,
             info.usage.as_ref(),
+            self.coord.kickoffs.iter().find(|k| k.slot == id),
         );
         let drop_free = drop_takes(id, &info.state);
         div()
@@ -1443,6 +1510,20 @@ impl OverseerApp {
                     .truncate()
                     .child(r.text())
             }))
+            // Why the coordinator thinks it is idle, when Overseer has no
+            // sharper reason (#244).
+            .children(
+                m.idle_reason
+                    .clone()
+                    .filter(|_| m.wait_reason.is_none())
+                    .map(|r| {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(colors::TEXT_DIM))
+                            .truncate()
+                            .child(r)
+                    }),
+            )
             // The lock reason names the first wait; the rest stay below
             // only when there are more.
             .children(
@@ -1566,6 +1647,7 @@ impl OverseerApp {
         let timeline = self.render_timeline(now, cx);
         let kanban = self.render_kanban(now, cx);
         div()
+            .id("board")
             .key_context("Board")
             .track_focus(&self.board_focus)
             .on_action(cx.listener(|this, _: &crate::app::SelectLeft, _, cx| {
@@ -1608,6 +1690,9 @@ impl OverseerApp {
                 cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.end_kanban_drag(cx)),
             )
             .size_full()
+            // Everything stays reachable however many items need you.
+            .overflow_y_scroll()
+            .track_scroll(&self.board_scroll)
             .flex()
             .flex_col()
             .gap_3()
@@ -1617,9 +1702,11 @@ impl OverseerApp {
                     .flex()
                     .justify_between()
                     .items_center()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_baseline()
                             .gap_3()
                             .child(
@@ -1636,12 +1723,19 @@ impl OverseerApp {
                             })),
                     )
                     .child(
+                        // Takes the room the title leaves: the source line
+                        // gives way first, the buttons never do.
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .justify_end()
+                            .items_center()
                             .gap_3()
                             .text_sm()
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_color(rgb(if need_you > 0 {
                                         colors::ORANGE
                                     } else if your_turn > 0 {
@@ -1663,23 +1757,47 @@ impl OverseerApp {
                                     &self.work,
                                     &self.locks,
                                 ))
-                                .map(|t| div().text_color(rgb(colors::MUTED)).child(t)),
+                                .map(|t| {
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(colors::MUTED))
+                                        .child(t)
+                                }),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(if sources_failing(&self.work) {
-                                        colors::ORANGE
-                                    } else {
-                                        colors::MUTED
-                                    }))
-                                    .child(source_line(&self.work, local_hhmm)),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .relative()
+                                    .child(div().invisible().child("Xg"))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .one_line_ellipsis()
+                                            .text_color(rgb(if sources_failing(&self.work) {
+                                                colors::ORANGE
+                                            } else {
+                                                colors::MUTED
+                                            }))
+                                            .child(source_line(&self.work, local_hhmm)),
+                                    ),
                             )
-                            .when(resumable_count(&self.slots) > 0, |d| {
-                                d.child(resume_all_button(cx))
-                            })
-                            .child(eod_button(cx))
-                            .child(palette_button(cx))
-                            .child(refresh_button(self.refreshing_work, cx)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(resumable_count(&self.slots) > 0, |d| {
+                                        d.child(resume_all_button(cx))
+                                    })
+                                    .child(eod_button(cx))
+                                    .child(palette_button(cx))
+                                    .child(refresh_button(self.refreshing_work, cx)),
+                            ),
                     ),
             )
             // A notes folder Overseer would not take: notes stay off until
@@ -1971,6 +2089,119 @@ mod tests {
         assert_eq!(header_title(&w), None);
     }
 
+    fn no_coord() -> CoordView {
+        crate::app::empty_coord()
+    }
+
+    #[test]
+    fn header_shows_the_kickoff_step() {
+        let k = Kickoff {
+            slot: 3,
+            item: "DEMO-12".into(),
+            items: vec!["DEMO-12".into()],
+            bead: false,
+            step: 3,
+            step_state: overseer_proto::StepState::Doing,
+            step_since: 0,
+            state: overseer_proto::KickoffState::Running,
+            plan: None,
+            checks: vec![],
+            approvals: vec![],
+            targets: vec![],
+            split: None,
+            move_approval: None,
+            context_ask: None,
+            branch: String::new(),
+            repo: None,
+            path: None,
+            started_at: 0,
+            decided_at: None,
+        };
+        let line = header_line(&no_work(), 3, None, None, None, Some(&k)).unwrap();
+        assert_eq!(line.kickoff.as_deref(), Some("kickoff 3/10 prep"));
+        assert!(!line.kickoff_blocked);
+        let blocked = Kickoff {
+            step_state: overseer_proto::StepState::Blocked,
+            ..k.clone()
+        };
+        let line = header_line(&no_work(), 3, None, None, None, Some(&blocked)).unwrap();
+        assert!(line.kickoff_blocked);
+        let done = Kickoff {
+            state: overseer_proto::KickoffState::Done,
+            ..k
+        };
+        assert_eq!(
+            header_line(&no_work(), 3, None, None, None, Some(&done)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_slot_s0_holds_is_not_your_turn() {
+        let a = Activity {
+            kind: ActivityKind::Idle,
+            since: 100,
+            ..running(3, Some(ActivityKind::Idle)).activity.unwrap()
+        };
+        assert_eq!(
+            badge_state(&a, Some("waiting on S0 (idle pickup, 2m)"), 224),
+            "Waiting on S0 2m 04s"
+        );
+        assert_eq!(
+            badge_state(&a, Some("waiting on S0 (ask #7, 2m)"), 224),
+            "Waiting on S0 2m 04s"
+        );
+        assert_eq!(badge_state(&a, Some("idle"), 224), "Your turn 2m 04s");
+        assert_eq!(badge_state(&a, None, 224), "Your turn 2m 04s");
+        let working = Activity {
+            kind: ActivityKind::Working,
+            ..a
+        };
+        assert_eq!(
+            badge_state(&working, Some("waiting on S0 (ask #7, 2m)"), 224),
+            "Working 2m 04s"
+        );
+
+        let mut c = no_coord();
+        c.slots = vec![overseer_proto::SlotCoord {
+            slot: 3,
+            last_decision: None,
+            idle_reason: Some("waiting on S0 (idle pickup, 0m)".into()),
+        }];
+        let m = card_model(
+            &running(3, Some(ActivityKind::Idle)),
+            10,
+            None,
+            &no_work(),
+            &no_locks(),
+            &c,
+        );
+        assert!(m.badge.contains("Waiting on S0"), "{}", m.badge);
+        assert_eq!(m.tone, Tone::Idle);
+    }
+
+    #[test]
+    fn kickoff_progress_is_muted_unless_blocked() {
+        assert_eq!(kickoff_color(false), colors::MUTED);
+        assert_eq!(kickoff_color(true), colors::ORANGE);
+    }
+
+    #[test]
+    fn card_shows_the_idle_reason() {
+        let mut c = no_coord();
+        c.slots = vec![overseer_proto::SlotCoord {
+            slot: 3,
+            last_decision: None,
+            idle_reason: Some("waiting on S0 (ask #7, 2m)".into()),
+        }];
+        let idle = running(3, Some(ActivityKind::Idle));
+        let m = card_model(&idle, 10, None, &no_work(), &no_locks(), &c);
+        assert_eq!(m.idle_reason.as_deref(), Some("waiting on S0 (ask #7, 2m)"));
+        let working = running(3, Some(ActivityKind::Working));
+        let m = card_model(&working, 10, None, &no_work(), &no_locks(), &c);
+        assert_eq!(m.idle_reason, None);
+    }
+
     fn no_locks() -> LockView {
         crate::app::empty_locks()
     }
@@ -2074,7 +2305,7 @@ mod tests {
         let mut v = no_locks();
         v.waits = vec![wait(2, "repo:demo-api:main"), wait(2, "tf:demo")];
         for kind in [Some(ActivityKind::Idle), Some(ActivityKind::NeedsYou), None] {
-            let m = card_model(&running(2, kind), 10, None, &no_work(), &v);
+            let m = card_model(&running(2, kind), 10, None, &no_work(), &v, &no_coord());
             assert_eq!(m.tone, Tone::Blocked);
             assert_eq!(m.badge, "blocked by lock");
             assert_eq!(
@@ -2091,6 +2322,7 @@ mod tests {
             None,
             &no_work(),
             &v,
+            &no_coord(),
         );
         assert_eq!(m.tone, Tone::YourTurn);
         assert_eq!(m.waiting_on, None);
@@ -2106,6 +2338,7 @@ mod tests {
             None,
             &no_work(),
             &v,
+            &no_coord(),
         );
         assert_eq!(m.tone, Tone::Working);
         assert!(m.badge.starts_with("● Working"), "{}", m.badge);
@@ -2212,7 +2445,8 @@ mod tests {
         w.prs = vec![ticket_pr("DEMO-12", 7, None)];
         let mut v = no_locks();
         v.waits = vec![wait(2, "deploy:prod")];
-        let r = |i: &SlotInfo, v: &LockView| card_model(i, 10, None, &w, v).wait_reason;
+        let r =
+            |i: &SlotInfo, v: &LockView| card_model(i, 10, None, &w, v, &no_coord()).wait_reason;
         assert_eq!(r(&ask(2, false, false), &v), Some(WaitReason::Yes));
         let idle = running(2, Some(ActivityKind::Idle));
         assert!(matches!(r(&idle, &v), Some(WaitReason::Lock { .. })));
@@ -2263,7 +2497,7 @@ mod tests {
         assert_eq!(pending_label(2).as_deref(), Some("2 relays pending"));
         let mut v = no_locks();
         v.relays = vec![relay(1, 2, 5, None, "a"), relay(2, 2, 6, Some(7), "b")];
-        let m = card_model(&running(2, None), 10, None, &no_work(), &v);
+        let m = card_model(&running(2, None), 10, None, &no_work(), &v, &no_coord());
         assert_eq!(m.pending.as_deref(), Some("1 relay pending"));
     }
 
@@ -2569,7 +2803,7 @@ mod tests {
     }
 
     fn cm(i: &SlotInfo, now: i64, home: Option<&Path>) -> CardModel {
-        card_model(i, now, home, &no_work(), &no_locks())
+        card_model(i, now, home, &no_work(), &no_locks(), &no_coord())
     }
 
     fn item(key: &str, kind: ItemKind, parent: Option<&str>, owner: Option<SlotId>) -> WorkItem {
@@ -2701,9 +2935,9 @@ mod tests {
             ..u(Some(143_000), Some(1_000_000))
         };
         let c = context_use(Some(&full), None);
-        let line = header_line(&no_work(), 3, None, c, Some(&full)).unwrap();
+        let line = header_line(&no_work(), 3, None, c, Some(&full), None).unwrap();
         assert_eq!(line.context_hover.as_deref(), Some("143K of 1M tokens"));
-        let line = header_line(&no_work(), 3, None, None, Some(&full)).unwrap();
+        let line = header_line(&no_work(), 3, None, None, Some(&full), None).unwrap();
         assert_eq!(line.context_hover, None);
     }
 
@@ -2732,7 +2966,7 @@ mod tests {
         );
         u.limits.push(limit("five_hour", 95.0));
         assert_eq!(limit_chip(&u), Some(("5h limit 95%".into(), colors::RED)));
-        let line = header_line(&no_work(), 3, None, None, Some(&u)).unwrap();
+        let line = header_line(&no_work(), 3, None, None, Some(&u), None).unwrap();
         assert_eq!(line.usage.as_deref(), Some("Opus high $1.23"));
         assert_eq!(line.limit.map(|l| l.0).as_deref(), Some("5h limit 95%"));
     }
@@ -2763,7 +2997,7 @@ mod tests {
             pr(8, "main", None),
         ];
         let on = ("demo-api".to_string(), "feature/DEMO-12".to_string());
-        let line = header_line(&v, 2, Some(&on), None, None).unwrap();
+        let line = header_line(&v, 2, Some(&on), None, None, None).unwrap();
         let title = v.items[1].title.clone();
         assert_eq!(line.ticket, Some(("DEMO-12".to_string(), title)));
         assert_eq!(line.branch.as_deref(), Some("feature/DEMO-12"));
@@ -2777,20 +3011,20 @@ mod tests {
             }]
         );
         // No checkout read: the ticket alone, and no PRs.
-        let line = header_line(&v, 2, None, None, None).unwrap();
+        let line = header_line(&v, 2, None, None, None, None).unwrap();
         assert!(line.branch.is_none() && line.prs.is_empty() && line.ticket.is_some());
         // A branch with no ticket and no PR.
         let main = ("demo-api".to_string(), "demo-ws".to_string());
-        let line = header_line(&v, 3, Some(&main), None, None).unwrap();
+        let line = header_line(&v, 3, Some(&main), None, None, None).unwrap();
         assert_eq!((line.ticket, line.prs.len()), (None, 0));
         // Nothing known: no line at all.
-        assert_eq!(header_line(&v, 3, None, None, None), None);
+        assert_eq!(header_line(&v, 3, None, None, None, None), None);
         // The context alone is a line too.
         let c = ContextUse {
             pct: 25,
             to_compact: false,
         };
-        let line = header_line(&v, 3, None, Some(c), None).unwrap();
+        let line = header_line(&v, 3, None, Some(c), None, None).unwrap();
         assert_eq!(
             (line.ticket, line.branch, line.context),
             (None, None, Some(c))
@@ -2969,16 +3203,28 @@ mod tests {
             item("DEMO-7", ItemKind::Ticket, None, Some(4)),
         ]);
         let st = SlotState::Running { pid: 1, since: 0 };
-        let m = card_model(&info(3, "eks", st), 10, None, &v, &no_locks());
+        let m = card_model(&info(3, "eks", st), 10, None, &v, &no_locks(), &no_coord());
         assert_eq!(m.pills, ["DEMO-12", "ov-3"]);
         // An empty slot can already own work.
-        let m = card_model(&info(4, "", SlotState::Empty), 10, None, &v, &no_locks());
-        assert_eq!(m.pills, ["DEMO-7"]);
-        assert!(
-            card_model(&info(5, "", SlotState::Empty), 10, None, &v, &no_locks())
-                .pills
-                .is_empty()
+        let m = card_model(
+            &info(4, "", SlotState::Empty),
+            10,
+            None,
+            &v,
+            &no_locks(),
+            &no_coord(),
         );
+        assert_eq!(m.pills, ["DEMO-7"]);
+        assert!(card_model(
+            &info(5, "", SlotState::Empty),
+            10,
+            None,
+            &v,
+            &no_locks(),
+            &no_coord()
+        )
+        .pills
+        .is_empty());
     }
 
     #[test]
@@ -3011,6 +3257,7 @@ mod tests {
                 waiting_on: None,
                 wait_reason: None,
                 pending: None,
+                idle_reason: None,
             }
         );
     }

@@ -21,15 +21,17 @@ pub use frame::{
 };
 pub use msg::{
     age_text, owned_by_message, owner_in_refusal, running_sessions_count, running_sessions_text,
-    slot_name, Activity, ActivityKind, Approval, ApprovalDecision, Approvals, AttentionItem,
-    AttentionKind, AttentionView, BashCheck, BoardView, BrainRun, BrainView, BuildState, ChildBead,
-    Claim, ClaimKind, Compaction, CoordView, DaemonInfo, DayDraft, DayProblem, DayRow, DayStretch,
-    DayView, EnvName, EpicHours, Event, HookEvent, HookKind, ItemDetail, ItemKind, LockView,
-    NotesRemote, Notice, Plan, PlanDecision, PlanRecord, PlanSlot, PlanState, PlanTarget,
-    PlanWorktree, PullRequest, QueueEntry, QueueState, RanCommand, ReentryCard, RefusedBy,
-    RefusedCall, Relay, RelayKind, RelayState, Report, ReportKind, Request, Response, SelfReport,
-    Sender, SideRemark, SlotId, SlotInfo, SlotState, SourceStatus, Span, SpanKind, SprintDay,
-    Stage, Stamped, StartDraft, Summary, TicketMinutes, TicketUsage, TokenKind, Wait, WorkItem,
-    WorkView, WriteCheck, CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF, UNKNOWN_STATUS,
+    slot_name, Activity, ActivityKind, AnsweredBy, Approval, ApprovalDecision, Approvals, Ask,
+    AskKind, AskReply, AskState, AttentionItem, AttentionKind, AttentionView, BashCheck, BoardView,
+    BrainRun, BrainView, BuildState, ChildBead, Claim, ClaimKind, Compaction, CoordView,
+    DaemonInfo, DayDraft, DayProblem, DayRow, DayStretch, DayView, DoneCheck, EnvName, EpicHours,
+    EscalatedWhy, Event, ExpectedApproval, HookEvent, HookKind, ItemDetail, ItemKind, ItemLink,
+    Kickoff, KickoffDecision, KickoffState, LockView, NotesRemote, Notice, Plan, PlanDecision,
+    PlanRecord, PlanSlot, PlanState, PlanTarget, PlanWorktree, PullRequest, QueueEntry, QueueState,
+    RanCommand, ReentryCard, RefusedBy, RefusedCall, Relay, RelayKind, RelayState, Report,
+    ReportKind, Request, Response, SelfReport, Sender, SideRemark, SlotCoord, SlotId, SlotInfo,
+    SlotState, SourceStatus, Span, SpanKind, SprintDay, Stage, Stamped, StartDraft, StepState,
+    Summary, TicketMinutes, TicketUsage, TokenKind, Wait, WorkItem, WorkView, WriteCheck,
+    CHECK_ENV, EVENT_TYPES, JIRA_OFF, PRS_OFF, STEP_NAMES, UNKNOWN_STATUS,
 };
 pub use usage::{Limit, Usage};

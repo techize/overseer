@@ -314,6 +314,10 @@ pub async fn run_until(
         cfg.settings.user().to_string(),
         cfg.state_dir.join("approvals"),
         crate::outward::Outward::new(&cfg.settings.outward_actions),
+        crate::coord::AskLimits {
+            answer_secs: i64::try_from(cfg.settings.s0_answer_secs).unwrap_or(i64::MAX),
+            ask_secs: i64::try_from(cfg.settings.s0_ask_secs).unwrap_or(i64::MAX),
+        },
     );
     let reentry = ReentryService::new(ledger.clone(), events.clone(), locks.patterns());
     let timeline = coord.watch(events.subscribe());
@@ -378,7 +382,7 @@ pub async fn run_until(
     // daemon was down (Exited). An Empty slot may own items assigned ahead
     // of its start, so it keeps them.
     for slot in exited(&mgr.list()) {
-        session_over_rest(&coord, &store, slot, unix_now());
+        session_over_rest(&locks, &coord, &store, slot, unix_now());
     }
     let manager: Manager = Arc::new(Mutex::new(mgr));
     // Before the spooled hooks, so a new transcript among them is followed.
@@ -532,6 +536,8 @@ pub async fn run_until(
             courier.poke();
         }
     });
+    // Ask deadlines and idle-slot pickup (#244).
+    let ask_ticker = coord.spawn_ticker(manager.clone(), locks.clone(), store.clone());
     let exits = tokio::spawn(watch_exits(
         exit_events,
         locks.clone(),
@@ -646,8 +652,9 @@ pub async fn run_until(
     drop(listener);
     let _ = std::fs::remove_file(&cfg.socket);
     store.shutdown();
-    // Sessions ended by the shutdown are not checked.
+    // Sessions ended by the shutdown are not checked, and their asks stay.
     log_check.abort();
+    ask_ticker.abort();
     // The sessions are let go next; they keep their locks for the restart.
     locks.shutdown();
     manager.lock().unwrap().shutdown_all();
@@ -1078,8 +1085,14 @@ async fn check_session_logs(c: &LogCheck, slot: SlotId, ended: i64, worked_until
 /// The rest of a session's end, after its locks: the slot's items are
 /// released and a status request it never answered goes. Callers skip it
 /// once the daemon is stopping, so a session that outlives it keeps them.
-fn session_over_rest(coord: &CoordService, store: &Arc<WorkStore>, slot: SlotId, now: i64) {
-    coord.session_ended(slot);
+fn session_over_rest(
+    locks: &LockService,
+    coord: &CoordService,
+    store: &Arc<WorkStore>,
+    slot: SlotId,
+    now: i64,
+) {
+    coord.session_ended(slot, locks);
     store.release_slot(slot, now);
 }
 
@@ -1112,7 +1125,7 @@ fn session_over(
         return;
     }
     locks.on_session_ended(slot, now);
-    session_over_rest(coord, store, slot, now);
+    session_over_rest(locks, coord, store, slot, now);
 }
 
 /// Ends the locks, items and status request of each slot whose session
@@ -1146,7 +1159,7 @@ async fn watch_exits(
                 locks.reconcile_exits(&ended, unix_now());
                 if !locks.is_stopping() {
                     for slot in exited(&manager.lock().unwrap().list()) {
-                        session_over_rest(&coord, &store, slot, unix_now());
+                        session_over_rest(&locks, &coord, &store, slot, unix_now());
                     }
                 }
                 courier.poke();
@@ -1622,6 +1635,29 @@ fn handle_frame(
                 outbox.send(Frame::Response { seq, resp });
             });
         }
+        // Go on a kickoff makes a branch with git, so it is answered from a
+        // task (#244).
+        Frame::Request {
+            seq,
+            req: Request::DecideKickoff { slot, decision },
+        } => {
+            // Running or resumable: the slot's session can still be told.
+            let slot_live = valid_id(slot)
+                && matches!(
+                    manager.lock().unwrap().list()[slot as usize].state,
+                    SlotState::Running { .. } | SlotState::Resumable { .. }
+                );
+            let (coord, locks, courier) =
+                (ctx.coord.clone(), ctx.locks.clone(), ctx.courier.clone());
+            let outbox = outbox.clone();
+            store.spawn(async move {
+                let resp = coord
+                    .decide_kickoff(slot, &decision, slot_live, &locks, unix_now())
+                    .await;
+                courier.poke();
+                outbox.send(Frame::Response { seq, resp });
+            });
+        }
         // The end of day runs the notes folder's scripts (up to 180 s each)
         // and writes files, so both requests are answered from tasks.
         Frame::Request {
@@ -1779,6 +1815,12 @@ fn handle_frame(
                     | Request::ProposePlan { .. }
                     | Request::ReportProgress { .. }
                     | Request::DecideApproval { .. }
+                    | Request::AskS0 { .. }
+                    | Request::AnswerSlot { .. }
+                    | Request::EscalateToUser { .. }
+                    | Request::AnswerAsk { .. }
+                    | Request::OverruleAsk { .. }
+                    | Request::CancelKickoff { .. }
                     | Request::Hook(_)
             );
             let mut pending_attach = None;
@@ -2182,6 +2224,7 @@ fn handle_request(
                 worktree: slot_worktree(ctx.plans, ctx.manager, slot),
                 rules: Vec::new(),
                 current_session: ctx.plans.current_session.clone(),
+                ..KickoffFacts::default()
             };
             match crate::work::store::kickoff_text(
                 &template,
@@ -2211,7 +2254,7 @@ fn handle_request(
                 valid_id(id) && matches!(m.list()[id as usize].state, SlotState::Running { .. });
             if !running {
                 locks.on_session_ended(id, unix_now());
-                ctx.coord.session_ended(id);
+                ctx.coord.session_ended(id, locks);
             }
             let started = m.start(id, label, &cwd, command, prompt);
             drop(m);
@@ -2324,12 +2367,24 @@ fn handle_request(
                 .collect();
             ctx.coord.request_status_all(&running, locks, unix_now())
         }
-        Request::ReportProgress { slot, text } => {
+        Request::ReportProgress {
+            slot,
+            text,
+            step,
+            step_state,
+        } => {
             let live_s0 = matches!(
                 manager.lock().unwrap().list()[0].state,
                 SlotState::Running { .. }
             );
-            ctx.coord.report(slot, &text, live_s0, locks, unix_now())
+            let step = match (step, step_state) {
+                (None, None) => None,
+                (Some(n), Some(state)) => Some((n, state)),
+                // Half a step is refused like a bad one.
+                (n, _) => Some((n.unwrap_or(0), overseer_proto::StepState::Other)),
+            };
+            ctx.coord
+                .report(slot, &text, step, live_s0, locks, unix_now())
         }
         Request::RequestApproval {
             slot,
@@ -2353,6 +2408,87 @@ fn handle_request(
         Request::DecideApproval { id, decision } => {
             ctx.coord.decide_approval(id, &decision, locks, unix_now())
         }
+        Request::AskS0 {
+            slot,
+            question,
+            kind,
+            blocking,
+            item,
+        } => {
+            let s0_live = slot_running(manager, 0);
+            let q = crate::coord::asks::AskQuestion {
+                question,
+                kind,
+                blocking,
+                item,
+            };
+            ctx.coord.ask_s0(slot, &q, s0_live, locks, unix_now())
+        }
+        Request::AnswerSlot {
+            from,
+            ask,
+            answer,
+            source,
+        } => ctx
+            .coord
+            .answer_slot(from, ask, &answer, &source, locks, unix_now()),
+        Request::EscalateToUser {
+            from,
+            ask,
+            need,
+            checked,
+            default,
+        } => {
+            let e = crate::coord::asks::EscalationAsk {
+                need,
+                checked,
+                default,
+            };
+            ctx.coord.escalate(from, ask, &e, locks, unix_now())
+        }
+        Request::AnswerAsk { id, reply } => {
+            let s0_live = slot_running(manager, 0);
+            ctx.coord.answer_ask(id, &reply, s0_live, locks, unix_now())
+        }
+        Request::OverruleAsk { id, text } => {
+            // Running or resumable: the slot's session can still be told.
+            let slot_live = match ctx.ledger.ask(id) {
+                Ok(Some(a)) => {
+                    valid_id(a.slot)
+                        && matches!(
+                            manager.lock().unwrap().list()[a.slot as usize].state,
+                            SlotState::Running { .. } | SlotState::Resumable { .. }
+                        )
+                }
+                _ => true,
+            };
+            ctx.coord
+                .overrule_ask(id, &text, slot_live, locks, unix_now())
+        }
+        Request::RequestGo {
+            slot,
+            plan,
+            checks,
+            approvals,
+            targets,
+            split,
+            move_commands,
+            move_comment,
+        } => {
+            let go = crate::coord::kickoff::GoAsk {
+                plan,
+                checks,
+                approvals,
+                targets,
+                split,
+                move_commands,
+                move_comment,
+            };
+            ctx.coord.request_go(slot, &go, unix_now())
+        }
+        Request::CancelKickoff { from, slot } => {
+            ctx.coord.cancel_kickoff(from, slot, locks, unix_now())
+        }
         Request::ProposePlan { from, plan } => {
             let owned = ctx.coord.gather(ctx.plans);
             ctx.coord.propose(from, plan, &owned.facts(), unix_now())
@@ -2363,6 +2499,7 @@ fn handle_request(
         Request::DecidePlan { .. } => err("not answered here".into()),
         Request::PrepareStart { .. }
         | Request::StartTicket { .. }
+        | Request::DecideKickoff { .. }
         | Request::EndOfDay { .. }
         | Request::SaveDay { .. } => err("not answered here".into()),
         // Always Ok: a hook runs inside Claude and must never see a failure
@@ -2372,6 +2509,7 @@ fn handle_request(
         // A call that ran uses its approval pass; a refused one frees it.
         Request::Hook(ev) => {
             ctx.coord.pass_hook(&ev, unix_now());
+            ctx.coord.note_hook(&ev, unix_now());
             match apply_hook(
                 manager,
                 locks,
@@ -2398,6 +2536,15 @@ fn handle_request(
             Response::Ok
         }
     }
+}
+
+/// True when slot `id` has a running session.
+fn slot_running(manager: &Manager, id: SlotId) -> bool {
+    valid_id(id)
+        && matches!(
+            manager.lock().unwrap().list()[id as usize].state,
+            SlotState::Running { .. }
+        )
 }
 
 /// What a slot near auto-compact is asked to do (#222).

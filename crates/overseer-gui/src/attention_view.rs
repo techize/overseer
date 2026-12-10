@@ -22,12 +22,18 @@ pub struct Row {
 }
 
 /// The items oldest first; items of the same age keep the daemon's order.
-/// Kinds this build does not know and rows the user dismissed are left out.
+/// Kinds this build does not know, rows the user dismissed, and S0 asks
+/// and kickoff cards (they show in the approval area, #244) are left out.
 pub(crate) fn oldest_first(v: &AttentionView) -> Vec<&AttentionItem> {
     let mut items: Vec<_> = v
         .items
         .iter()
-        .filter(|i| i.kind != AttentionKind::Other && !i.dismissed)
+        .filter(|i| {
+            !matches!(
+                i.kind,
+                AttentionKind::Other | AttentionKind::S0Ask | AttentionKind::Kickoff
+            ) && !i.dismissed
+        })
         .collect();
     items.sort_by_key(|i| i.since);
     items
@@ -501,5 +507,25 @@ mod tests {
     fn badge_label_is_empty_at_zero() {
         assert_eq!(badge_label(0), None);
         assert_eq!(badge_label(3), Some("3".to_string()));
+    }
+
+    #[test]
+    fn s0_asks_and_kickoffs_show_in_the_approval_area_not_here() {
+        let v = AttentionView {
+            items: vec![
+                item("s0_ask:7", AttentionKind::S0Ask, Some(3), None, 1, "a"),
+                item("kickoff:3", AttentionKind::Kickoff, Some(3), None, 2, "b"),
+                item(
+                    "needs_you:4",
+                    AttentionKind::NeedsYou,
+                    Some(4),
+                    None,
+                    3,
+                    "c",
+                ),
+            ],
+        };
+        let keys: Vec<_> = oldest_first(&v).iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["needs_you:4"]);
     }
 }

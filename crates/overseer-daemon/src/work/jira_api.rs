@@ -167,7 +167,7 @@ impl JiraApi {
     /// Blocking.
     pub fn issue(&self, token: &str, key: &str) -> Result<String, String> {
         let url = self.jira_url(&format!(
-            "rest/api/3/issue/{}?fields=summary,status,priority,description",
+            "rest/api/3/issue/{}?fields=summary,status,priority,description,assignee,issuelinks",
             path_segment(key)
         ))?;
         match self
@@ -446,7 +446,7 @@ pub(crate) mod tests {
         assert_eq!(seen.method, "GET");
         assert_eq!(
             seen.path,
-            "/ex/jira/demo-cloud/rest/api/3/issue/DEMO-1?fields=summary,status,priority,description"
+            "/ex/jira/demo-cloud/rest/api/3/issue/DEMO-1?fields=summary,status,priority,description,assignee,issuelinks"
         );
         assert_eq!(
             seen.auth.as_deref(),

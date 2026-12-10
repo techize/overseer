@@ -9,11 +9,15 @@ use std::collections::HashSet;
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight, Keystroke, Window};
 use overseer_proto::{
-    age_text, slot_name, Approval, ApprovalDecision, CoordView, LockView, RelayState, Request,
+    age_text, slot_name, Approval, ApprovalDecision, CoordView, KickoffDecision, LockView,
+    RelayState, Request, SlotId,
 };
 
 use crate::app::{colors, OverseerApp};
 use crate::start_dialog::{edit_key, DialogKey, TextField};
+
+/// The approval kind of a kickoff's In Progress move.
+pub const KICKOFF_KIND: &str = "kickoff";
 
 /// Lines of a draft shown before it is opened.
 pub const PREVIEW_LINES: usize = 3;
@@ -24,6 +28,8 @@ const PREVIEW_WIDTH: usize = 160;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub id: i64,
+    /// When it was asked, for the order of the needs-you list.
+    pub at: i64,
     /// `S3`.
     pub who: String,
     /// `#7`, the number the slot and the queued answer name it by.
@@ -73,14 +79,35 @@ pub fn preview(draft: &str) -> (String, bool) {
     (shown.join("\n"), more)
 }
 
+/// One entry of the needs-you list: an index into the escalations, the
+/// kickoff cards or the approvals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsYou {
+    Escalation(usize),
+    Kickoff(usize),
+    Approval(usize),
+}
+
+/// Escalations, kickoff cards and approvals as one list, oldest first, from
+/// when each came to you; a tie keeps that order (#244).
+pub fn needs_you(escalations: &[i64], cards: &[i64], approvals: &[i64]) -> Vec<NeedsYou> {
+    let mut all: Vec<(i64, u8, NeedsYou)> = Vec::new();
+    all.extend((escalations.iter().enumerate()).map(|(n, at)| (*at, 0, NeedsYou::Escalation(n))));
+    all.extend((cards.iter().enumerate()).map(|(n, at)| (*at, 1, NeedsYou::Kickoff(n))));
+    all.extend((approvals.iter().enumerate()).map(|(n, at)| (*at, 2, NeedsYou::Approval(n))));
+    all.sort_by_key(|(at, rank, _)| (*at, *rank));
+    all.into_iter().map(|(_, _, n)| n).collect()
+}
+
 /// The pending approvals oldest first, leaving out those answered here
 /// (`sent`) that the daemon has not taken off yet; those in `open` show
 /// their whole draft.
 pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64) -> Vec<Row> {
+    // A kickoff's In Progress move shows on its kickoff card (#244).
     let mut list: Vec<&Approval> = view
         .approvals
         .iter()
-        .filter(|a| !sent.contains(&a.id))
+        .filter(|a| !sent.contains(&a.id) && a.kind != KICKOFF_KIND)
         .collect();
     list.sort_by_key(|a| (a.at, a.id));
     list.into_iter()
@@ -90,12 +117,10 @@ pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64
             } else {
                 preview(&a.draft)
             };
-            let title = match a.kind.as_str() {
-                "" | "write" => a.title.clone(),
-                kind => format!("{} ({kind})", a.title),
-            };
+            let title = row_title(&a.title, &a.kind);
             Row {
                 id: a.id,
+                at: a.at,
                 who: slot_name(a.slot),
                 number: format!("#{}", a.id),
                 age: age_text(now - a.at),
@@ -149,6 +174,8 @@ pub fn decide(id: i64, decision: ApprovalDecision) -> Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalEdit {
     pub id: i64,
+    /// The slot whose kickoff comment this is: Send says go with it.
+    pub kickoff: Option<SlotId>,
     pub field: TextField,
     /// Why Send was refused, shown under the box.
     pub error: Option<String>,
@@ -169,6 +196,7 @@ impl ApprovalEdit {
     pub fn new(a: &Approval) -> Self {
         ApprovalEdit {
             id: a.id,
+            kickoff: (a.kind == KICKOFF_KIND).then_some(a.slot),
             field: TextField::new(&a.draft),
             error: None,
         }
@@ -214,12 +242,24 @@ impl ApprovalEdit {
         if text.is_empty() {
             return Err("The text is empty; use Skip to say no".into());
         }
-        Ok(decide(
-            self.id,
-            ApprovalDecision::Edit {
-                text: text.to_string(),
-            },
-        ))
+        let text = text.to_string();
+        Ok(match self.kickoff {
+            Some(slot) => {
+                crate::s0_view::decide_kickoff(slot, KickoffDecision::EditComment { text })
+            }
+            None => decide(self.id, ApprovalDecision::Edit { text }),
+        })
+    }
+}
+
+/// A row's title with its kind after it, `Merge DEMO-3 (merge)`, unless
+/// the kind is a plain write or the title already starts with it.
+pub fn row_title(title: &str, kind: &str) -> String {
+    let first = title.split_whitespace().next().unwrap_or("");
+    match kind {
+        "" | "write" => title.to_string(),
+        k if first.eq_ignore_ascii_case(k) => title.to_string(),
+        k => format!("{title} ({k})"),
     }
 }
 
@@ -228,7 +268,11 @@ pub fn edit_still_pending(edit: &ApprovalEdit, view: &CoordView) -> bool {
     view.approvals.iter().any(|a| a.id == edit.id)
 }
 
-fn button(id: (&'static str, usize), label: &'static str, tone: u32) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn button(
+    id: (&'static str, usize),
+    label: &'static str,
+    tone: u32,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()
@@ -296,9 +340,17 @@ impl OverseerApp {
         match edit.request() {
             Ok(req) => {
                 let id = edit.id;
+                let kickoff = edit.kickoff;
                 self.close_approval_edit(window, cx);
                 self.status = None;
-                self.approvals_sent.insert(id);
+                match kickoff {
+                    Some(slot) => {
+                        self.kickoffs_sent.insert(slot);
+                    }
+                    None => {
+                        self.approvals_sent.insert(id);
+                    }
+                }
                 self.send(req, cx);
             }
             Err(why) => edit.error = Some(why),
@@ -338,16 +390,47 @@ impl OverseerApp {
     ) -> Option<impl IntoElement> {
         let rows = rows(&self.coord, &self.approval_open, &self.approvals_sent, now);
         let queued = queued(&self.locks, now);
-        if rows.is_empty() && queued.is_empty() {
-            return None;
+        // S0's part (#244): asks sent on to you, kickoff cards, the log.
+        let escalations = crate::s0_view::escalation_rows(&self.coord, &self.asks_sent, now);
+        let cards = crate::s0_view::kickoff_cards(
+            &self.coord,
+            &self.locks,
+            &self.kickoff_open,
+            &self.kickoffs_sent,
+            now,
+        );
+        let log = crate::s0_view::log_lines(
+            &self.coord,
+            &crate::s0_view::live_slots(&self.slots),
+            overseer_proto::build::local_hhmm,
+        );
+        let log = self.render_s0_log(log, cx);
+        if rows.is_empty() && queued.is_empty() && escalations.is_empty() && cards.is_empty() {
+            return log;
         }
+        let waiting = rows.len() + escalations.len() + cards.len();
         let header = div()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(colors::ORANGE))
-            .child(format!("WAITING FOR YOUR APPROVAL \u{b7} {}", rows.len()));
-        let rows_left = !rows.is_empty();
-        let lines: Vec<_> = rows
+            .child(format!("NEEDS YOU \u{b7} {waiting}"));
+        let rows_left = waiting > 0;
+        let order = needs_you(
+            &escalations.iter().map(|e| e.at).collect::<Vec<_>>(),
+            &cards.iter().map(|c| c.at).collect::<Vec<_>>(),
+            &rows.iter().map(|r| r.at).collect::<Vec<_>>(),
+        );
+        let mut escalations: Vec<Option<gpui::Div>> = self
+            .render_escalations(escalations, cx)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut cards: Vec<Option<gpui::Div>> = self
+            .render_kickoff_cards(cards, cx)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut lines: Vec<Option<gpui::Div>> = rows
             .into_iter()
             .enumerate()
             .map(|(n, r)| {
@@ -431,51 +514,62 @@ impl OverseerApp {
                                 .text_color(rgb(colors::MUTED))
                                 .child(r.age),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors::TEXT))
-                                .child(r.title),
-                        )
+                        .child(crate::s0_view::title_cell(r.title))
                         .child(buttons),
                 );
                 let row = row.child(scope);
-                match editing {
+                Some(match editing {
                     Some(edit) => row.child(self.render_approval_edit(edit, cx)),
                     None => row.child(draft),
-                }
+                })
             })
             .collect();
+        // One list, oldest first, whatever each item is.
+        let needs: Vec<gpui::Div> = order
+            .into_iter()
+            .filter_map(|n| match n {
+                NeedsYou::Escalation(i) => escalations.get_mut(i)?.take(),
+                NeedsYou::Kickoff(i) => cards.get_mut(i)?.take(),
+                NeedsYou::Approval(i) => lines.get_mut(i)?.take(),
+            })
+            .collect();
+        let needs_box = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .bg(rgb(colors::CARD))
+            .border_1()
+            .border_color(rgb(if rows_left {
+                colors::ORANGE
+            } else {
+                colors::BORDER
+            }))
+            .child(header)
+            .children(needs)
+            .children(queued.into_iter().map(|q| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors::TEXT_DIM))
+                    .whitespace_normal()
+                    .child(q)
+            }));
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_2()
-                .rounded(px(6.))
-                .bg(rgb(colors::CARD))
-                .border_1()
-                .border_color(rgb(if rows_left {
-                    colors::ORANGE
-                } else {
-                    colors::BORDER
-                }))
-                .child(header)
-                .children(lines)
-                .children(queued.into_iter().map(|q| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors::TEXT_DIM))
-                        .whitespace_normal()
-                        .child(q)
-                })),
+                .gap_3()
+                .child(needs_box)
+                .children(log),
         )
     }
 
-    fn render_approval_edit(&self, edit: &ApprovalEdit, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn render_approval_edit(
+        &self,
+        edit: &ApprovalEdit,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let focused = self.approval_focus.clone();
         div()
             .flex()
@@ -556,6 +650,18 @@ mod tests {
     }
 
     #[test]
+    fn needs_you_is_one_list_oldest_first() {
+        use NeedsYou::{Approval as A, Escalation as E, Kickoff as K};
+        // Escalations at 300 and 100, cards at 200, approvals at 50 and 300.
+        assert_eq!(
+            needs_you(&[100, 300], &[200], &[50, 300]),
+            [A(0), E(0), K(0), E(1), A(1)],
+            "a tie keeps escalation, card, approval order"
+        );
+        assert!(needs_you(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
     fn rows_are_oldest_first_with_slot_age_and_kind() {
         let v = view(vec![
             approval(2, 4, 1000, "merge", "Merge demo-api."),
@@ -571,6 +677,25 @@ mod tests {
         assert_eq!(rows[1].title, "Comment on DEMO-2 (merge)");
         assert_eq!(rows[1].age, age_text(300));
         assert!(rows.iter().all(|r| !r.more));
+    }
+
+    #[test]
+    fn row_title_leaves_out_a_kind_the_title_already_says() {
+        assert_eq!(
+            row_title("Comment on DEMO-12", "comment"),
+            "Comment on DEMO-12"
+        );
+        assert_eq!(row_title("MERGE demo-api #4", "merge"), "MERGE demo-api #4");
+        assert_eq!(
+            row_title("Comment on DEMO-12", "merge"),
+            "Comment on DEMO-12 (merge)"
+        );
+        assert_eq!(
+            row_title("Commentary for DEMO-3", "comment"),
+            "Commentary for DEMO-3 (comment)"
+        );
+        assert_eq!(row_title("Fix the loop", "write"), "Fix the loop");
+        assert_eq!(row_title("Fix the loop", ""), "Fix the loop");
     }
 
     #[test]
@@ -776,5 +901,28 @@ mod tests {
         let e = ApprovalEdit::new(&a);
         assert!(edit_still_pending(&e, &view(vec![a])));
         assert!(!edit_still_pending(&e, &view(vec![])));
+    }
+
+    #[test]
+    fn a_kickoff_move_shows_on_its_card_and_its_edit_says_go() {
+        let a = approval(9, 3, 0, KICKOFF_KIND, "Picked up.");
+        let v = view(vec![a.clone(), approval(2, 4, 0, "", "Fixed.")]);
+        let ids: Vec<_> = rows(&v, &HashSet::new(), &HashSet::new(), 0)
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, [2]);
+        let mut e = ApprovalEdit::new(&a);
+        assert_eq!(e.kickoff, Some(3));
+        e.insert(" Thanks.");
+        assert_eq!(
+            e.request(),
+            Ok(Request::DecideKickoff {
+                slot: 3,
+                decision: KickoffDecision::EditComment {
+                    text: "Picked up. Thanks.".into()
+                }
+            })
+        );
     }
 }

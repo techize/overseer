@@ -121,6 +121,9 @@ mod tests {
             status_asked: asked.iter().map(|&s| (s, round.unwrap_or(0))).collect(),
             status_round: round,
             approvals: Vec::new(),
+            asks: Vec::new(),
+            kickoffs: Vec::new(),
+            slots: Vec::new(),
         }
     }
 

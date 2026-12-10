@@ -2401,6 +2401,7 @@ mod restore_tests {
             start_source: Some(source.into()),
             reason: None,
             prompt: None,
+            last_words: None,
         };
         // A plain start or a resume is the same session: nothing to say.
         assert_eq!(m.clear_note(&start("startup", "b")), None);

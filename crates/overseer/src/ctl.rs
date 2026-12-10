@@ -1816,6 +1816,8 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
                     .request(Request::ReportProgress {
                         slot,
                         text: text_or_stdin(text)?,
+                        step: None,
+                        step_state: None,
                     })
                     .await?,
             )
@@ -2303,6 +2305,9 @@ mod tests {
                 status_asked: vec![(3, 600)],
                 status_round: None,
                 approvals: Vec::new(),
+                asks: Vec::new(),
+                kickoffs: Vec::new(),
+                slots: Vec::new(),
             },
         }
     }

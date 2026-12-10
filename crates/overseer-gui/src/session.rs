@@ -2849,6 +2849,8 @@ mod tests {
             overview: None,
             fetched_at: None,
             error: None,
+            assignee: None,
+            links: vec![],
         }
     }
 

@@ -445,6 +445,10 @@ struct Fetched {
     title: Option<String>,
     status: Option<String>,
     priority: Option<String>,
+    /// The Jira assignee.
+    assignee: Option<String>,
+    /// Linked tickets, `in_flight` from Jira alone.
+    links: Vec<overseer_proto::ItemLink>,
 }
 
 /// What one detail fetch ends with: the fetched parts and the unix time.
@@ -1186,6 +1190,8 @@ impl WorkStore {
             overview: None,
             fetched_at: None,
             error: None,
+            assignee: None,
+            links: Vec::new(),
         };
         let entry = self
             .detail_cache
@@ -1223,6 +1229,19 @@ impl WorkStore {
             detail.body = f.body;
             detail.notes = f.notes;
             detail.depends_on = f.depends_on;
+            detail.assignee = f.assignee;
+            // A link is in flight too when a slot owns it on the board.
+            detail.links = f
+                .links
+                .into_iter()
+                .map(|mut l| {
+                    l.in_flight |= view
+                        .items
+                        .iter()
+                        .any(|i| i.key == l.key && i.owner.is_some());
+                    l
+                })
+                .collect();
             detail.fetched_at = Some(when);
         }
         let no_body = detail.body.as_deref().is_none_or(|b| b.trim().is_empty());
@@ -1309,6 +1328,8 @@ impl WorkStore {
                 title: None,
                 status: None,
                 priority: None,
+                assignee: None,
+                links: Vec::new(),
             });
         }
         let out = match &self.jira {
@@ -1322,7 +1343,11 @@ impl WorkStore {
                 let prog = cmd.first().ok_or("jira_command is empty")?;
                 let cmd: Vec<String> = [prog.as_str(), "jira", "workitem", "view", key]
                     .into_iter()
-                    .chain(["--fields", "summary,description,status,priority", "--json"])
+                    .chain([
+                        "--fields",
+                        "summary,description,status,priority,assignee,issuelinks",
+                        "--json",
+                    ])
                     .map(str::to_owned)
                     .collect();
                 run_source(&cmd, Path::new(WORKSPACE_CWD), SOURCE_TIMEOUT, &vars)
@@ -1341,6 +1366,8 @@ impl WorkStore {
             title: Some(d.title),
             status: Some(d.status),
             priority: d.priority,
+            assignee: d.assignee,
+            links: d.links,
         })
     }
 
@@ -2113,6 +2140,11 @@ pub struct KickoffFacts {
     pub worktree: Option<PathBuf>,
     pub rules: Vec<String>,
     pub current_session: PathBuf,
+    /// The kickoff steps (#244), with the ticket key filled in; empty for
+    /// work that starts no kickoff.
+    pub kickoff_steps: String,
+    /// The line about the kickoff's context ask; empty for none.
+    pub context_ask: String,
 }
 
 /// The items of `mine` as lines: a bead whose ticket is also in `mine` is
@@ -2234,6 +2266,8 @@ pub(crate) fn fill_kickoff(
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        ("kickoff_steps", facts.kickoff_steps.trim().to_string()),
+        ("context_ask", facts.context_ask.trim().to_string()),
     ];
     let mut out: Vec<String> = Vec::new();
     // The last template line was a heading kept only if what follows stays.
@@ -3866,7 +3900,7 @@ esac"#,
         assert_eq!(d.error, None);
         assert_eq!(
             lines(&log),
-            ["jira workitem view DEMO-1 --fields summary,description,status,priority --json"]
+            ["jira workitem view DEMO-1 --fields summary,description,status,priority,assignee,issuelinks --json"]
         );
         assert!(d.body.is_some_and(|b| !b.trim().is_empty()));
         // DEMO-1 is owned but not listed, so the view only knows its key;

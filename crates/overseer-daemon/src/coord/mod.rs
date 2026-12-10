@@ -4,6 +4,9 @@
 //! Plans live in `plan`. Every change is announced with
 //! `Event::CoordChanged`.
 
+pub mod asks;
+pub mod idle;
+pub mod kickoff;
 pub mod passes;
 pub mod plan;
 pub mod start;
@@ -14,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use overseer_proto::msg::{
-    slot_name, ActivityKind, ApprovalDecision, CoordView, Event, RelayKind, ReportKind, Response,
-    Sender, SlotId, SlotInfo, SlotState,
+    slot_name, ActivityKind, ApprovalDecision, CoordView, Event, HookEvent, HookKind, RelayKind,
+    ReportKind, Response, Sender, SlotCoord, SlotId, SlotInfo, SlotState, WorkView,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -25,6 +28,8 @@ use crate::locks::table::queue_kind_on;
 use crate::locks::targets::segments;
 use crate::locks::{local_hhmm, LockService};
 use crate::manager::valid_id;
+use crate::session_logs::local_day_start;
+use crate::work::store::unix_now;
 
 use crate::outward::{parse_command, Outward, Planned};
 pub use passes::{Call, OutwardVerdict, NOT_APPROVED};
@@ -58,6 +63,27 @@ pub struct ApprovalAsk {
     pub commands: Vec<String>,
 }
 
+/// How long S0 has for an ask (#244): `answer_secs` once its relay was
+/// typed in, `ask_secs` from when it was asked. Doubled for an ask that
+/// does not block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskLimits {
+    pub answer_secs: i64,
+    pub ask_secs: i64,
+}
+
+impl Default for AskLimits {
+    fn default() -> Self {
+        AskLimits {
+            answer_secs: 600,
+            ask_secs: 1200,
+        }
+    }
+}
+
+/// How often the ask ticker checks deadlines and idle slots.
+pub const ASK_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct CoordService {
     ledger: Arc<Ledger>,
     events: broadcast::Sender<Event>,
@@ -72,6 +98,13 @@ pub struct CoordService {
     approvals_dir: PathBuf,
     /// The outward actions an approval's commands must be.
     outward: Outward,
+    /// The deadlines for asks.
+    limits: AskLimits,
+    /// Each worker's last main-session `Stop`, for idle pickup. In memory
+    /// only: after a restart a slot is picked up after its next `Stop`.
+    stops: std::sync::Mutex<HashMap<SlotId, idle::StopMemo>>,
+    /// Each worker's idle reason from the last tick, for the board.
+    reasons: std::sync::Mutex<HashMap<SlotId, String>>,
 }
 
 fn error(message: impl Into<String>) -> Response {
@@ -248,6 +281,7 @@ impl CoordService {
         user: String,
         approvals_dir: PathBuf,
         outward: Outward,
+        limits: AskLimits,
     ) -> Arc<Self> {
         Arc::new(CoordService {
             ledger,
@@ -257,6 +291,225 @@ impl CoordService {
             starting: tokio::sync::Mutex::new(()),
             approvals_dir,
             outward,
+            limits,
+            stops: std::sync::Mutex::new(HashMap::new()),
+            reasons: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Remembers a worker's main-session `Stop` and its last words for idle
+    /// pickup. S0 and side agents are ignored.
+    pub fn note_hook(&self, ev: &HookEvent, now: i64) {
+        if ev.event != HookKind::Stop || ev.agent_id.is_some() || ev.slot == 0 || !valid_id(ev.slot)
+        {
+            return;
+        }
+        let memo = idle::StopMemo {
+            at: now,
+            last_words: ev.last_words.clone(),
+            picked: false,
+        };
+        self.stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ev.slot, memo);
+    }
+
+    /// What `info`'s slot waits on, for idle pickup.
+    fn waits(
+        &self,
+        info: &SlotInfo,
+        lock_view: &overseer_proto::LockView,
+        asks: &[overseer_proto::msg::Ask],
+        approvals: &[overseer_proto::msg::Approval],
+        work: &WorkView,
+        now: i64,
+    ) -> idle::SlotWaits {
+        use overseer_proto::msg::{AskKind, AskState, KickoffState};
+        let slot = info.id;
+        let memo = self
+            .stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot)
+            .cloned();
+        let a = info.activity.as_ref();
+        let kind = a.map(|a| a.kind);
+        let needs_you = kind == Some(ActivityKind::NeedsYou);
+        let idle_now =
+            kind == Some(ActivityKind::Idle) || (needs_you && a.is_some_and(|a| a.idle_wait));
+        let mine = |a: &&overseer_proto::msg::Ask| a.slot == slot;
+        let report = self.last_report(slot);
+        let done = match report.as_ref().and_then(|(_, t)| t.strip_prefix("done:")) {
+            Some(rest) => Some(rest.trim().to_string()),
+            None => {
+                let owned = crate::locks::owned_items(work, slot);
+                work.prs
+                    .iter()
+                    .find(|p| p.ticket.as_ref().is_some_and(|t| owned.contains(t)))
+                    .map(|p| format!("PR #{} up", p.id))
+            }
+        };
+        idle::SlotWaits {
+            slot,
+            running: matches!(info.state, SlotState::Running { .. }),
+            working: kind == Some(ActivityKind::Working),
+            asked: needs_you && a.is_some_and(|a| a.question),
+            permission: needs_you && a.is_some_and(|a| !a.question && !a.idle_wait && !a.failed),
+            idle_since: a.filter(|_| idle_now).map(|a| a.since),
+            last_stop: memo.as_ref().map(|m| m.at),
+            picked_stop: memo.as_ref().filter(|m| m.picked).map(|m| m.at),
+            pending_relays: lock_view.pending_for(slot),
+            // Its own blocking ask, or the context ask its kickoff waits
+            // on at step 2: either way it waits on S0.
+            blocking_ask: asks
+                .iter()
+                .filter(mine)
+                .find(|a| {
+                    a.state == AskState::Open
+                        && ((!a.by_daemon && a.blocking) || a.kind == AskKind::Context)
+                })
+                .map(|a| (a.id, a.at)),
+            idle_ask: asks
+                .iter()
+                .filter(mine)
+                .find(|a| a.kind == AskKind::Idle && a.state == AskState::Open)
+                .map(|a| (a.id, a.at)),
+            escalated_ask: asks
+                .iter()
+                .filter(mine)
+                .find(|a| a.state == AskState::Escalated)
+                .map(|a| a.id),
+            approval: approvals.iter().find(|a| a.slot == slot).map(|a| a.id),
+            live_pass: self.ledger.has_live_pass(slot, now).unwrap_or(false),
+            kickoff_waiting: self
+                .ledger
+                .kickoff(slot)
+                .ok()
+                .flatten()
+                .is_some_and(|k| k.state == KickoffState::WaitingGo),
+            done,
+            last_words: memo.and_then(|m| m.last_words),
+        }
+    }
+
+    /// `slot`'s newest own report: `(at, text)`.
+    fn last_report(&self, slot: SlotId) -> Option<(i64, String)> {
+        self.ledger
+            .slot_reports(slot)
+            .ok()?
+            .into_iter()
+            .find(|r| r.kind == ReportKind::Report)
+            .map(|r| (r.at, r.text))
+    }
+
+    /// One round of the ask ticker: asks past their deadline move on, then
+    /// each idle worker (S1 to S6) nobody is waiting on is picked up: an
+    /// `idle` ask goes to S0, or to the user when S0 is not running or the
+    /// loop guard trips. One pickup per `Stop`.
+    pub fn tick(&self, slots: &[SlotInfo], locks: &LockService, work: &WorkView, now: i64) {
+        use overseer_proto::msg::AskKind;
+        self.expire_asks(locks, now);
+        let s0_live = slots
+            .iter()
+            .any(|s| s.id == 0 && matches!(s.state, SlotState::Running { .. }));
+        let lock_view = locks.view();
+        let asks = self.ledger.live_asks().unwrap_or_default();
+        let approvals = self.ledger.pending_approvals().unwrap_or_default();
+        let mut reasons: HashMap<SlotId, String> = HashMap::new();
+        for info in slots.iter().filter(|s| (1..=6).contains(&s.id)) {
+            let mut w = self.waits(info, &lock_view, &asks, &approvals, work, now);
+            if !idle::pickup_due(&w, now) {
+                if let Some(r) = idle::idle_reason(&w, now) {
+                    reasons.insert(info.id, r);
+                }
+                continue;
+            }
+            let slot = info.id;
+            let kickoff = self.ledger.kickoff(slot).ok().flatten();
+            let item = kickoff
+                .as_ref()
+                .map(|k| k.item.clone())
+                .or_else(|| crate::locks::owned_items(work, slot).into_iter().next());
+            let report = self.last_report(slot);
+            let question = idle::idle_question(
+                slot,
+                &w,
+                report.as_ref().map(|(_, t)| t.as_str()),
+                kickoff.as_ref(),
+                item.as_deref(),
+                now,
+            );
+            let question: String = question.chars().take(asks::MAX_QUESTION).collect();
+            let new = crate::ledger::NewAsk {
+                slot,
+                item: item.as_deref(),
+                kind: AskKind::Idle,
+                question: &question,
+                blocking: false,
+                by_daemon: true,
+            };
+            let pickups = self
+                .ledger
+                .idle_pickups_since(slot, now - idle::LOOP_WINDOW)
+                .unwrap_or_default();
+            let off_track = idle::to_user(&pickups, report.map(|(at, _)| at), now);
+            let filed = if off_track {
+                self.file_off_track(&new, locks, now)
+            } else {
+                self.file_ask(&new, s0_live, locks, now)
+            };
+            match filed {
+                Ok(id) if off_track || !s0_live => w.escalated_ask = Some(id),
+                Ok(id) => w.idle_ask = Some((id, now)),
+                Err(e) => tracing::warn!("picking up idle {}: {e:#}", slot_name(slot)),
+            }
+            if let Some(r) = idle::idle_reason(&w, now) {
+                reasons.insert(slot, r);
+            }
+            if let Some(m) = self
+                .stops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&slot)
+            {
+                m.picked = true;
+            }
+        }
+        let changed = {
+            let mut kept = self.reasons.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *kept != reasons;
+            *kept = reasons;
+            changed
+        };
+        if changed {
+            self.announce();
+        }
+    }
+
+    /// Starts the ask ticker: every [`ASK_TICK`], [`Self::tick`] with the
+    /// slots and the work view read fresh, holding no lock across an
+    /// await. Nothing runs once the daemon is stopping. Abort the handle to
+    /// stop.
+    pub fn spawn_ticker(
+        self: &Arc<Self>,
+        manager: Arc<std::sync::Mutex<crate::manager::SlotManager>>,
+        locks: Arc<LockService>,
+        store: Arc<crate::work::store::WorkStore>,
+    ) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ASK_TICK);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if locks.is_stopping() {
+                    continue;
+                }
+                let slots = manager.lock().unwrap_or_else(|e| e.into_inner()).list();
+                let work = store.view();
+                this.tick(&slots, &locks, &work, unix_now());
+            }
         })
     }
 
@@ -284,6 +537,20 @@ impl CoordService {
             status_asked: or_default("status requests", self.ledger.status_asked()),
             status_round: or_default("status round", self.ledger.status_round()),
             approvals: or_default("approvals", self.ledger.pending_approvals()),
+            asks: or_default("asks", self.ledger.asks_since(local_day_start(unix_now()))),
+            kickoffs: or_default("kickoffs", self.ledger.kickoffs()),
+            slots: (1..=6)
+                .map(|slot| SlotCoord {
+                    slot,
+                    last_decision: or_default("last decision", self.ledger.last_decision(slot)),
+                    idle_reason: self
+                        .reasons
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&slot)
+                        .cloned(),
+                })
+                .collect(),
         }
     }
 
@@ -301,6 +568,9 @@ impl CoordService {
             status_asked: Vec::new(),
             status_round: None,
             approvals: Vec::new(),
+            asks: Vec::new(),
+            kickoffs: Vec::new(),
+            slots: Vec::new(),
         }
     }
 
@@ -311,8 +581,10 @@ impl CoordService {
     /// A slot's session ended or was replaced: a status request it never
     /// answered goes, so the board does not show it against a session
     /// that is gone and a fresh session does not inherit it.
-    /// Its pending approval requests are dropped the same way.
-    pub fn session_ended(&self, slot: SlotId) {
+    /// Its pending approval requests are dropped the same way, and its asks
+    /// are withdrawn. When S0 ends, the asks it had open go to the user
+    /// (#244).
+    pub fn session_ended(&self, slot: SlotId, locks: &LockService) {
         let mut changed = match self.ledger.answer_status(slot) {
             Ok(answered) => answered.is_some(),
             Err(e) => {
@@ -324,6 +596,18 @@ impl CoordService {
         match self.ledger.drop_approvals(slot, now) {
             Ok(n) => changed |= n > 0,
             Err(e) => tracing::warn!("dropping {}'s approvals: {e:#}", slot_name(slot)),
+        }
+        // The kickoff goes with the session (#244): a stale row would
+        // block every later plan entry for the slot.
+        if slot != 0 {
+            match self.drop_kickoff(slot, locks, now) {
+                Ok(dropped) => changed |= dropped.is_some(),
+                Err(e) => tracing::warn!("cancelling {}'s kickoff: {e:#}", slot_name(slot)),
+            }
+        }
+        match self.asks_on_session_end(slot, locks, now) {
+            Ok(c) => changed |= c,
+            Err(e) => tracing::warn!("closing {}'s asks: {e:#}", slot_name(slot)),
         }
         if changed {
             self.announce();
@@ -368,21 +652,67 @@ impl CoordService {
 
     /// `report_progress`: records `slot`'s report. When S0 had asked that
     /// slot for a status and is live (`live_s0`), the answer is relayed.
+    /// With `step`, the slot's kickoff moves to that step (#244); a slot
+    /// with no kickoff, or a finished one, keeps only the report. Step 10
+    /// done finishes the kickoff.
     pub fn report(
         &self,
         slot: SlotId,
         text: &str,
+        step: Option<(u8, overseer_proto::msg::StepState)>,
         live_s0: bool,
         locks: &LockService,
         now: i64,
     ) -> Response {
+        use overseer_proto::msg::{KickoffState, StepState};
         if !valid_id(slot) {
             return error(format!("invalid slot id {slot}"));
+        }
+        if let Some((n, state)) = step {
+            if !(1..=10).contains(&n) || state == StepState::Other {
+                return error(
+                    "step must be 1 to 10 with step_state doing, done, skipped or blocked",
+                );
+            }
         }
         let text = match clean_text(text, "report") {
             Ok(t) => t,
             Err(message) => return error(message),
         };
+        if let Some((n, state)) = step {
+            let kickoff = self.ledger.kickoff(slot).ok().flatten();
+            let running = kickoff
+                .as_ref()
+                .is_some_and(|k| k.state != KickoffState::Done);
+            let finishing = n == 10 && state == StepState::Done;
+            if running && finishing && kickoff.is_some_and(|k| k.state != KickoffState::Go) {
+                return error(
+                    "step 10 is done only after go: call request_go and wait for go on the board",
+                );
+            }
+            if running {
+                let moved = self
+                    .ledger
+                    .set_kickoff_step(slot, n, state, now)
+                    .and_then(|_| {
+                        if n == 10 && state == StepState::Done {
+                            self.ledger.transaction(|conn| {
+                                crate::ledger::set_kickoff_state_on(
+                                    conn,
+                                    slot,
+                                    KickoffState::Done,
+                                    None,
+                                    now,
+                                )
+                            })?;
+                        }
+                        Ok(())
+                    });
+                if let Err(e) = moved {
+                    return error(format!("ledger: {e:#}"));
+                }
+            }
+        }
         let answered = self
             .ledger
             .add_report(slot, ReportKind::Report, &text, now)
@@ -407,6 +737,10 @@ impl CoordService {
     /// With `commands`, each must be one outward action, and a draft must
     /// be referenced as `{text_file}` by one of them.
     pub fn request_approval(&self, slot: SlotId, ask: &ApprovalAsk, now: i64) -> Response {
+        // That kind is the kickoff card's own move (#244).
+        if ask.kind.trim() == "kickoff" {
+            return error("kind kickoff is for request_go; give another kind");
+        }
         match self.check_ask(slot, ask) {
             Ok((title, kind, draft, target, notify)) => {
                 let new = NewApproval {
@@ -506,7 +840,7 @@ impl CoordService {
             self.tell(locks, approval.slot, &relay, now)
                 .map_err(|e| anyhow::anyhow!("ledger: {e:#}"))
         } else {
-            self.relay_with_passes(&approval, &decision, locks, now)
+            self.relay_with_passes(&approval, &decision, None, locks, now)
         };
         if let Err(e) = sent {
             // Nothing was sent: leave it on the board.
@@ -518,11 +852,13 @@ impl CoordService {
     }
 
     /// Writes the approved text, then queues the relay and the passes for
-    /// `approval`'s commands together.
+    /// `approval`'s commands together. `extra` goes on the end of the
+    /// relay after a blank line (a kickoff's go line).
     fn relay_with_passes(
         &self,
         approval: &overseer_proto::msg::Approval,
         decision: &ApprovalDecision,
+        extra: Option<&str>,
         locks: &LockService,
         now: i64,
     ) -> anyhow::Result<()> {
@@ -554,6 +890,10 @@ impl CoordService {
             &lines,
             uses_text.then_some(path.as_path()),
         );
+        let relay = match extra {
+            Some(line) => format!("{relay}\n\n{line}"),
+            None => relay,
+        };
         let (id, slot) = (approval.id, approval.slot);
         locks
             .change("approval relay", |conn| {
@@ -718,7 +1058,7 @@ impl CoordService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use overseer_proto::{Relay, RelayKind, RelayState, Sender};
 
@@ -776,7 +1116,16 @@ mod tests {
     }
 
     pub(crate) fn rig() -> Rig {
-        let ledger = Arc::new(Ledger::in_memory());
+        rig_with(Ledger::in_memory())
+    }
+
+    /// `rig` over the ledger file at `path`, as a daemon start opens it.
+    pub(crate) fn rig_on(path: &Path) -> Rig {
+        rig_with(Ledger::open(path).unwrap())
+    }
+
+    fn rig_with(ledger: Ledger) -> Rig {
+        let ledger = Arc::new(ledger);
         let (events, _) = broadcast::channel(64);
         let dir = tempfile::tempdir().unwrap();
         let outward = Outward::new(&crate::outward::DEFAULT_OUTWARD.map(String::from));
@@ -786,6 +1135,7 @@ mod tests {
             "Demo".into(),
             dir.path().join("approvals"),
             outward,
+            AskLimits::default(),
         );
         let locks = LockService::new(
             ledger.clone(),
@@ -878,6 +1228,14 @@ mod tests {
         assert_eq!(
             refusal(r.coord.request_approval(3, &two_lines, 10)),
             "the notify line must be one line"
+        );
+        let kickoff_kind = ApprovalAsk {
+            kind: " kickoff ".into(),
+            ..ask("Fixed.", &[COMMENT])
+        };
+        assert_eq!(
+            refusal(r.coord.request_approval(3, &kickoff_kind, 10)),
+            "kind kickoff is for request_go; give another kind"
         );
         assert!(r.ledger.pending_approvals().unwrap().is_empty());
         // A merge has no text.
