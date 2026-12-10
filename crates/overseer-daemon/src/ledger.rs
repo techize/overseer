@@ -300,8 +300,8 @@ CREATE TABLE IF NOT EXISTS status_round (
 /// What version 21 adds: where an approval goes, who it notifies and the
 /// commands the slot will run (#242), and one pass per approved command.
 /// A pass is usable for [`PASS_SECS`] from the delivery of its approval's
-/// relay (`relay`), is armed by the guard for [`ARMED_SECS`], and is used
-/// once its call ran. `commands` is a JSON array.
+/// relay (`relay`), is armed by the guard for one call, and is used once
+/// that call ran. An armed pass is freed only when its call is refused. `commands` is a JSON array.
 const V21_SCHEMA: &str = "ALTER TABLE approvals ADD COLUMN target TEXT NOT NULL DEFAULT '';
 ALTER TABLE approvals ADD COLUMN notify TEXT NOT NULL DEFAULT '';
 ALTER TABLE approvals ADD COLUMN commands TEXT NOT NULL DEFAULT '[]';
@@ -315,8 +315,8 @@ const VERSION: i64 = 21;
 
 /// How long a pass stays usable after its approval's relay was delivered.
 pub const PASS_SECS: i64 = 900;
-/// How long an armed pass waits for its call to run (or be answered)
-/// before it is free again.
+/// How long after the guard armed a pass its `PermissionRequest` may be
+/// answered. The pass itself stays armed until its call ends.
 pub const ARMED_SECS: i64 = 60;
 
 /// An approved outward command the slot may run once (#242).
@@ -1852,8 +1852,7 @@ impl Ledger {
     }
 
     /// `slot`'s passes for `tool` that a call may arm at `now`: unused, its
-    /// relay delivered less than [`PASS_SECS`] ago, and not armed in the
-    /// last [`ARMED_SECS`].
+    /// relay delivered less than [`PASS_SECS`] ago, and not armed by a call.
     pub fn usable_passes(&self, slot: SlotId, tool: &str, now: i64) -> Result<Vec<Pass>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -1863,7 +1862,7 @@ impl Ledger {
              WHERE p.slot = ?1 AND p.tool = ?2 AND p.used_at IS NULL
                AND r.delivered_at IS NOT NULL AND r.dropped_at IS NULL
                AND r.delivered_at + {PASS_SECS} > ?3
-               AND (p.armed_at IS NULL OR p.armed_at <= ?3 - {ARMED_SECS})
+               AND p.armed_at IS NULL
              ORDER BY p.id"
         ))?;
         let rows = stmt.query_map(rusqlite::params![slot, tool, now], pass_row)?;
@@ -1874,11 +1873,8 @@ impl Ledger {
     /// armed or used it first.
     pub fn arm_pass(&self, id: i64, tool_use_id: Option<&str>, now: i64) -> Result<bool> {
         let n = self.conn().execute(
-            &format!(
-                "UPDATE passes SET armed_at = ?3, armed_tool_use = ?2
-                 WHERE id = ?1 AND used_at IS NULL
-                   AND (armed_at IS NULL OR armed_at <= ?3 - {ARMED_SECS})"
-            ),
+            "UPDATE passes SET armed_at = ?3, armed_tool_use = ?2
+             WHERE id = ?1 AND used_at IS NULL AND armed_at IS NULL",
             rusqlite::params![id, tool_use_id, now],
         )?;
         Ok(n == 1)
@@ -3514,14 +3510,19 @@ mod tests {
     }
 
     #[test]
-    fn an_armed_pass_with_no_answer_frees_after_60s() {
+    fn an_armed_pass_stays_armed_until_used_or_freed() {
         let l = Ledger::in_memory();
         let (_, relay, pass) = approved_pass(&l, "");
         l.mark_relays_delivered(&[relay], 100).unwrap();
         assert!(l.arm_pass(pass, Some("t1"), 200).unwrap());
-        assert!(l.usable_passes(3, "Bash", 259).unwrap().is_empty());
-        assert_eq!(l.usable_passes(3, "Bash", 260).unwrap().len(), 1);
+        // Its call may still be running: no new call may arm it.
+        for now in [260, 900] {
+            assert!(l.usable_passes(3, "Bash", now).unwrap().is_empty());
+            assert!(!l.arm_pass(pass, Some("t2"), now).unwrap());
+        }
+        // The prompt is answered only right after the guard armed it.
         assert!(l.armed_passes(3, "Bash", 260).unwrap().is_empty());
+        assert_eq!(l.use_pass(3, "t1", 900).unwrap().len(), 1, "a late end");
     }
 
     #[test]

@@ -523,14 +523,40 @@ pub fn permission_json(answer: &Response) -> Option<String> {
 /// refused uses or frees an approval pass, so for an outward call it gets
 /// the check's budget rather than the observer's.
 fn deliver_within(ev: &HookEvent, json: &serde_json::Value, outward: &Outward) -> Duration {
+    if ends_outward_call(ev, json, outward) {
+        CHECK_WITHIN
+    } else {
+        DELIVER_WITHIN
+    }
+}
+
+/// True when `ev` is the end (ran, failed or refused) of an outward call.
+fn ends_outward_call(ev: &HookEvent, json: &serde_json::Value, outward: &Outward) -> bool {
     let ends_a_call = matches!(
         ev.event,
         HookKind::PostToolUse | HookKind::PostToolUseFailure | HookKind::PermissionDenied
     );
-    if ends_a_call && json_is_outward(json, outward) {
-        CHECK_WITHIN
-    } else {
-        DELIVER_WITHIN
+    ends_a_call && json_is_outward(json, outward)
+}
+
+/// How a hook event's delivery went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Delivery {
+    Delivered,
+    /// No daemon is listening.
+    Unreachable,
+    /// A daemon was reached but did not answer in time.
+    TimedOut,
+}
+
+/// True when the event is left in the spool for the next daemon: none
+/// listened, or it is an outward call's end that a slow daemon may have
+/// missed (its pass must still be used or freed).
+fn spool_after(delivery: Delivery, ends_outward: bool) -> bool {
+    match delivery {
+        Delivery::Delivered => false,
+        Delivery::Unreachable => true,
+        Delivery::TimedOut => ends_outward,
     }
 }
 
@@ -639,6 +665,7 @@ pub fn run(event: &str) {
         return;
     };
     let within = deliver_within(&ev, &json, &outward);
+    let ends_outward = ends_outward_call(&ev, &json, &outward);
     let Some(rt) = runtime() else {
         return;
     };
@@ -646,7 +673,7 @@ pub fn run(event: &str) {
     // The timeout is built inside the async block: it needs the runtime's
     // timer, which only exists once `block_on` is running.
     let mut said = None;
-    let unreachable = rt.block_on(async {
+    let delivery = rt.block_on(async {
         tokio::time::timeout(within, async {
             match Client::connect(paths::socket_path()).await {
                 Ok(client) => {
@@ -656,13 +683,13 @@ pub fn run(event: &str) {
                         .ok()
                         .as_ref()
                         .and_then(session_start_json);
-                    false
+                    Delivery::Delivered
                 }
-                Err(_) => true,
+                Err(_) => Delivery::Unreachable,
             }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Delivery::TimedOut)
     });
     if let Some(out) = said.filter(|_| ev.event == HookKind::SessionStart) {
         let mut stdout = std::io::stdout().lock();
@@ -670,8 +697,10 @@ pub fn run(event: &str) {
         let _ = stdout.flush();
     }
     // No daemon is listening: leave the event for the next one to apply. A
-    // daemon that answered too slowly was reached, so nothing is spooled.
-    if unreachable {
+    // daemon that answered too slowly was reached, so nothing else is
+    // spooled; an outward call's end is, as its pass depends on it (the
+    // ledger uses a pass once, so a second delivery is harmless).
+    if spool_after(delivery, ends_outward) {
         let _ = spool::append(&paths::state_dir(), &ev);
     }
 }
@@ -1190,6 +1219,15 @@ mod tests {
         assert_eq!(run("PermissionDenied", "bb pr merge 4"), CHECK_WITHIN);
         assert_eq!(run("PostToolUse", "ls"), DELIVER_WITHIN);
         assert_eq!(run("Stop", "bb pr merge 4"), DELIVER_WITHIN);
+    }
+
+    #[test]
+    fn an_outward_end_is_spooled_when_the_daemon_is_slow() {
+        assert!(spool_after(Delivery::Unreachable, false));
+        assert!(spool_after(Delivery::Unreachable, true));
+        assert!(spool_after(Delivery::TimedOut, true));
+        assert!(!spool_after(Delivery::TimedOut, false));
+        assert!(!spool_after(Delivery::Delivered, true));
     }
 
     #[test]

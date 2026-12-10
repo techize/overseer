@@ -148,6 +148,18 @@ impl CoordService {
         OutwardVerdict::Armed
     }
 
+    /// Frees the passes `slot`'s call `tool_use_id` armed when another of
+    /// the guard's checks denied it after the outward check: the call never
+    /// runs, so it costs nothing.
+    pub fn free_call(&self, slot: SlotId, tool_use_id: Option<&str>) {
+        let Some(id) = tool_use_id.filter(|i| !i.is_empty()) else {
+            return;
+        };
+        if let Err(e) = self.ledger.disarm_pass(slot, id) {
+            tracing::warn!("freeing {}'s pass: {e:#}", slot_name(slot));
+        }
+    }
+
     /// The `PermissionRequest` answer: true only when every outward command
     /// in `call` has a pass armed for `slot` in the last minute, and a Bash
     /// line holds nothing else but plain `cd`s. The allow covers the whole
@@ -440,6 +452,43 @@ mod tests {
             .pass_hook(&hook(HookKind::PermissionDenied, "t1"), 115);
         assert_eq!(
             r.coord.check_outward(3, &call, Some("t2"), 120),
+            OutwardVerdict::Armed
+        );
+    }
+
+    #[test]
+    fn an_armed_pass_is_not_reused_by_a_new_call() {
+        let r = rig();
+        approve(&r, "Fixed.", &[COMMENT], 100);
+        let call = bash(&filled(&r));
+        assert_eq!(
+            r.coord.check_outward(3, &call, Some("t1"), 110),
+            OutwardVerdict::Armed
+        );
+        // t1 is slow and its end has not come: still one run only.
+        assert_eq!(
+            r.coord.check_outward(3, &call, Some("t2"), 400),
+            OutwardVerdict::Deny(NOT_APPROVED.into())
+        );
+        r.coord.pass_hook(&hook(HookKind::PostToolUse, "t1"), 500);
+        let reports = r.ledger.slot_reports(3).unwrap();
+        assert!(reports
+            .iter()
+            .any(|x| x.text.starts_with("Ran approved #1")));
+    }
+
+    #[test]
+    fn a_call_our_own_checks_deny_frees_its_pass() {
+        let r = rig();
+        approve(&r, "Fixed.", &[COMMENT], 100);
+        let call = bash(&filled(&r));
+        assert_eq!(
+            r.coord.check_outward(3, &call, Some("t1"), 110),
+            OutwardVerdict::Armed
+        );
+        r.coord.free_call(3, Some("t1"));
+        assert_eq!(
+            r.coord.check_outward(3, &call, Some("t2"), 115),
             OutwardVerdict::Armed
         );
     }

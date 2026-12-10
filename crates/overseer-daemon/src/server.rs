@@ -1682,19 +1682,28 @@ fn handle_frame(
                 outbox.send(Frame::Response { seq, resp });
                 return;
             }
+            // A later deny means the call never runs, so a pass the outward
+            // check armed is freed for the retry.
+            let (slot, call_id) = (check.slot, check.tool_use_id.clone());
             if let Some(b) = ctx.brain {
                 if let Some(resp) = b.check_bash(&check, &b.context().owners) {
+                    if is_deny(&resp) {
+                        ctx.coord.free_call(slot, call_id.as_deref());
+                    }
                     note_guard_refusal(ctx.reentry, ctx.announcer, &refused, &resp);
                     outbox.send(Frame::Response { seq, resp });
                     return;
                 }
             }
             let owned = owned_items(&store.view(), check.slot);
-            let locks = ctx.locks.clone();
+            let (locks, coord) = (ctx.locks.clone(), ctx.coord.clone());
             let outbox = outbox.clone();
             let (reentry, announcer) = (ctx.reentry.clone(), ctx.announcer.clone());
             store.spawn(async move {
                 let resp = locks.check_bash(check, owned).await;
+                if is_deny(&resp) {
+                    coord.free_call(slot, call_id.as_deref());
+                }
                 note_guard_refusal(&reentry, &announcer, &refused, &resp);
                 outbox.send(Frame::Response { seq, resp });
             });
@@ -1891,6 +1900,11 @@ fn guard_refusal(
             id,
         },
     )
+}
+
+/// True when the guard's answer refuses the call.
+fn is_deny(resp: &Response) -> bool {
+    matches!(resp, Response::Verdict { deny: Some(_), .. })
 }
 
 /// A refused command is kept to this many chars, as a hook's detail is.
