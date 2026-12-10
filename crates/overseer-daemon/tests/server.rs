@@ -5889,37 +5889,38 @@ async fn a_newer_plans_kickoff_replaces_the_pending_one() {
         ),
         other => panic!("{other:?}"),
     }
-    let done = c
-        .request(Request::ReportProgress {
+    // S0 cancels it, and S3 can take the new entry.
+    let cancelled = c
+        .request(Request::CancelKickoff {
+            from: Some(0),
             slot: 3,
-            text: "on the fix".into(),
-            step: Some(10),
-            step_state: Some(overseer_proto::StepState::Done),
         })
         .await;
-    assert_eq!(done, Response::Ok);
+    assert!(matches!(cancelled, Response::Text { .. }), "{cancelled:?}");
     assert!(matches!(
         c.propose(Some(0), second.clone()).await,
         Response::Text { .. }
     ));
     assert!(matches!(c.approve(2, second).await, Response::Text { .. }));
     let v = c.locks().await;
-    let to_s3: Vec<_> = v
+    let mut to_s3: Vec<_> = v
         .relays
         .iter()
-        .filter(|r| r.to == 3)
-        .map(|r| (r.kind.clone(), r.state, r.drop_reason.clone()))
+        .filter(|r| r.to == 3 && r.kind != RelayKind::Note)
+        .map(|r| (r.id, r.kind.clone(), r.state, r.drop_reason.clone()))
         .collect();
+    to_s3.sort_by_key(|r| r.0);
+    let to_s3: Vec<_> = to_s3.into_iter().map(|(_, k, s, d)| (k, s, d)).collect();
+    // Each plan's brief, then its kickoff steps on their own.
+    let dropped = (
+        RelayKind::Kickoff { plan: 1 },
+        RelayState::Dropped,
+        Some("replaced by plan 2's kickoff".to_string()),
+    );
+    let pending = (RelayKind::Kickoff { plan: 2 }, RelayState::Pending, None);
     assert_eq!(
         to_s3,
-        vec![
-            (RelayKind::Kickoff { plan: 2 }, RelayState::Pending, None),
-            (
-                RelayKind::Kickoff { plan: 1 },
-                RelayState::Dropped,
-                Some("replaced by plan 2's kickoff".to_string())
-            ),
-        ]
+        vec![dropped.clone(), dropped, pending.clone(), pending]
     );
     // Only plan 2's kickoff is typed in once S3 is idle.
     c.hook(hook(3, HookKind::Stop)).await;

@@ -311,6 +311,26 @@ pub fn kickoff_for(
     }
 }
 
+/// Where a running slot's kickoff brief has the steps: they follow in a
+/// relay of their own (#244).
+pub const STEPS_FOLLOW: &str = "The kickoff steps come in the next message from Overseer.";
+
+/// The relays for a running slot's kickoff: the brief, then the kickoff
+/// steps on their own when the entry starts a kickoff. Refused when one is
+/// over the relay limit.
+pub fn running_kickoff_relays(brief: String, steps: Option<String>) -> Result<Vec<String>, String> {
+    let relays: Vec<String> = std::iter::once(brief).chain(steps).collect();
+    for r in &relays {
+        let n = r.chars().count();
+        if n > RELAY_MAX {
+            return Err(format!(
+                "kickoff is {n} characters; the limit is {RELAY_MAX}"
+            ));
+        }
+    }
+    Ok(relays)
+}
+
 fn error(message: impl Into<String>) -> Response {
     Response::Error {
         message: message.into(),
@@ -658,6 +678,8 @@ impl CoordService {
             }
             None => None,
         };
+        // A running slot gets the steps in a relay of their own, so a long
+        // plan and the steps each stay under the relay limit.
         let kickoff = kickoff_for(
             template,
             ps,
@@ -666,20 +688,40 @@ impl CoordService {
             worktree.as_deref(),
             &ctx.brain_dir,
             &ctx.current_session,
-            steps.as_ref().map(|(s, c)| (s.as_str(), c.as_str())),
+            steps
+                .as_ref()
+                .map(|(s, c)| (if running { STEPS_FOLLOW } else { s.as_str() }, c.as_str())),
         );
         if running {
-            let n = kickoff.chars().count();
-            if n > RELAY_MAX {
-                out.push(skipped(
-                    "kickoff",
-                    &format!("kickoff is {n} characters; the limit is {RELAY_MAX}"),
-                ));
-                return;
-            }
+            let relays = match running_kickoff_relays(kickoff, steps.map(|(s, _)| s)) {
+                Ok(r) => r,
+                Err(e) => {
+                    // The slot never hears of it, so its kickoff goes too.
+                    if let Err(e) = self.drop_kickoff(slot, &ctx.locks, now) {
+                        tracing::warn!("cancelling {name}'s kickoff: {e:#}");
+                    }
+                    self.announce();
+                    out.push(skipped("kickoff", &e));
+                    return;
+                }
+            };
             let kind = overseer_proto::RelayKind::Kickoff { plan };
-            match self.tell_as(&ctx.locks, slot, &kickoff, &kind, now) {
-                Ok(_) => out.push(format!("{name}: kickoff queued")),
+            let queued = ctx.locks.change("coordinator relay", |conn| {
+                for text in &relays {
+                    super::queue_kind_on(
+                        conn,
+                        &overseer_proto::msg::Sender::Overseer,
+                        slot,
+                        text,
+                        None,
+                        &kind,
+                        now,
+                    )?;
+                }
+                Ok(())
+            });
+            match queued {
+                Ok(()) => out.push(format!("{name}: kickoff queued")),
                 Err(e) => out.push(skipped("kickoff", &format!("ledger: {e:#}"))),
             }
             return;
@@ -1228,6 +1270,47 @@ mod tests {
         assert!(text
             .trim_end()
             .ends_with("Report back here when you finish a step."));
+    }
+
+    #[test]
+    fn a_long_plan_for_a_running_slot_sends_the_steps_on_their_own() {
+        let mut s = slot(3);
+        s.items = vec!["DEMO-12".into()];
+        s.kickoff = "Start with the parser. ".repeat(MAX_KICKOFF / 23);
+        assert!(s.kickoff.chars().count() <= MAX_KICKOFF);
+        let items = [item("DEMO-12", ItemKind::Ticket, None, Some(3))];
+        let steps = steps_for(crate::launch::KICKOFF_STEPS, "DEMO-12");
+        let context = context_line(Some(7), true);
+        let brief = |inline: bool| {
+            let first: &str = if inline { &steps } else { STEPS_FOLLOW };
+            kickoff_for(
+                template(),
+                &s,
+                &items,
+                &["repo:demo-api:main".to_string()],
+                Some(Path::new("/wt/demo-api-demo-12-fix-timeout")),
+                Path::new("/b"),
+                Path::new("/home/x/CURRENT_SESSION.md"),
+                Some((first, &context)),
+            )
+        };
+        // Inlined, the steps would pass the relay limit.
+        assert!(brief(true).chars().count() > RELAY_MAX);
+        let relays = running_kickoff_relays(brief(false), Some(steps.clone())).unwrap();
+        assert_eq!(relays.len(), 2);
+        assert!(relays.iter().all(|r| r.chars().count() <= RELAY_MAX));
+        assert!(relays[0].contains(STEPS_FOLLOW), "{}", relays[0]);
+        assert!(relays[0].contains("ask #7"), "{}", relays[0]);
+        assert_eq!(relays[1], steps);
+        // No kickoff, one relay; still too long, refused.
+        assert_eq!(running_kickoff_relays("Hi.".into(), None).unwrap(), ["Hi."]);
+        assert_eq!(
+            running_kickoff_relays("x".repeat(RELAY_MAX + 1), None),
+            Err(format!(
+                "kickoff is {} characters; the limit is {RELAY_MAX}",
+                RELAY_MAX + 1
+            ))
+        );
     }
 
     #[test]
