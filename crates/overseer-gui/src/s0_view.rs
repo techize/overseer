@@ -17,9 +17,6 @@ use crate::app::{colors, OverseerApp};
 use crate::approval_view::{button, preview};
 use crate::start_dialog::{edit_key, DialogKey, TextField};
 
-/// Characters of a question shown on a log line before it is cut.
-const QUESTION_WIDTH: usize = 80;
-
 /// One ask waiting on you.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EscalationRow {
@@ -89,7 +86,7 @@ pub struct LogLine {
     pub time: String,
     pub who: String,
     pub item: Option<String>,
-    /// The question's first line, cut to 80 characters.
+    /// The whole question on one line; the row wraps it.
     pub question: String,
     pub answer: String,
     pub source: String,
@@ -114,6 +111,11 @@ fn one_line(text: &str, width: usize) -> String {
     }
 }
 
+/// `text` on one line: its lines joined by spaces, nothing cut.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The answered and settled asks newest first: the log S0 keeps for the
 /// day. `live` holds the slots whose session can still be told; `clock`
 /// gives a time of day.
@@ -133,7 +135,7 @@ pub fn log_lines(view: &CoordView, live: &[SlotId], clock: impl Fn(i64) -> Strin
                 time: clock(a.answered_at.unwrap_or(a.at)),
                 who: slot_name(a.slot),
                 item: a.item.clone(),
-                question: one_line(&a.question, QUESTION_WIDTH),
+                question: flat(&a.question),
                 answer: if answer.trim().is_empty() {
                     "left idle on purpose".into()
                 } else {
@@ -154,9 +156,9 @@ pub fn log_lines(view: &CoordView, live: &[SlotId], clock: impl Fn(i64) -> Strin
         .collect()
 }
 
-/// The log's heading: `S0 decisions today: 9`.
+/// The log's heading: `S0 DECISIONS · 9 today`.
 pub fn log_title(n: usize) -> String {
-    format!("S0 decisions today: {n}")
+    format!("S0 DECISIONS \u{b7} {n} today")
 }
 
 /// One kickoff card waiting for go.
@@ -241,18 +243,7 @@ pub fn kickoff_cards(
                 age: age_text(now - k.step_since),
                 plan,
                 more,
-                checks: k
-                    .checks
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "{}: {} (criterion {})",
-                            c.command.trim(),
-                            c.passes.trim(),
-                            c.criterion.trim()
-                        )
-                    })
-                    .collect(),
+                checks: k.checks.iter().map(check_text).collect(),
                 approvals: k
                     .approvals
                     .iter()
@@ -278,6 +269,16 @@ pub fn kickoff_cards(
             }
         })
         .collect()
+}
+
+/// A done check: `cargo test retry: all pass, criterion: 1`; the
+/// criterion is left out when there is none.
+pub fn check_text(c: &overseer_proto::DoneCheck) -> String {
+    let head = format!("{}: {}", c.command.trim(), c.passes.trim());
+    match c.criterion.trim() {
+        "" => head,
+        crit => format!("{head}, criterion: {crit}"),
+    }
 }
 
 /// The slot header's kickoff text, `kickoff 3/10 prep`, while it runs.
@@ -477,14 +478,31 @@ fn heading(who: String, number: String, age: String, title: String) -> gpui::Div
                 .child(number),
         )
         .child(div().flex_none().text_color(rgb(colors::MUTED)).child(age))
+        .child(title_cell(title))
+}
+
+/// A row's bold title that takes the room the row has left and ends in an
+/// ellipsis when it does not fit. The text sits in an absolute child, so
+/// it is measured at the cell's final width: GPUI keeps the first
+/// measurement of a line that does not wrap, which in a flex row is the
+/// whole row, and then clips the text with no ellipsis. An invisible line
+/// gives the cell its height.
+pub(crate) fn title_cell(title: impl Into<gpui::SharedString>) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .relative()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(div().invisible().child("Xg"))
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.))
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
                 .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(colors::TEXT))
-                .child(title),
+                .child(title.into()),
         )
 }
 
@@ -742,6 +760,7 @@ impl OverseerApp {
                     .filter(|e| Some(e.id) == move_id);
                 let buttons =
                     div()
+                        .flex_none()
                         .flex()
                         .gap_1()
                         .child(button(("kickoff-go", n), "Go", colors::ACCENT).on_click(
@@ -841,7 +860,8 @@ impl OverseerApp {
             .collect()
     }
 
-    /// The S0 decisions log: its title, then the lines when open.
+    /// The S0 decisions log, a section of its own: its title, then the
+    /// lines when open.
     pub(crate) fn render_s0_log(
         &self,
         lines: Vec<LogLine>,
@@ -920,7 +940,22 @@ impl OverseerApp {
         } else {
             Vec::new()
         };
-        Some(div().flex().flex_col().gap_1().child(toggle).children(rows))
+        // Its own neutral section below the needs-you box: these are
+        // decided, not waiting.
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.))
+                .bg(rgb(colors::CARD))
+                .border_1()
+                .border_color(rgb(colors::BORDER))
+                .text_xs()
+                .child(toggle)
+                .children(rows),
+        )
     }
 }
 
@@ -1067,8 +1102,11 @@ mod tests {
             "newest first, answered and settled only"
         );
         assert_eq!(lines[0].by, "S0's default");
-        assert_eq!(lines[0].question.chars().count(), 80);
-        assert!(lines[0].question.ends_with("..."));
+        assert_eq!(
+            lines[0].question,
+            format!("{} more", "q".repeat(100)),
+            "the whole question on one line, for the row to wrap"
+        );
         assert_eq!(lines[0].time, "t650");
         assert_eq!(lines[1].overrule.as_deref(), Some("Use jitter too."));
         assert!(!lines[1].can_overrule);
@@ -1090,7 +1128,7 @@ mod tests {
 
     #[test]
     fn log_title_counts_today() {
-        assert_eq!(log_title(9), "S0 decisions today: 9");
+        assert_eq!(log_title(9), "S0 DECISIONS \u{b7} 9 today");
     }
 
     fn kickoff(slot: SlotId) -> Kickoff {
@@ -1172,7 +1210,12 @@ mod tests {
         );
         assert_eq!(c.plan, "Add backoff.\nThen jitter.\nThen docs.");
         assert!(c.more);
-        assert_eq!(c.checks, ["cargo test retry: all pass (criterion 1)"]);
+        assert_eq!(c.checks, ["cargo test retry: all pass, criterion: 1"]);
+        let bare = DoneCheck {
+            criterion: " ".into(),
+            ..kickoff(3).checks[0].clone()
+        };
+        assert_eq!(check_text(&bare), "cargo test retry: all pass");
         assert_eq!(
             c.approvals,
             ["PR into main, demo-api, notifies team default"]

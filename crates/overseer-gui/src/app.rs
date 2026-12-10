@@ -544,6 +544,8 @@ pub struct OverseerApp {
     pub(crate) reply_focus: FocusHandle,
     /// The pane's entries, kept at the bottom as they grow unless scrolled up.
     pub(crate) pane_scroll: gpui::ScrollHandle,
+    /// The board column's scroll position.
+    pub(crate) board_scroll: gpui::ScrollHandle,
     /// The slot, session and entry count the pane last drew, so new entries
     /// can be told from a redraw.
     pub(crate) pane_seen: (SlotId, String, usize),
@@ -698,6 +700,7 @@ impl OverseerApp {
             pane_drag: None,
             reply_focus: cx.focus_handle(),
             pane_scroll: gpui::ScrollHandle::new(),
+            board_scroll: gpui::ScrollHandle::new(),
             pane_seen: (SlotId::MAX, String::new(), 0),
             timeline_open: false,
             notified_push: None,

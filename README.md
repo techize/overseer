@@ -605,7 +605,7 @@ trimming):
   Dock count, until it changes: a new occurrence or a new text brings it
   back. `overseer ctl attention` prints the same list (`--json` for scripts,
   `--all` to list dismissed rows too).
-- The `WAITING FOR YOUR APPROVAL` list under it shows the drafts slots
+- The `NEEDS YOU` list under it shows the drafts slots
   asked you to approve with the `request_approval` tool before an
   outward-facing write (a ticket comment, a chat message, a merge, a deploy
   step): slot, age, title, then `To:` (where it goes), `Notifies:` (who is
@@ -665,8 +665,9 @@ trimming):
   hands out new work, leaves it idle on purpose, or sends it on to you.
   A slot picked up three times in 30 minutes without new progress comes
   to you as off track. Each card says why its slot is idle, for example
-  `waiting on S0 (ask #7, 2m)` or `done, PR #44 up`.
-- `S0 decisions today` under the list folds open to every answer S0 (or
+  `waiting on S0 (ask #7, 2m)` or `done, PR #44 up`; while S0 holds it the
+  badge says `Waiting on S0` rather than `Your turn`.
+- The `S0 DECISIONS` section below the list folds open to every answer S0 (or
   you) gave today, newest first: time, slot, question, answer, source and
   who answered. Overrule sends a correction to the slot and marks the
   line; it is off for a slot that has ended.

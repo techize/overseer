@@ -117,10 +117,7 @@ pub fn rows(view: &CoordView, open: &HashSet<i64>, sent: &HashSet<i64>, now: i64
             } else {
                 preview(&a.draft)
             };
-            let title = match a.kind.as_str() {
-                "" | "write" => a.title.clone(),
-                kind => format!("{} ({kind})", a.title),
-            };
+            let title = row_title(&a.title, &a.kind);
             Row {
                 id: a.id,
                 at: a.at,
@@ -252,6 +249,17 @@ impl ApprovalEdit {
             }
             None => decide(self.id, ApprovalDecision::Edit { text }),
         })
+    }
+}
+
+/// A row's title with its kind after it, `Merge DEMO-3 (merge)`, unless
+/// the kind is a plain write or the title already starts with it.
+pub fn row_title(title: &str, kind: &str) -> String {
+    let first = title.split_whitespace().next().unwrap_or("");
+    match kind {
+        "" | "write" => title.to_string(),
+        k if first.eq_ignore_ascii_case(k) => title.to_string(),
+        k => format!("{title} ({k})"),
     }
 }
 
@@ -396,20 +404,16 @@ impl OverseerApp {
             &crate::s0_view::live_slots(&self.slots),
             overseer_proto::build::local_hhmm,
         );
-        if rows.is_empty()
-            && queued.is_empty()
-            && escalations.is_empty()
-            && cards.is_empty()
-            && log.is_empty()
-        {
-            return None;
+        let log = self.render_s0_log(log, cx);
+        if rows.is_empty() && queued.is_empty() && escalations.is_empty() && cards.is_empty() {
+            return log;
         }
         let waiting = rows.len() + escalations.len() + cards.len();
         let header = div()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(colors::ORANGE))
-            .child(format!("WAITING FOR YOUR APPROVAL \u{b7} {waiting}"));
+            .child(format!("NEEDS YOU \u{b7} {waiting}"));
         let rows_left = waiting > 0;
         let order = needs_you(
             &escalations.iter().map(|e| e.at).collect::<Vec<_>>(),
@@ -426,7 +430,6 @@ impl OverseerApp {
             .into_iter()
             .map(Some)
             .collect();
-        let log = self.render_s0_log(log, cx);
         let mut lines: Vec<Option<gpui::Div>> = rows
             .into_iter()
             .enumerate()
@@ -511,15 +514,7 @@ impl OverseerApp {
                                 .text_color(rgb(colors::MUTED))
                                 .child(r.age),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors::TEXT))
-                                .child(r.title),
-                        )
+                        .child(crate::s0_view::title_cell(r.title))
                         .child(buttons),
                 );
                 let row = row.child(scope);
@@ -538,29 +533,34 @@ impl OverseerApp {
                 NeedsYou::Approval(i) => lines.get_mut(i)?.take(),
             })
             .collect();
+        let needs_box = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .bg(rgb(colors::CARD))
+            .border_1()
+            .border_color(rgb(if rows_left {
+                colors::ORANGE
+            } else {
+                colors::BORDER
+            }))
+            .child(header)
+            .children(needs)
+            .children(queued.into_iter().map(|q| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors::TEXT_DIM))
+                    .whitespace_normal()
+                    .child(q)
+            }));
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p_2()
-                .rounded(px(6.))
-                .bg(rgb(colors::CARD))
-                .border_1()
-                .border_color(rgb(if rows_left {
-                    colors::ORANGE
-                } else {
-                    colors::BORDER
-                }))
-                .child(header)
-                .children(needs)
-                .children(queued.into_iter().map(|q| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors::TEXT_DIM))
-                        .whitespace_normal()
-                        .child(q)
-                }))
+                .gap_3()
+                .child(needs_box)
                 .children(log),
         )
     }
@@ -677,6 +677,25 @@ mod tests {
         assert_eq!(rows[1].title, "Comment on DEMO-2 (merge)");
         assert_eq!(rows[1].age, age_text(300));
         assert!(rows.iter().all(|r| !r.more));
+    }
+
+    #[test]
+    fn row_title_leaves_out_a_kind_the_title_already_says() {
+        assert_eq!(
+            row_title("Comment on DEMO-12", "comment"),
+            "Comment on DEMO-12"
+        );
+        assert_eq!(row_title("MERGE demo-api #4", "merge"), "MERGE demo-api #4");
+        assert_eq!(
+            row_title("Comment on DEMO-12", "merge"),
+            "Comment on DEMO-12 (merge)"
+        );
+        assert_eq!(
+            row_title("Commentary for DEMO-3", "comment"),
+            "Commentary for DEMO-3 (comment)"
+        );
+        assert_eq!(row_title("Fix the loop", "write"), "Fix the loop");
+        assert_eq!(row_title("Fix the loop", ""), "Fix the loop");
     }
 
     #[test]

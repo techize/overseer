@@ -6,7 +6,8 @@
 //! without a window.
 //!
 //! A running claude slot also carries its hook-reported activity: the badge
-//! then says Working, Needs you or Your turn with the time in that state, and a
+//! then says Working, Needs you or Your turn (Waiting on S0 while S0 holds
+//! the idle slot) with the time in that state, and a
 //! line under the cwd says what it is doing or why it needs you. A running
 //! slot without activity (any other command) keeps the plain Running badge,
 //! with its command (`htop`) on the line under the cwd.
@@ -406,6 +407,32 @@ pub fn activity_state(a: &Activity, now: i64) -> String {
     format!("{word} {}", format_elapsed(now - a.since))
 }
 
+/// Whether an idle slot's reason says S0 holds it: an open ask or an idle
+/// pickup (#244).
+pub fn waits_on_s0(idle_reason: Option<&str>) -> bool {
+    idle_reason.is_some_and(|r| r.trim_start().starts_with("waiting on S0"))
+}
+
+/// The badge text: [`activity_state`], except that an idle slot S0 holds
+/// says `Waiting on S0` with the same timer rather than `Your turn`.
+pub fn badge_state(a: &Activity, idle_reason: Option<&str>, now: i64) -> String {
+    if a.kind == ActivityKind::Idle && waits_on_s0(idle_reason) {
+        format!("Waiting on S0 {}", format_elapsed(now - a.since))
+    } else {
+        activity_state(a, now)
+    }
+}
+
+/// The kickoff step's colour on the slot header: muted while it runs as
+/// it should, the warning colour only when the step is blocked.
+pub fn kickoff_color(blocked: bool) -> u32 {
+    if blocked {
+        colors::ORANGE
+    } else {
+        colors::MUTED
+    }
+}
+
 /// The line that says what the session is up to: the tool while working,
 /// the reason while it needs you, and while idle only what the turn left
 /// running or scheduled (the last tool is stale by then).
@@ -486,6 +513,8 @@ pub struct HeaderLine {
     pub limit: Option<(String, u32)>,
     /// The kickoff step while one runs: `kickoff 3/10 prep` (#244).
     pub kickoff: Option<String>,
+    /// The kickoff step is blocked, so its text shows as a warning.
+    pub kickoff_blocked: bool,
 }
 
 /// The header line for slot `id`, given the repo and branch its checkout
@@ -521,6 +550,8 @@ pub fn header_line(
     let limit = usage.and_then(limit_chip);
     let context_hover = context.and(usage).and_then(context_hover);
     let usage = usage.and_then(usage_text);
+    let kickoff_blocked =
+        kickoff.is_some_and(|k| k.step_state == overseer_proto::StepState::Blocked);
     let kickoff = kickoff.and_then(crate::s0_view::step_text);
     (ticket.is_some()
         || kickoff.is_some()
@@ -537,6 +568,7 @@ pub fn header_line(
         usage,
         limit,
         kickoff,
+        kickoff_blocked,
     })
 }
 
@@ -744,11 +776,12 @@ pub fn card_model(
                         } else {
                             "●"
                         },
-                        activity_state(a, now)
+                        badge_state(a, idle_reason.as_deref(), now)
                     ),
                     match a.kind {
                         ActivityKind::Working => Tone::Working,
                         ActivityKind::NeedsYou => Tone::NeedsYou,
+                        ActivityKind::Idle if waits_on_s0(idle_reason.as_deref()) => Tone::Idle,
                         ActivityKind::Idle => Tone::YourTurn,
                     },
                     activity_detail(a),
@@ -1272,10 +1305,12 @@ fn render_header_line(
                         .child(title),
                 )
         }))
-        .children(
-            l.kickoff
-                .map(|k| div().flex_none().text_color(rgb(colors::ORANGE)).child(k)),
-        )
+        .children(l.kickoff.map(|k| {
+            div()
+                .flex_none()
+                .text_color(rgb(kickoff_color(l.kickoff_blocked)))
+                .child(k)
+        }))
         .children(l.branch.map(|b| {
             div()
                 .min_w(px(0.))
@@ -1611,6 +1646,7 @@ impl OverseerApp {
         let timeline = self.render_timeline(now, cx);
         let kanban = self.render_kanban(now, cx);
         div()
+            .id("board")
             .key_context("Board")
             .track_focus(&self.board_focus)
             .on_action(cx.listener(|this, _: &crate::app::SelectLeft, _, cx| {
@@ -1653,6 +1689,9 @@ impl OverseerApp {
                 cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.end_kanban_drag(cx)),
             )
             .size_full()
+            // Everything stays reachable however many items need you.
+            .overflow_y_scroll()
+            .track_scroll(&self.board_scroll)
             .flex()
             .flex_col()
             .gap_3()
@@ -1662,6 +1701,7 @@ impl OverseerApp {
                     .flex()
                     .justify_between()
                     .items_center()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
@@ -2046,6 +2086,13 @@ mod tests {
         };
         let line = header_line(&no_work(), 3, None, None, None, Some(&k)).unwrap();
         assert_eq!(line.kickoff.as_deref(), Some("kickoff 3/10 prep"));
+        assert!(!line.kickoff_blocked);
+        let blocked = Kickoff {
+            step_state: overseer_proto::StepState::Blocked,
+            ..k.clone()
+        };
+        let line = header_line(&no_work(), 3, None, None, None, Some(&blocked)).unwrap();
+        assert!(line.kickoff_blocked);
         let done = Kickoff {
             state: overseer_proto::KickoffState::Done,
             ..k
@@ -2054,6 +2101,56 @@ mod tests {
             header_line(&no_work(), 3, None, None, None, Some(&done)),
             None
         );
+    }
+
+    #[test]
+    fn a_slot_s0_holds_is_not_your_turn() {
+        let a = Activity {
+            kind: ActivityKind::Idle,
+            since: 100,
+            ..running(3, Some(ActivityKind::Idle)).activity.unwrap()
+        };
+        assert_eq!(
+            badge_state(&a, Some("waiting on S0 (idle pickup, 2m)"), 224),
+            "Waiting on S0 2m 04s"
+        );
+        assert_eq!(
+            badge_state(&a, Some("waiting on S0 (ask #7, 2m)"), 224),
+            "Waiting on S0 2m 04s"
+        );
+        assert_eq!(badge_state(&a, Some("idle"), 224), "Your turn 2m 04s");
+        assert_eq!(badge_state(&a, None, 224), "Your turn 2m 04s");
+        let working = Activity {
+            kind: ActivityKind::Working,
+            ..a
+        };
+        assert_eq!(
+            badge_state(&working, Some("waiting on S0 (ask #7, 2m)"), 224),
+            "Working 2m 04s"
+        );
+
+        let mut c = no_coord();
+        c.slots = vec![overseer_proto::SlotCoord {
+            slot: 3,
+            last_decision: None,
+            idle_reason: Some("waiting on S0 (idle pickup, 0m)".into()),
+        }];
+        let m = card_model(
+            &running(3, Some(ActivityKind::Idle)),
+            10,
+            None,
+            &no_work(),
+            &no_locks(),
+            &c,
+        );
+        assert!(m.badge.contains("Waiting on S0"), "{}", m.badge);
+        assert_eq!(m.tone, Tone::Idle);
+    }
+
+    #[test]
+    fn kickoff_progress_is_muted_unless_blocked() {
+        assert_eq!(kickoff_color(false), colors::MUTED);
+        assert_eq!(kickoff_color(true), colors::ORANGE);
     }
 
     #[test]
