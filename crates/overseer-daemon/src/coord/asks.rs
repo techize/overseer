@@ -494,8 +494,9 @@ impl CoordService {
         }
     }
 
-    /// `AnswerAsk`: the user answers escalated ask `id`. The first answer
-    /// settles it; a second finds nothing waiting.
+    /// `AnswerAsk`: the user answers escalated ask `id`, or with an answer
+    /// one still with S0. The first answer settles it; a second finds
+    /// nothing waiting.
     pub fn answer_ask(
         &self,
         id: i64,
@@ -521,10 +522,19 @@ impl CoordService {
             AskReply::GoWithYours => AskReply::GoWithYours,
         };
         let done = locks.change("answer escalation", |conn| {
+            // An answer may also take an ask still with S0 (#251); a
+            // pointer or S0's default needs it with the user.
             let a = match ask_on(conn, id)? {
                 Some(a) if a.state == AskState::Escalated => a,
+                Some(a) if a.state == AskState::Open && matches!(reply, AskReply::Answer { .. }) => {
+                    a
+                }
                 _ => return Ok(Err(format!("ask #{id} is not waiting"))),
             };
+            let with_s0 = a.state == AskState::Open;
+            // Nothing typed in suits only an ask Overseer filed that does
+            // not block: an idle pickup or a context ask.
+            let may_close = a.kind == AskKind::Idle || (a.by_daemon && !a.blocking);
             match &reply {
                 AskReply::GoWithYours => {
                     let Some(default) = a.default_answer.as_deref() else {
@@ -545,7 +555,7 @@ impl CoordService {
                     }
                     relay_on(conn, a.slot, id, &go_with_yours_relay(id, default), now)?;
                 }
-                AskReply::Answer { text } if text.is_empty() && a.kind != AskKind::Idle => {
+                AskReply::Answer { text } if text.is_empty() && !may_close => {
                     return Ok(Err("the answer is empty".into()));
                 }
                 // Leave idle: settled, nothing typed in, so the slot starts
@@ -563,6 +573,9 @@ impl CoordService {
                     )? {
                         return Ok(Err(format!("ask #{id} is not waiting")));
                     }
+                    if with_s0 {
+                        drop_ask_relays_on(conn, id, "answered by the user", now)?;
+                    }
                 }
                 AskReply::Answer { text } => {
                     if !answer_ask_on(
@@ -576,6 +589,9 @@ impl CoordService {
                         now,
                     )? {
                         return Ok(Err(format!("ask #{id} is not waiting")));
+                    }
+                    if with_s0 {
+                        drop_ask_relays_on(conn, id, "answered by the user", now)?;
                     }
                     relay_on(conn, a.slot, id, &user_answer_relay(id, text), now)?;
                     if s0_live {
@@ -1327,6 +1343,82 @@ mod tests {
         ask(&r, AskKind::Next, true, false);
         assert_eq!(
             refusal(r.coord.answer_ask(2, &leave, false, &r.locks, 30)),
+            "the answer is empty"
+        );
+    }
+
+    #[test]
+    fn the_user_can_answer_an_ask_still_with_s0() {
+        let r = rig();
+        let new = NewAsk {
+            slot: 3,
+            item: None,
+            kind: AskKind::Idle,
+            question: "S3 ended its turn and has been idle 1m.",
+            blocking: false,
+            by_daemon: true,
+        };
+        let id = r.coord.file_ask(&new, true, &r.locks, 5).unwrap();
+        assert_eq!(pending(&r, 0).len(), 1);
+        let reply = AskReply::Answer {
+            text: "Take DEMO-13 next.".into(),
+        };
+        assert_eq!(
+            r.coord.answer_ask(id, &reply, true, &r.locks, 20),
+            Response::Ok
+        );
+        let a = r.ledger.ask(id).unwrap().unwrap();
+        assert_eq!(
+            (a.state, a.answered_by, a.answer.as_deref()),
+            (
+                AskState::Settled,
+                Some(AnsweredBy::User),
+                Some("Take DEMO-13 next.")
+            )
+        );
+        assert_eq!(
+            texts(&r, 3),
+            ["The user answers ask #1: Take DEMO-13 next."]
+        );
+        // The question to S0 is dropped untyped; S0 hears the answer.
+        assert_eq!(
+            texts(&r, 0),
+            ["FYI: the user answered S3's ask #1 directly: Take DEMO-13 next."]
+        );
+        // A pointer still needs the ask to be with the user.
+        ask(&r, AskKind::Next, true, true);
+        let pointer = AskReply::Pointer {
+            text: "the wiki".into(),
+        };
+        assert_eq!(
+            refusal(r.coord.answer_ask(2, &pointer, true, &r.locks, 30)),
+            "ask #2 is not waiting"
+        );
+    }
+
+    #[test]
+    fn the_user_can_dismiss_a_context_ask() {
+        let r = rig();
+        let id = context(&r);
+        let before = pending(&r, 3).len();
+        let leave = AskReply::Answer {
+            text: String::new(),
+        };
+        assert_eq!(
+            r.coord.answer_ask(id, &leave, true, &r.locks, 20),
+            Response::Ok
+        );
+        assert_eq!(pending(&r, 3).len(), before);
+        assert!(pending(&r, 0).is_empty());
+        let a = r.ledger.ask(id).unwrap().unwrap();
+        assert_eq!(
+            (a.state, a.answered_by),
+            (AskState::Settled, Some(AnsweredBy::User))
+        );
+        // The slot's own ask still needs words.
+        ask(&r, AskKind::Next, true, true);
+        assert_eq!(
+            refusal(r.coord.answer_ask(2, &leave, true, &r.locks, 30)),
             "the answer is empty"
         );
     }
