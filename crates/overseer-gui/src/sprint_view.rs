@@ -19,8 +19,8 @@ const DAY: i64 = 86_400;
 /// Height of the kanban block. Fixed so the board never grows with the
 /// ticket count: the header, the six session cards and this fit a 1440 by
 /// 900 window, and each column scrolls inside it.
-/// Rows the PR panel shows before `+N more`.
-const MAX_PR_ROWS: usize = 8;
+/// The PR list's height before it scrolls.
+const PR_LIST_MAX_H: f32 = 320.;
 
 /// The tickets in the sprint list: tickets still in the list, without the
 /// placeholders made from bead titles.
@@ -393,10 +393,47 @@ pub struct PrRow {
     pub slots: Vec<SlotId>,
     /// `1H 1AI`, or empty with no approvals or no participants read.
     pub approvals: String,
-    /// Approved enough to merge.
-    pub ready: bool,
+    pub state: PrState,
+}
+
+/// Where a PR stands on review, as the panel shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    /// Bitbucket gave no reviews (no token: `bb` does not report them).
+    Unknown,
+    /// Not enough approvals to merge yet.
+    Waiting,
+    /// Enough approvals to merge.
+    Approved,
     /// Someone asked for changes.
-    pub changes: bool,
+    Changes,
+}
+
+impl PrState {
+    pub fn of(p: &PullRequest) -> PrState {
+        match p.approvals {
+            None => PrState::Unknown,
+            Some(a) if a.changes_requested => PrState::Changes,
+            Some(a) if a.ready() => PrState::Approved,
+            Some(_) => PrState::Waiting,
+        }
+    }
+
+    /// The row's word, with the approvals so far after it: `approved 2H`,
+    /// `waiting 1H`, `waiting`; empty when unknown.
+    pub fn label(self, approvals: &str) -> String {
+        let word = match self {
+            PrState::Unknown => return String::new(),
+            PrState::Waiting => "waiting",
+            PrState::Approved => "approved",
+            PrState::Changes => "changes requested",
+        };
+        if approvals.is_empty() {
+            word.to_string()
+        } else {
+            format!("{word} {approvals}")
+        }
+    }
 }
 
 /// The Running or Resumable slot owning `ticket`, if any: the same owners
@@ -457,22 +494,18 @@ fn branch_slots(pr: &PullRequest, branches: &[SlotBranch]) -> Vec<SlotId> {
     ids
 }
 
-/// Open PRs ready to merge first, then oldest first (no date last), at
-/// most 8, and how many are left. A row is linked to every slot on its
-/// branch, or else to its ticket's owner while that slot is Running or
-/// Resumable.
+/// Every open PR, approved ones first, then oldest first (no date last).
+/// A row is linked to every slot on its branch, or else to its ticket's
+/// owner while that slot is Running or Resumable.
 pub fn pr_rows(
     view: &WorkView,
     slots: &[SlotInfo],
     branches: &[SlotBranch],
     now: i64,
-) -> (Vec<PrRow>, usize) {
+) -> Vec<PrRow> {
     let mut prs: Vec<_> = view.prs.iter().collect();
     prs.sort_by_key(|p| (!pr_ready(p), p.created.is_none(), p.created));
-    let more = prs.len().saturating_sub(MAX_PR_ROWS);
-    prs.truncate(MAX_PR_ROWS);
-    let rows = prs
-        .into_iter()
+    prs.into_iter()
         .map(|p| PrRow {
             repo: p.repo.clone(),
             id: p.id,
@@ -494,11 +527,17 @@ pub fn pr_rows(
                 }
             },
             approvals: p.approvals.map(|a| a.badge()).unwrap_or_default(),
-            ready: pr_ready(p),
-            changes: p.approvals.is_some_and(|a| a.changes_requested),
+            state: PrState::of(p),
         })
-        .collect();
-    (rows, more)
+        .collect()
+}
+
+/// Said once under the list when some PRs' reviews could not be read, so
+/// a blank row is not taken for one waiting on approval.
+pub fn pr_unknown_note(view: &WorkView) -> Option<&'static str> {
+    view.prs.iter().any(|p| p.approvals.is_none()).then_some(
+        "Approvals unknown: save a Bitbucket token in Settings to see approved and waiting",
+    )
 }
 
 /// Bitbucket reports enough approvals to merge `p`.
@@ -506,9 +545,23 @@ fn pr_ready(p: &PullRequest) -> bool {
     p.approvals.is_some_and(|a| a.ready())
 }
 
-/// `OPEN PRS · 3`, or `OPEN PRS · 3 · oldest 6d` when any PR has a date.
+/// `OPEN PRS · 3`, then how many are approved, waiting and asked for
+/// changes when reviews are known, and `oldest 6d` when any PR has a date.
 pub fn pr_header(view: &WorkView, now: i64) -> String {
     let mut text = format!("OPEN PRS · {}", view.prs.len());
+    let count = |s: PrState| view.prs.iter().filter(|p| PrState::of(p) == s).count();
+    if view.prs.iter().any(|p| p.approvals.is_some()) {
+        for (state, word) in [
+            (PrState::Approved, "approved"),
+            (PrState::Waiting, "waiting"),
+            (PrState::Changes, "changes requested"),
+        ] {
+            let n = count(state);
+            if n > 0 || state != PrState::Changes {
+                text.push_str(&format!(" · {n} {word}"));
+            }
+        }
+    }
     if let Some(oldest) = view.prs.iter().filter_map(|p| p.created).min() {
         text.push_str(&format!(" · oldest {}", age_text(now - oldest)));
     }
@@ -947,8 +1000,9 @@ impl OverseerApp {
             return None;
         }
         let branches = slot_branches(&self.slots, overseer_proto::git::repo_branch);
-        let (rows, more) = pr_rows(&self.work, &self.slots, &branches, now);
+        let rows = pr_rows(&self.work, &self.slots, &branches, now);
         let empty = rows.is_empty();
+        let unknown = pr_unknown_note(&self.work);
         let note = pr_source_note(&self.work);
         let answered = pr_answered(&self.work);
         let rows: Vec<_> = rows
@@ -1012,27 +1066,20 @@ impl OverseerApp {
                             .text_color(rgb(colors::TEXT_DIM))
                             .child(r.title),
                     )
-                    .children((!r.approvals.is_empty()).then(|| {
-                        div()
-                            .flex_none()
-                            .text_color(rgb(colors::TEXT_DIM))
-                            .child(r.approvals.clone())
-                    }))
-                    .children(r.ready.then(|| {
+                    .children((r.state != PrState::Unknown).then(|| {
+                        let color = match r.state {
+                            PrState::Approved => colors::GREEN,
+                            PrState::Changes => colors::ORANGE,
+                            _ => colors::TEXT_DIM,
+                        };
                         div()
                             .flex_none()
                             .px_1()
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(rgb(colors::GREEN))
-                            .text_color(rgb(colors::GREEN))
-                            .child("ready")
-                    }))
-                    .children(r.changes.then(|| {
-                        div()
-                            .flex_none()
-                            .text_color(rgb(colors::ORANGE))
-                            .child("changes")
+                            .border_color(rgb(color))
+                            .text_color(rgb(color))
+                            .child(r.state.label(&r.approvals))
                     }))
                     .children(r.age.map(|a| {
                         div()
@@ -1076,7 +1123,19 @@ impl OverseerApp {
                 .border_1()
                 .border_color(rgb(colors::BORDER_COORD))
                 .child(heading(pr_header(&self.work, now)))
-                .children(rows)
+                .child(
+                    div()
+                        .id("pr-list")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(PR_LIST_MAX_H))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .children(
+                    unknown.map(|text| div().text_xs().text_color(rgb(colors::MUTED)).child(text)),
+                )
                 .children(note.map(|(word, text)| {
                     let color = match word {
                         "stale" => colors::ORANGE,
@@ -1090,12 +1149,6 @@ impl OverseerApp {
                         .text_xs()
                         .text_color(rgb(colors::MUTED))
                         .child("No open PRs")
-                }))
-                .children((more > 0).then(|| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors::MUTED))
-                        .child(format!("+{more} more"))
                 })),
         )
     }
@@ -1600,32 +1653,42 @@ mod tests {
             with(4, 1, 0, false),
             with(5, 0, 0, false),
         ];
-        let (rows, _) = pr_rows(&v, &[], &[], now);
+        let rows = pr_rows(&v, &[], &[], now);
         let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
         assert_eq!(ids, [1, 3, 5, 4, 2]);
-        assert!(rows[0].ready && !rows[0].changes);
-        assert_eq!(rows[0].approvals, "1H 1AI");
-        let changed = rows.iter().find(|r| r.id == 2).unwrap();
-        assert!(!changed.ready && changed.changes);
-        assert_eq!(changed.approvals, "2H");
-        let unknown = rows.iter().find(|r| r.id == 3).unwrap();
-        assert_eq!((unknown.approvals.as_str(), unknown.ready), ("", false));
+        let label = |id| {
+            let r = rows.iter().find(|r| r.id == id).unwrap();
+            r.state.label(&r.approvals)
+        };
+        assert_eq!(label(1), "approved 1H 1AI");
+        assert_eq!(label(2), "changes requested 2H");
+        assert_eq!(label(4), "waiting 1H");
+        assert_eq!(label(5), "waiting");
+        assert_eq!(label(3), "", "reviews not read");
+        assert_eq!(
+            pr_header(&v, now),
+            "OPEN PRS · 5 · 1 approved · 2 waiting · 1 changes requested · oldest 10d"
+        );
+        assert!(pr_unknown_note(&v).is_some());
+        v.prs.retain(|p| p.approvals.is_some());
+        assert!(pr_unknown_note(&v).is_none());
     }
 
     #[test]
-    fn pr_rows_oldest_first_capped() {
+    fn pr_rows_list_every_pr_oldest_first() {
         let now = 10 * 86_400;
         let mut v = view(vec![]);
         v.prs = (1..=9)
             .map(|i| pr(i, Some(now - i as i64 * 86_400)))
             .collect();
         v.prs.push(pr(10, None));
-        let (rows, more) = pr_rows(&v, &[], &[], now);
-        assert_eq!((rows.len(), more), (8, 2));
+        let rows = pr_rows(&v, &[], &[], now);
+        assert_eq!(rows.len(), 10, "every open PR, none cut");
         assert_eq!(rows[0].id, 9);
         assert_eq!(rows[0].tone, AgeTone::Old);
-        assert_eq!(rows[7].id, 2);
-        let (rows, _) = pr_rows(
+        assert_eq!(rows[8].id, 1);
+        assert_eq!(rows[9].id, 10, "no date last");
+        let rows = pr_rows(
             &WorkView {
                 prs: vec![pr(1, None), pr(2, Some(now))],
                 ..view(vec![])
@@ -1675,7 +1738,7 @@ mod tests {
             session_id: "demo-session".into(),
             at: 0,
         };
-        let (rows, _) = pr_rows(&v, &slots, &[], now);
+        let rows = pr_rows(&v, &slots, &[], now);
         let linked: Vec<_> = rows
             .iter()
             .map(|r| (r.id, r.slots.first().copied()))
@@ -1713,7 +1776,7 @@ mod tests {
             (1, on("demo-api", "feature/DEMO-1")),
             (2, on("demo-api", "main")),
         ];
-        let (rows, _) = pr_rows(&v, &[], &branches, now);
+        let rows = pr_rows(&v, &[], &branches, now);
         let marks: Vec<_> = rows.iter().map(|r| (r.id, r.slots.clone())).collect();
         assert_eq!(marks, [(3, vec![]), (2, vec![]), (1, vec![1, 4])]);
     }
@@ -1730,9 +1793,9 @@ mod tests {
         let mut slots = crate::app::empty_slots();
         slots[3].state = SlotState::Running { pid: 1, since: 0 };
         let branches = vec![(2, on("demo-api", "demo-branch"))];
-        let (rows, _) = pr_rows(&v, &slots, &branches, now);
+        let rows = pr_rows(&v, &slots, &branches, now);
         assert_eq!(rows[0].slots, [2]);
-        let (rows, _) = pr_rows(&v, &slots, &[], now);
+        let rows = pr_rows(&v, &slots, &[], now);
         assert_eq!(rows[0].slots, [3]);
     }
 
