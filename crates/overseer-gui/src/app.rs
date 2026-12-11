@@ -153,8 +153,9 @@ pub(crate) fn locks_return(from: Screen) -> Option<SlotId> {
 const NAV: &str = "Overseer && !StartDialog && !Picker && !Palette && !StartCard && !PlanView \
      && !Settings && !EodView";
 
-/// The board's plain keys, which the approval Edit box keeps for typing.
-const BOARD: &str = "Board && !ApprovalEdit";
+/// The board's plain keys, which the board's text boxes keep for typing:
+/// the approval Edit box and the S0 box (Reply, Overrule, Steer).
+const BOARD: &str = "Board && !ApprovalEdit && !S0Box";
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let nav = Some(NAV);
@@ -201,7 +202,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(
             "tab",
             NextWaiting,
-            Some("(Board && !ApprovalEdit) || ConvReply"),
+            Some("(Board && !ApprovalEdit && !S0Box) || ConvReply"),
         ),
         KeyBinding::new(
             "cmd-\\",
@@ -2795,6 +2796,20 @@ mod tests {
             assert_eq!(routed(d, PLAN), None, "{d}");
         }
         assert_eq!(routed("cmd-3", BOARD), Some("overseer::GoS3"));
+    }
+
+    #[test]
+    fn the_s0_reply_box_keeps_its_keys() {
+        // Reply, Overrule and Steer sit on the board: its plain keys must
+        // type into the box, and Enter must send rather than open a slot.
+        const S0_BOX: &[&str] = &["Overseer", "Board", "S0Box"];
+        for k in [
+            "a", "r", "p", "l", "left", "right", "up", "down", "enter", "tab",
+        ] {
+            assert_eq!(routed(k, S0_BOX), None, "{k}");
+            assert!(routed(k, BOARD).is_some(), "{k} still works on the board");
+        }
+        assert_eq!(routed("cmd-3", S0_BOX), Some("overseer::GoS3"));
     }
 
     #[test]
