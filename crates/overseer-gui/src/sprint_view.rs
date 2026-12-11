@@ -16,9 +16,6 @@ use crate::app::{colors, open_external, ticket_click, OverseerApp, TicketClick};
 use crate::board::{activity_state, format_elapsed};
 
 const DAY: i64 = 86_400;
-/// Height of the kanban block. Fixed so the board never grows with the
-/// ticket count: the header, the six session cards and this fit a 1440 by
-/// 900 window, and each column scrolls inside it.
 /// The PR list's height before it scrolls.
 const PR_LIST_MAX_H: f32 = 320.;
 
@@ -1260,8 +1257,8 @@ impl OverseerApp {
             .collect();
         // A column with more than fits scrolls in place. The kanban fills
         // the space left below the session cards, or keeps the height its
-        // bottom edge was dragged to; either way it shrinks to fit the window
-        // before the cards or the footer would move off screen.
+        // bottom edge was dragged to; either way it keeps at least five cards
+        // a column, and a shorter window scrolls the whole board.
         let measured = self.kanban_measured.clone();
         let panel = div()
             .flex_1()
