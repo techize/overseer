@@ -1,5 +1,7 @@
 //! The kanban's height on the board: by default it fills the space left
-//! below the session cards; dragging its bottom edge sets a fixed height,
+//! below the session cards, but never less than [`MIN`], five cards a
+//! column (the board scrolls when the window is shorter); dragging its
+//! bottom edge sets a fixed height,
 //! kept as `kanban_height` in `<state dir>/gui.toml`; a double click on the
 //! edge goes back to filling.
 //!
@@ -16,8 +18,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::conversation_view::SLOT_COUNT;
 
-/// The shortest the kanban gets, by drag or by a small window.
-pub const MIN: f32 = 180.;
+/// A ticket card's height with a two-line title, and the gap under it.
+const CARD_H: f32 = 96.;
+/// The cards a column shows before it scrolls, at the shortest.
+const CARDS: f32 = 5.;
+/// The kanban's own chrome: its padding, the sprint header and the column
+/// headings.
+const CHROME: f32 = 100.;
+/// The shortest the kanban gets, by drag or by a small window: five cards
+/// a column. A window too short for it scrolls the board instead.
+pub const MIN: f32 = CHROME + CARD_H * CARDS;
 
 /// The conversation pane's width until it is dragged.
 pub const PANE_WIDTH: f32 = 420.;
@@ -154,12 +164,12 @@ mod tests {
 
     #[test]
     fn dragging_down_grows_and_stays_in_bounds() {
-        assert_eq!(dragged(300., 500., 550., 800.), 350.);
-        assert_eq!(dragged(300., 500., 400., 800.), 200.);
-        assert_eq!(dragged(300., 500., 500., 800.), 300.);
-        assert_eq!(dragged(300., 500., -900., 800.), MIN);
-        assert_eq!(dragged(300., 500., 1900., 800.), 800.);
-        assert_eq!(dragged(300., 500., 550., 100.), MIN);
+        assert_eq!(dragged(700., 500., 550., 900.), 750.);
+        assert_eq!(dragged(700., 500., 450., 900.), 650.);
+        assert_eq!(dragged(700., 500., 500., 900.), 700.);
+        assert_eq!(dragged(700., 500., -900., 900.), MIN);
+        assert_eq!(dragged(700., 500., 1900., 900.), 900.);
+        assert_eq!(dragged(700., 500., 550., 100.), MIN);
     }
 
     #[test]
@@ -185,11 +195,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ovw-{}", std::process::id()));
         let p = dir.join("gui.toml");
         assert_eq!(pane_width_from(&p), PANE_WIDTH);
-        save_to(&p, Some(400.)).unwrap();
+        save_to(&p, Some(700.)).unwrap();
         save_pane_hidden(&p, true).unwrap();
         save_pane_width(&p, 612.6).unwrap();
         assert_eq!(pane_width_from(&p), 613.);
-        assert_eq!(load_from(&p), Some(400.));
+        assert_eq!(load_from(&p), Some(700.));
         assert!(pane_hidden_from(&p));
         // Out of bounds by hand: kept in bounds.
         std::fs::write(&p, "pane_width = 5.0\n").unwrap();
@@ -210,11 +220,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ovk-{}", std::process::id()));
         let p = dir.join("gui.toml");
         assert_eq!(load_from(&p), None);
-        save_to(&p, Some(412.4)).unwrap();
-        assert_eq!(load_from(&p), Some(412.));
+        save_to(&p, Some(712.4)).unwrap();
+        assert_eq!(load_from(&p), Some(712.));
         save_to(&p, None).unwrap();
         assert_eq!(load_from(&p), None);
         std::fs::write(&p, "kanban_height = 12.0\n").unwrap();
+        assert_eq!(load_from(&p), None);
+        // A height saved before the kanban's floor was five cards fills.
+        std::fs::write(&p, "kanban_height = 300.0\n").unwrap();
         assert_eq!(load_from(&p), None);
         std::fs::write(&p, "not toml [").unwrap();
         assert_eq!(load_from(&p), None);
@@ -253,17 +266,17 @@ mod tests {
         // No file, or one from before the pane: shown.
         assert!(!pane_hidden_from(&p));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&p, "kanban_height = 400.0\n").unwrap();
+        std::fs::write(&p, "kanban_height = 700.0\n").unwrap();
         assert!(!pane_hidden_from(&p));
         save_pane_hidden(&p, true).unwrap();
         assert!(pane_hidden_from(&p));
         // Each setting keeps the other.
-        assert_eq!(load_from(&p), Some(400.));
-        save_to(&p, Some(500.)).unwrap();
+        assert_eq!(load_from(&p), Some(700.));
+        save_to(&p, Some(800.)).unwrap();
         assert!(pane_hidden_from(&p));
         save_pane_hidden(&p, false).unwrap();
         assert!(!pane_hidden_from(&p));
-        assert_eq!(load_from(&p), Some(500.));
+        assert_eq!(load_from(&p), Some(800.));
         std::fs::write(&p, "not toml [").unwrap();
         assert!(!pane_hidden_from(&p));
         let _ = std::fs::remove_dir_all(&dir);
