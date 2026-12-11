@@ -14,8 +14,8 @@ use super::{
     clean_line, clean_text_up_to, coordinator_only, error, AskLimits, CoordService, MAX_TEXT,
 };
 use crate::ledger::{
-    add_ask_on, answer_ask_on, any_open_ask_on, ask_on, escalate_ask_on, live_asks_on,
-    overrule_ask_on, point_ask_on, set_ask_default_on, set_ask_relay_on, slot_ask_on,
+    add_ask_on, answer_ask_on, ask_on, escalate_ask_on, live_asks_on, overrule_ask_on,
+    point_ask_on, set_ask_default_on, set_ask_relay_on, slot_ask_on, slot_live_asks_on,
     withdraw_asks_on, Escalation, NewAsk,
 };
 use crate::locks::table::{drop_ask_relays_on, queue_kind_on};
@@ -92,7 +92,8 @@ fn then(text: &str, rest: &str) -> String {
 
 /// The relay that puts ask `a` of `slot` to S0: `S3 asks (ask #7, DEMO-12,
 /// approach, blocking): <question> Answer with answer_slot or
-/// escalate_to_user.` An ask the daemon filed reads `Overseer asks for S3`.
+/// escalate_to_user.` An ask the daemon filed reads `Overseer asks for S3`,
+/// and one that does not block also names notify_session.
 pub fn ask_relay(slot: SlotId, a: &Ask) -> String {
     let who = if a.by_daemon {
         format!("Overseer asks for {}", slot_name(slot))
@@ -114,7 +115,12 @@ pub fn ask_relay(slot: SlotId, a: &Ask) -> String {
     );
     then(
         &format!("{who} ({}): {}", tags.join(", "), a.question),
-        "Answer with answer_slot or escalate_to_user.",
+        if a.by_daemon && !a.blocking {
+            // A message answers it too (#251).
+            "Answer with answer_slot, escalate_to_user or notify_session."
+        } else {
+            "Answer with answer_slot or escalate_to_user."
+        },
     )
 }
 
@@ -488,8 +494,9 @@ impl CoordService {
         }
     }
 
-    /// `AnswerAsk`: the user answers escalated ask `id`. The first answer
-    /// settles it; a second finds nothing waiting.
+    /// `AnswerAsk`: the user answers escalated ask `id`, or with an answer
+    /// one still with S0. The first answer settles it; a second finds
+    /// nothing waiting.
     pub fn answer_ask(
         &self,
         id: i64,
@@ -515,10 +522,19 @@ impl CoordService {
             AskReply::GoWithYours => AskReply::GoWithYours,
         };
         let done = locks.change("answer escalation", |conn| {
+            // An answer may also take an ask still with S0 (#251); a
+            // pointer or S0's default needs it with the user.
             let a = match ask_on(conn, id)? {
                 Some(a) if a.state == AskState::Escalated => a,
+                Some(a) if a.state == AskState::Open && matches!(reply, AskReply::Answer { .. }) => {
+                    a
+                }
                 _ => return Ok(Err(format!("ask #{id} is not waiting"))),
             };
+            let with_s0 = a.state == AskState::Open;
+            // Nothing typed in suits only an ask Overseer filed that does
+            // not block: an idle pickup or a context ask.
+            let may_close = a.kind == AskKind::Idle || (a.by_daemon && !a.blocking);
             match &reply {
                 AskReply::GoWithYours => {
                     let Some(default) = a.default_answer.as_deref() else {
@@ -539,7 +555,7 @@ impl CoordService {
                     }
                     relay_on(conn, a.slot, id, &go_with_yours_relay(id, default), now)?;
                 }
-                AskReply::Answer { text } if text.is_empty() && a.kind != AskKind::Idle => {
+                AskReply::Answer { text } if text.is_empty() && !may_close => {
                     return Ok(Err("the answer is empty".into()));
                 }
                 // Leave idle: settled, nothing typed in, so the slot starts
@@ -557,6 +573,9 @@ impl CoordService {
                     )? {
                         return Ok(Err(format!("ask #{id} is not waiting")));
                     }
+                    if with_s0 {
+                        drop_ask_relays_on(conn, id, "answered by the user", now)?;
+                    }
                 }
                 AskReply::Answer { text } => {
                     if !answer_ask_on(
@@ -570,6 +589,9 @@ impl CoordService {
                         now,
                     )? {
                         return Ok(Err(format!("ask #{id} is not waiting")));
+                    }
+                    if with_s0 {
+                        drop_ask_relays_on(conn, id, "answered by the user", now)?;
                     }
                     relay_on(conn, a.slot, id, &user_answer_relay(id, text), now)?;
                     if s0_live {
@@ -759,22 +781,80 @@ impl CoordService {
     }
 }
 
-/// `S3 has ask #7 open; answer it with answer_slot` when S0 messages a
-/// slot with an open or escalated ask, else `None`.
-pub(crate) fn notify_refusal_on(
+/// What S0's `notify_session` to a slot does about the slot's open asks.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NotifyAsks {
+    /// No ask in the way.
+    Pass,
+    /// Every open ask was filed by Overseer and does not block (an idle
+    /// pickup, a context ask): the message answers them.
+    Answers(Vec<Ask>),
+    /// A slot's own or blocking ask, or one with the user: S0 must use
+    /// answer_slot.
+    Refuse(String),
+}
+
+/// How S0 proceeds when it cannot use answer_slot (a session started
+/// before the tool existed, #251).
+fn refusal_text(to: SlotId, id: i64) -> String {
+    format!(
+        "{} has ask #{id} open; answer it with answer_slot. If answer_slot is not in \
+         your tool list, ask the user to restart S0, or to answer it on the board or \
+         with `overseer ctl ask answer {id} <text>`.",
+        slot_name(to)
+    )
+}
+
+/// Whether S0 may message `to` while `to` has asks open or escalated, and
+/// which asks the message answers. Only S0 to a worker is checked.
+pub(crate) fn notify_asks_on(
     conn: &Connection,
     from: Option<SlotId>,
     to: SlotId,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<NotifyAsks> {
     if from != Some(0) || to == 0 {
-        return Ok(None);
+        return Ok(NotifyAsks::Pass);
     }
-    Ok(any_open_ask_on(conn, to)?.map(|id| {
-        format!(
-            "{} has ask #{id} open; answer it with answer_slot",
-            slot_name(to)
-        )
-    }))
+    let live = slot_live_asks_on(conn, to)?;
+    if live.is_empty() {
+        return Ok(NotifyAsks::Pass);
+    }
+    if let Some(a) = live
+        .iter()
+        .find(|a| !a.by_daemon || a.blocking || a.state != AskState::Open)
+    {
+        return Ok(NotifyAsks::Refuse(refusal_text(to, a.id)));
+    }
+    Ok(NotifyAsks::Answers(live))
+}
+
+/// Closes `asks` as answered by S0 with its message `text`, as answer_slot
+/// would, without typing anything more in: the message is the answer.
+pub(crate) fn answer_by_notify_on(
+    conn: &Connection,
+    asks: &[Ask],
+    text: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let text = text.replace('\u{2014}', "-");
+    for a in asks {
+        let state = if a.pointed {
+            AskState::Settled
+        } else {
+            AskState::Answered
+        };
+        answer_ask_on(
+            conn,
+            a.id,
+            text.trim(),
+            "notify_session",
+            AnsweredBy::S0,
+            state,
+            None,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1268,6 +1348,82 @@ mod tests {
     }
 
     #[test]
+    fn the_user_can_answer_an_ask_still_with_s0() {
+        let r = rig();
+        let new = NewAsk {
+            slot: 3,
+            item: None,
+            kind: AskKind::Idle,
+            question: "S3 ended its turn and has been idle 1m.",
+            blocking: false,
+            by_daemon: true,
+        };
+        let id = r.coord.file_ask(&new, true, &r.locks, 5).unwrap();
+        assert_eq!(pending(&r, 0).len(), 1);
+        let reply = AskReply::Answer {
+            text: "Take DEMO-13 next.".into(),
+        };
+        assert_eq!(
+            r.coord.answer_ask(id, &reply, true, &r.locks, 20),
+            Response::Ok
+        );
+        let a = r.ledger.ask(id).unwrap().unwrap();
+        assert_eq!(
+            (a.state, a.answered_by, a.answer.as_deref()),
+            (
+                AskState::Settled,
+                Some(AnsweredBy::User),
+                Some("Take DEMO-13 next.")
+            )
+        );
+        assert_eq!(
+            texts(&r, 3),
+            ["The user answers ask #1: Take DEMO-13 next."]
+        );
+        // The question to S0 is dropped untyped; S0 hears the answer.
+        assert_eq!(
+            texts(&r, 0),
+            ["FYI: the user answered S3's ask #1 directly: Take DEMO-13 next."]
+        );
+        // A pointer still needs the ask to be with the user.
+        ask(&r, AskKind::Next, true, true);
+        let pointer = AskReply::Pointer {
+            text: "the wiki".into(),
+        };
+        assert_eq!(
+            refusal(r.coord.answer_ask(2, &pointer, true, &r.locks, 30)),
+            "ask #2 is not waiting"
+        );
+    }
+
+    #[test]
+    fn the_user_can_dismiss_a_context_ask() {
+        let r = rig();
+        let id = context(&r);
+        let before = pending(&r, 3).len();
+        let leave = AskReply::Answer {
+            text: String::new(),
+        };
+        assert_eq!(
+            r.coord.answer_ask(id, &leave, true, &r.locks, 20),
+            Response::Ok
+        );
+        assert_eq!(pending(&r, 3).len(), before);
+        assert!(pending(&r, 0).is_empty());
+        let a = r.ledger.ask(id).unwrap().unwrap();
+        assert_eq!(
+            (a.state, a.answered_by),
+            (AskState::Settled, Some(AnsweredBy::User))
+        );
+        // The slot's own ask still needs words.
+        ask(&r, AskKind::Next, true, true);
+        assert_eq!(
+            refusal(r.coord.answer_ask(2, &leave, true, &r.locks, 30)),
+            "the answer is empty"
+        );
+    }
+
+    #[test]
     fn a_scope_ask_takes_no_pointer() {
         let r = rig();
         ask(&r, AskKind::Scope, true, true);
@@ -1395,7 +1551,7 @@ mod tests {
         };
         assert_eq!(
             ask_relay(3, &a),
-            "Overseer asks for S3 (ask #7, idle, not blocking): S3 ended its turn. Answer with answer_slot or escalate_to_user."
+            "Overseer asks for S3 (ask #7, idle, not blocking): S3 ended its turn. Answer with answer_slot, escalate_to_user or notify_session."
         );
     }
 
