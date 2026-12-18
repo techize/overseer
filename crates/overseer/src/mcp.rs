@@ -3,7 +3,9 @@
 //!
 //! Only stdout carries protocol; diagnostics go to stderr. The daemon is
 //! connected afresh per tool call (it may restart while the session lives)
-//! and is never started from here.
+//! and is never started from here. When the daemon comes back as a newer
+//! build, this process re-execs that build's binary so the session gets
+//! its tools (#251).
 
 use std::io::{BufRead, Write};
 use std::time::Duration;
@@ -984,7 +986,9 @@ pub fn handle(msg: &Value, slot: Option<SlotId>, call: &mut Call) -> Option<Valu
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {}},
+                    // A daemon upgrade can bring tools this process
+                    // lacks; it then re-execs and says so (#251).
+                    "capabilities": {"tools": {"listChanged": true}},
                     "serverInfo": {"name": "overseer", "version": env!("CARGO_PKG_VERSION")},
                 }),
             )
@@ -1014,36 +1018,132 @@ fn ask_daemon(rt: &tokio::runtime::Runtime, req: Request) -> Result<Response, St
     })
 }
 
-/// Serves stdin until it closes.
-pub fn run() -> anyhow::Result<()> {
-    let slot = std::env::var("OVERSEER_SLOT")
-        .ok()
-        .and_then(|s| crate::hook::slot(&s));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let mut call = |req: Request| ask_daemon(&rt, req);
-    for line in stdin.lines() {
-        let line = line?;
+/// Set on the process `overseer mcp` re-execs into, to the daemon build
+/// it was re-exec'd for (#251).
+const RESUMED_ENV: &str = "OVERSEER_MCP_RESUMED";
+
+/// Whether this server, running build `running`, should re-exec the
+/// binary on disk so the session gets the tools of daemon build `daemon`
+/// (#251). Only when the binary on disk is that build, never for a dev
+/// build, and never twice for one build (`resumed_for`), so it cannot loop.
+fn should_reexec(running: &str, daemon: &str, on_disk: &str, resumed_for: Option<&str>) -> bool {
+    use overseer_proto::build::DEV_BUILD;
+    running != DEV_BUILD
+        && daemon != DEV_BUILD
+        && daemon != running
+        && on_disk == daemon
+        && resumed_for != Some(daemon)
+}
+
+/// Serves `input` until it ends (`None`), or until `check`, asked after a
+/// tool call's reply is out and nothing more is buffered here, names a
+/// build to re-exec for. A `resumed` server is already initialized, so it
+/// first tells the client its tools changed.
+fn serve<R: std::io::Read>(
+    input: &mut std::io::BufReader<R>,
+    out: &mut impl Write,
+    slot: Option<SlotId>,
+    call: &mut Call,
+    resumed: bool,
+    check: &mut dyn FnMut(&mut Call) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if resumed {
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        writeln!(out, "{note}")?;
+        out.flush()?;
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&msg, slot, &mut call),
-            Err(e) => Some(rpc_error(
-                &Value::Null,
-                PARSE_ERROR,
-                &format!("parse error: {e}"),
-            )),
+        let (reply, tool_call) = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => (
+                handle(&msg, slot, call),
+                msg.get("method").and_then(Value::as_str) == Some("tools/call"),
+            ),
+            Err(e) => (
+                Some(rpc_error(
+                    &Value::Null,
+                    PARSE_ERROR,
+                    &format!("parse error: {e}"),
+                )),
+                false,
+            ),
         };
         if let Some(reply) = reply {
-            writeln!(stdout, "{reply}")?;
-            stdout.flush()?;
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+        }
+        // Lines already read into this buffer would be lost by an exec.
+        if tool_call && input.buffer().is_empty() {
+            if let Some(build) = check(call) {
+                return Ok(Some(build));
+            }
         }
     }
-    Ok(())
+}
+
+/// Serves stdin until it closes. When the daemon was upgraded under this
+/// session, re-execs the new binary on the same stdin and stdout.
+pub fn run() -> anyhow::Result<()> {
+    use std::os::fd::AsFd;
+    use std::os::unix::process::CommandExt;
+    let slot = std::env::var("OVERSEER_SLOT")
+        .ok()
+        .and_then(|s| crate::hook::slot(&s));
+    // Read now, before the bundle on disk can change under us.
+    let running = overseer_proto::current_build();
+    let resumed_for = std::env::var(RESUMED_ENV).ok();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // A buffer of our own over a duplicate of stdin, so what it holds is
+    // known; the duplicate is closed on exec and stdin itself is kept.
+    let stdin = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let mut input = std::io::BufReader::new(stdin);
+    let mut stdout = std::io::stdout().lock();
+    let mut call = |req: Request| ask_daemon(&rt, req);
+    let mut tried: Vec<String> = Vec::new();
+    let mut resumed = resumed_for.is_some();
+    let mut check = |call: &mut Call| -> Option<String> {
+        let Ok(Response::DaemonInfo(d)) = call(Request::DaemonInfo) else {
+            return None;
+        };
+        let exe = std::env::current_exe().ok()?;
+        let on_disk = overseer_proto::build::build_of_exe(&exe.canonicalize().unwrap_or(exe));
+        (should_reexec(running, &d.build, &on_disk, resumed_for.as_deref())
+            && !tried.contains(&d.build))
+        .then(|| {
+            tried.push(d.build.clone());
+            d.build
+        })
+    };
+    loop {
+        let Some(build) = serve(
+            &mut input,
+            &mut stdout,
+            slot,
+            &mut call,
+            resumed,
+            &mut check,
+        )?
+        else {
+            return Ok(());
+        };
+        resumed = false;
+        let exe = std::env::current_exe()?;
+        // Returns only when the exec failed; serve on as we are.
+        let err = std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
+            .env(RESUMED_ENV, &build)
+            .exec();
+        eprintln!("overseer mcp: could not restart onto build {build}: {err}");
+    }
 }
 
 #[cfg(test)]
@@ -1095,7 +1195,11 @@ mod tests {
             );
             let out = out.unwrap();
             assert_eq!(out["result"]["protocolVersion"], v);
-            assert_eq!(out["result"]["capabilities"], json!({"tools": {}}));
+            // The tool list can change under a running session (#251).
+            assert_eq!(
+                out["result"]["capabilities"],
+                json!({"tools": {"listChanged": true}})
+            );
             assert_eq!(out["result"]["serverInfo"]["name"], "overseer");
             assert_eq!(
                 out["result"]["serverInfo"]["version"],
@@ -1106,6 +1210,84 @@ mod tests {
             let (out, _) = call_with(&rpc("initialize", params), None, Ok(Response::Ok));
             assert_eq!(out.unwrap()["result"]["protocolVersion"], "2025-06-18");
         }
+    }
+
+    #[test]
+    fn reexec_only_onto_the_daemons_build_once_it_is_on_disk() {
+        let (old, new) = ("abc1234-202612101500", "def5678-202612101602");
+        // The daemon and the binary on disk moved on: re-exec.
+        assert!(should_reexec(old, new, new, None));
+        // Same build, or a dev build on either side: never.
+        assert!(!should_reexec(new, new, new, None));
+        assert!(!should_reexec("dev", new, new, None));
+        assert!(!should_reexec(old, "dev", "dev", None));
+        // The daemon is newer but the binary on disk is not that build
+        // (yet, or any more): the new binary would not have its tools.
+        assert!(!should_reexec(old, new, old, None));
+        assert!(!should_reexec(old, new, "dev", None));
+        // Already re-exec'd for this build once: never again, so a binary
+        // that reports another build cannot loop.
+        assert!(!should_reexec(old, new, new, Some(new)));
+        assert!(should_reexec(old, new, new, Some(old)));
+    }
+
+    /// Serves `input` with every daemon call answered by `reply`; `check`
+    /// stands in for the build check after a tool call.
+    fn serve_with(
+        input: &str,
+        resumed: bool,
+        check: &mut dyn FnMut(&mut Call) -> Option<String>,
+    ) -> (Vec<Value>, Option<String>) {
+        let mut reader = std::io::BufReader::new(input.as_bytes());
+        let mut out = Vec::new();
+        let mut call = |_: Request| Ok(Response::Text { text: "ok".into() });
+        let target = serve(&mut reader, &mut out, Some(0), &mut call, resumed, check).unwrap();
+        let lines = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (lines, target)
+    }
+
+    #[test]
+    fn a_resumed_server_says_its_tools_changed_first() {
+        let ping = format!("{}\n", rpc("ping", json!({})));
+        let (lines, target) = serve_with(&ping, true, &mut |_| None);
+        assert_eq!(target, None);
+        assert_eq!(
+            lines[0],
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        );
+        assert_eq!(lines[1]["result"], json!({}));
+        let (lines, _) = serve_with(&ping, false, &mut |_| None);
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn the_build_is_checked_after_a_tool_call_once_its_reply_is_out() {
+        let call = tool("get_board", json!({}));
+        let ping = rpc("ping", json!({}));
+        let mut checks = 0;
+        // A ping never checks.
+        let (_, target) = serve_with(&format!("{ping}\n"), false, &mut |_| {
+            checks += 1;
+            Some("new".into())
+        });
+        assert_eq!((checks, target), (0, None));
+        // A tool call with more input already read waits for the last one.
+        let input = format!("{call}\n{call}\n");
+        let (lines, target) = serve_with(&input, false, &mut |_| {
+            checks += 1;
+            Some("new".into())
+        });
+        assert_eq!(checks, 1);
+        assert_eq!(target.as_deref(), Some("new"));
+        // Both replies went out before the re-exec.
+        assert_eq!(lines.len(), 2);
+        // No newer build: serving goes on to the end of the input.
+        let (lines, target) = serve_with(&format!("{call}\n{ping}\n"), false, &mut |_| None);
+        assert_eq!((lines.len(), target), (2, None));
     }
 
     #[test]

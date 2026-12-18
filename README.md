@@ -409,6 +409,10 @@ and asks before it restarts the daemon; without a terminal it keeps the daemon.
 With only held sessions or none running it restarts without asking, and when
 the build has not changed it restarts nothing.
 
+A kept session's Overseer tools follow the upgrade: after its next Overseer
+tool call, once the daemon runs the new build, the session's `overseer mcp`
+restarts itself onto that build and tells Claude Code its tool list changed.
+
 - `make install YES=1` restarts without asking, even with sessions running.
 - `make install NO_RESTART=1` always keeps the running daemon.
 
@@ -676,6 +680,12 @@ trimming):
   or `s0_ask_secs` after it was asked, twice that for an ask that does not
   block) and every ask while S0 is not running comes to you the same way.
   These rows count in the Dock badge but not in the panel above.
+  `overseer ctl ask list` prints the open asks and those with you (`--json`
+  for scripts), `overseer ctl ask answer <id> <text>` answers one as you,
+  even while it is still with S0, and `overseer ctl ask dismiss <id>` closes
+  an idle pickup or a context ask with nothing typed in, as Leave idle does.
+  S0 may also answer an idle pickup or a context ask with `notify_session`
+  to the slot; its message is the answer and is logged as one.
 - Every ticket a slot starts on begins with ten kickoff steps (ownership,
   outside context, prep, done checks, outward actions, targets, scope, go,
   In Progress, worktree), shown on the slot card as `kickoff 3/10 prep`.

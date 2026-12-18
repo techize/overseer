@@ -11,11 +11,11 @@ use clap::Subcommand;
 use overseer_proto::paths::{log_dir, socket_path};
 use overseer_proto::settings::{parse_text, Applies, SettingEdit, SettingsView};
 use overseer_proto::{
-    age_text, build_notice, local_hhmm, slot_name, ActivityKind, Approval, ApprovalDecision,
-    AttentionKind, AttentionView, BoardView, BrainRun, BrainView, ClaimKind, Client, DaemonInfo,
-    DayDraft, DayView, EnvName, Event, ItemKind, LockView, Plan, PlanDecision, PlanRecord,
-    PlanState, QueueState, ReentryCard, RelayState, Request, Response, SlotId, SlotInfo, SlotState,
-    SpanKind, WorkItem, WorkView,
+    age_text, build_notice, local_hhmm, slot_name, ActivityKind, Approval, ApprovalDecision, Ask,
+    AskReply, AskState, AttentionKind, AttentionView, BoardView, BrainRun, BrainView, ClaimKind,
+    Client, DaemonInfo, DayDraft, DayView, EnvName, Event, ItemKind, LockView, Plan, PlanDecision,
+    PlanRecord, PlanState, QueueState, ReentryCard, RelayState, Request, Response, SlotId,
+    SlotInfo, SlotState, SpanKind, WorkItem, WorkView,
 };
 
 #[derive(Subcommand)]
@@ -235,6 +235,11 @@ pub enum CtlCmd {
     },
     /// Tell a slot not to go ahead with a draft.
     Skip { id: i64 },
+    /// The asks waiting for an answer, or answer one as the user.
+    Ask {
+        #[command(subcommand)]
+        action: AskCmd,
+    },
     /// Write a bug report to a file to read before posting: the builds, the
     /// board, each `--slot`'s screen and the daemon log tail, with the home
     /// folder shown as ~. `--post <file>` then files that report as an issue.
@@ -300,6 +305,26 @@ pub enum RelayCmd {
         #[arg(long, value_parser = parse_slot)]
         to: Option<SlotId>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum AskCmd {
+    /// The open asks and those with you, oldest first.
+    List {
+        /// Print every ask on the board as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer ask <id> as the user; the answer is typed into the slot.
+    /// `-` reads it from stdin.
+    Answer {
+        id: i64,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Close ask <id> with nothing typed in, as the board's Leave idle:
+    /// for an idle pickup or a context ask.
+    Dismiss { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -1210,6 +1235,102 @@ fn format_approvals(approvals: &[Approval], now: i64) -> Vec<String> {
     out
 }
 
+/// The open and escalated asks, one line each: id, slot, tags, who has
+/// it, age and the question's first line.
+fn format_asks(asks: &[Ask], now: i64) -> Vec<String> {
+    let mut waiting: Vec<&Ask> = asks
+        .iter()
+        .filter(|a| matches!(a.state, AskState::Open | AskState::Escalated))
+        .collect();
+    if waiting.is_empty() {
+        return vec!["No asks waiting.".into()];
+    }
+    waiting.sort_by_key(|a| (a.at, a.id));
+    waiting
+        .into_iter()
+        .map(|a| {
+            let mut tags: Vec<String> = a.item.iter().filter(|i| !i.is_empty()).cloned().collect();
+            tags.push(
+                serde_json::to_value(a.kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default(),
+            );
+            tags.push(
+                if a.blocking {
+                    "blocking"
+                } else {
+                    "not blocking"
+                }
+                .into(),
+            );
+            let with = if a.state == AskState::Escalated {
+                "with you"
+            } else {
+                "with S0"
+            };
+            format!(
+                "#{}  {}  {}  {with}  {}  {}",
+                a.id,
+                slot_name(a.slot),
+                tags.join(", "),
+                short_age(now - a.at),
+                a.question.lines().next().unwrap_or("").trim()
+            )
+        })
+        .collect()
+}
+
+/// The board's reply to ask `id`: the user's answer, or with `None` the
+/// empty one that closes it with nothing typed in.
+fn ask_reply_request(id: i64, text: Option<String>) -> Request {
+    Request::AnswerAsk {
+        id,
+        reply: AskReply::Answer {
+            text: text.unwrap_or_default(),
+        },
+    }
+}
+
+/// Lists asks, or answers one as the user. A slot may not answer: the
+/// answer is the user's.
+async fn run_ask(client: &overseer_proto::client::Client, action: AskCmd) -> anyhow::Result<()> {
+    let (id, text) = match action {
+        AskCmd::List { json } => {
+            return match client.request(Request::CoordStatus).await? {
+                Response::Coord(v) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&v.asks)?);
+                    } else {
+                        for line in format_asks(&v.asks, now_secs()) {
+                            println!("{line}");
+                        }
+                    }
+                    Ok(())
+                }
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected reply: {other:?}"),
+            };
+        }
+        AskCmd::Answer { id, text } => (id, Some(text_or_stdin(text)?)),
+        AskCmd::Dismiss { id } => (id, None),
+    };
+    if let Some(slot) = env_slot() {
+        bail!(
+            "{} cannot answer asks this way; the user answers them",
+            slot_name(slot)
+        );
+    }
+    let done = if text.is_some() {
+        "answered"
+    } else {
+        "dismissed"
+    };
+    expect_ok(client.request(ask_reply_request(id, text)).await?)?;
+    println!("ask #{id} {done}");
+    Ok(())
+}
+
 /// Sends the user's answer to approval `id`. A slot may not answer one:
 /// the answer is the user's.
 async fn decide_approval(
@@ -1844,6 +1965,7 @@ pub async fn run(cmd: CtlCmd) -> anyhow::Result<()> {
             decide_approval(&client, id, decision).await
         }
         CtlCmd::Skip { id } => decide_approval(&client, id, ApprovalDecision::Skip).await,
+        CtlCmd::Ask { action } => run_ask(&client, action).await,
         CtlCmd::Shutdown => expect_ok(client.request(Request::Shutdown).await?),
         CtlCmd::StopAll => unreachable!("handled before connecting"),
         CtlCmd::BugReport { .. } => unreachable!("handled before connecting"),
@@ -2757,6 +2879,94 @@ mod tests {
         let cli = Cli::try_parse_from(["x", "skip", "7"]).unwrap();
         assert!(matches!(cli.cmd, CtlCmd::Skip { id: 7 }));
         assert!(Cli::try_parse_from(["x", "skip"]).is_err());
+    }
+
+    #[test]
+    fn ask_subcommands_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["x", "ask", "list", "--json"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            CtlCmd::Ask {
+                action: AskCmd::List { json: true }
+            }
+        ));
+        let cli = Cli::try_parse_from(["x", "ask", "answer", "4", "Use backoff."]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            CtlCmd::Ask { action: AskCmd::Answer { id: 4, ref text } } if text == "Use backoff."
+        ));
+        let cli = Cli::try_parse_from(["x", "ask", "dismiss", "4"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            CtlCmd::Ask {
+                action: AskCmd::Dismiss { id: 4 }
+            }
+        ));
+        assert!(Cli::try_parse_from(["x", "ask", "answer", "4"]).is_err());
+    }
+
+    #[test]
+    fn answer_and_dismiss_send_the_boards_reply() {
+        use overseer_proto::AskReply;
+        assert_eq!(
+            ask_reply_request(4, Some("Use backoff.".into())),
+            Request::AnswerAsk {
+                id: 4,
+                reply: AskReply::Answer {
+                    text: "Use backoff.".into()
+                }
+            }
+        );
+        // Dismiss is the board's "Leave idle": nothing is typed in.
+        assert_eq!(
+            ask_reply_request(4, None),
+            Request::AnswerAsk {
+                id: 4,
+                reply: AskReply::Answer {
+                    text: String::new()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn asks_list_the_waiting_ones() {
+        use overseer_proto::{Ask, AskKind, AskState};
+        let base: Ask = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "slot": 6,
+            "kind": "idle",
+            "question": "S6 ended its turn and has been idle 1m.\nSecond line.",
+            "by_daemon": true,
+            "state": "open",
+            "at": 1000,
+        }))
+        .unwrap();
+        let escalated = Ask {
+            id: 2,
+            slot: 3,
+            item: Some("DEMO-12".into()),
+            kind: AskKind::Approach,
+            question: "Which retry?".into(),
+            blocking: true,
+            by_daemon: false,
+            state: AskState::Escalated,
+            ..base.clone()
+        };
+        let answered = Ask {
+            id: 3,
+            state: AskState::Answered,
+            ..base.clone()
+        };
+        assert_eq!(
+            format_asks(&[base, escalated, answered], 1000 + 600),
+            [
+                "#1  S6  idle, not blocking  with S0  10m  S6 ended its turn and has been idle 1m.",
+                "#2  S3  DEMO-12, approach, blocking  with you  10m  Which retry?",
+            ]
+        );
+        assert_eq!(format_asks(&[], 0), ["No asks waiting."]);
     }
 
     #[test]
