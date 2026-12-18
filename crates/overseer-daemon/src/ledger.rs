@@ -560,7 +560,17 @@ pub(crate) fn slot_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>
         .optional()?)
 }
 
+/// Every ask of the slot that is open or escalated, oldest first.
+pub(crate) fn slot_live_asks_on(conn: &Connection, slot: SlotId) -> Result<Vec<Ask>> {
+    asks_where(
+        conn,
+        "WHERE a.slot = ?1 AND a.state IN ('open', 'escalated') ORDER BY a.id",
+        rusqlite::params![slot],
+    )
+}
+
 /// Any ask of the slot that is open or escalated.
+#[cfg(test)]
 pub(crate) fn any_open_ask_on(conn: &Connection, slot: SlotId) -> Result<Option<i64>> {
     use rusqlite::OptionalExtension;
     Ok(conn

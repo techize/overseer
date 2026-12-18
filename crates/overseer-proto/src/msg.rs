@@ -1418,7 +1418,8 @@ pub enum Request {
         #[serde(default)]
         default: Option<String>,
     },
-    /// The user answers escalated ask `id`.
+    /// The user answers escalated ask `id`, or with an answer one still
+    /// with S0.
     AnswerAsk {
         id: i64,
         reply: AskReply,

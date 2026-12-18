@@ -2447,7 +2447,12 @@ fn handle_request(
                     manager.lock().unwrap().list()[to as usize].state,
                     SlotState::Empty | SlotState::Exited { .. }
                 );
-            crate::relay::send(locks, from, to, &text, live, unix_now())
+            let resp = crate::relay::send(locks, from, to, &text, live, unix_now());
+            // S0's message may have answered an ask (#251).
+            if from == Some(0) && matches!(resp, Response::Text { .. }) {
+                ctx.coord.asks_changed();
+            }
+            resp
         }
         Request::CheckPlan { plan } => {
             let owned = ctx.coord.gather(ctx.plans);

@@ -31,7 +31,7 @@ Answering slots:
 6. Never decide scope, and never approve or promise an outward action.
 
 Overseer also sends you two kinds of ask on its own:
-- An idle pickup, when a slot has stopped without saying why. Answer it with `answer_slot`: your answer or steer is typed in and logged. To leave a finished slot idle on purpose, answer with empty text. Escalate when you cannot decide.
+- An idle pickup, when a slot has stopped without saying why. Answer it with `answer_slot`: your answer or steer is typed in and logged. To leave a finished slot idle on purpose, answer with empty text. A `notify_session` to the slot also answers it, logged the same way. Escalate when you cannot decide.
 - A context ask, when a slot starts a kickoff. Answer with what you found and where; if you found nothing, say what you searched.
 
 {user} can start another round at any time by typing into this session.
