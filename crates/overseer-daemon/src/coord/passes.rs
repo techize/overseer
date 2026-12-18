@@ -10,11 +10,13 @@ use serde_json::Value;
 
 use super::CoordService;
 use crate::ledger::Pass;
+use crate::outward::same_bb_action;
 
 /// Why an outward action with no matching approval is refused.
 pub const NOT_APPROVED: &str = "This is an outward action. Put it on the board with \
-request_approval (title, target, notify, commands, draft) and wait for the answer. Do not ask \
-in the terminal.";
+request_approval, giving the exact command in commands, and wait for the answer. If your \
+request_approval has no commands field, give the exact command alone as the draft. Once it is \
+approved, run the command the answer gives. Do not ask in the terminal.";
 
 /// Why an outward action is refused when Claude Code gave no id for the
 /// call: its pass could not be tied to the call's end, so it would stay
@@ -106,7 +108,7 @@ impl CoordService {
     /// True when pass `p` is for the outward command `want` of `call`.
     fn fits(call: &Call, want: &str, p: &Pass) -> bool {
         match call {
-            Call::Bash { .. } => p.command == want,
+            Call::Bash { .. } => p.command == want || same_bb_action(&p.command, want),
             Call::Tool { input, .. } => same_input(input, p),
         }
     }
@@ -236,6 +238,7 @@ impl CoordService {
 mod tests {
     use super::*;
     use crate::coord::tests::{ask, rig, Rig, COMMENT};
+    use crate::coord::ApprovalAsk;
     use overseer_proto::msg::ApprovalDecision;
     use serde_json::json;
 
@@ -411,6 +414,74 @@ mod tests {
         assert_eq!(
             r.coord
                 .check_outward(3, &bash("bb pr merge 4"), Some("t2"), 111),
+            OutwardVerdict::Armed
+        );
+    }
+
+    #[test]
+    fn a_bb_command_with_its_flags_moved_uses_the_pass() {
+        // #258: bb needs --repository before --source, so the slot moves
+        // the flags of the approved command; it is the same action.
+        let r = rig();
+        approve(
+            &r,
+            "",
+            &["bb pr create --source b --workspace ws --repository demo-api --title t"],
+            100,
+        );
+        let moved = bash("bb --workspace ws --repository demo-api pr create --source b --title t");
+        assert_eq!(
+            r.coord.check_outward(3, &moved, Some("t1"), 110),
+            OutwardVerdict::Armed
+        );
+        assert!(r.coord.answer_permission(3, &moved, 111));
+        let elsewhere = bash("bb --workspace ws --repository other pr create --source b --title t");
+        assert_eq!(
+            r.coord.check_outward(3, &elsewhere, Some("t2"), 112),
+            OutwardVerdict::Deny(NOT_APPROVED.into())
+        );
+    }
+
+    #[test]
+    fn an_approval_run_from_a_folder_matches_the_command_alone() {
+        let r = rig();
+        approve(
+            &r,
+            "",
+            &["cd /w/demo-api && bb pr update 7 --draft=false"],
+            100,
+        );
+        assert_eq!(
+            r.coord
+                .check_outward(3, &bash("bb pr update 7 --draft=false"), Some("t1"), 110),
+            OutwardVerdict::Armed
+        );
+    }
+
+    #[test]
+    fn a_draft_holding_the_command_is_its_command() {
+        // #245: a request_approval with no commands field, from a slot
+        // whose tool list predates it, still gives a pass.
+        let r = rig();
+        let old = ApprovalAsk {
+            title: "Move DEMO-12 to Done".into(),
+            kind: "write".into(),
+            draft: "acli jira workitem transition --key DEMO-12 --status Done".into(),
+            ..ApprovalAsk::default()
+        };
+        assert!(matches!(
+            r.coord.request_approval(3, &old, 10),
+            overseer_proto::Response::Text { .. }
+        ));
+        let id = r.ledger.pending_approvals().unwrap().last().unwrap().id;
+        r.coord
+            .decide_approval(id, &ApprovalDecision::Approve, &r.locks, 20);
+        let relay = r.ledger.lock_view(10, 3600).unwrap().relays;
+        let ids: Vec<i64> = relay.iter().filter(|x| x.to == 3).map(|x| x.id).collect();
+        r.ledger.mark_relays_delivered(&ids, 25).unwrap();
+        let call = bash("acli jira workitem transition --key DEMO-12 --status Done");
+        assert_eq!(
+            r.coord.check_outward(3, &call, Some("t1"), 30),
             OutwardVerdict::Armed
         );
     }

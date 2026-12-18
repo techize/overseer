@@ -31,7 +31,7 @@ use crate::manager::valid_id;
 use crate::session_logs::local_day_start;
 use crate::work::store::unix_now;
 
-use crate::outward::{parse_command, Outward, Planned};
+use crate::outward::{parse_command, plain_cd, Outward, Planned};
 pub use passes::{Call, OutwardVerdict, NOT_APPROVED};
 
 /// The longest summary or report, in characters.
@@ -198,7 +198,11 @@ fn check_commands(commands: &[String], outward: &Outward) -> Result<Vec<Planned>
         let p = parse_command(c).map_err(|e| format!("command {n}: {e}"))?;
         let outward_one = match &p {
             Planned::Bash { command } => {
-                if segments(command, Path::new("/")).len() != 1 {
+                // A plain `cd <dir>` may come first (#257): the pass is for
+                // the command alone.
+                let segs = segments(command, Path::new("/"));
+                let others = segs.iter().filter(|s| !plain_cd(&s.words)).count();
+                if others != 1 || segs.last().is_none_or(|s| plain_cd(&s.words)) {
                     return Err(format!(
                         "command {n} runs more than one command; give each one on its own"
                     ));
@@ -222,7 +226,7 @@ fn pass_of(filled: &Planned) -> ((String, String), String) {
         Planned::Bash { command } => {
             let seg = segments(command, Path::new("/"))
                 .into_iter()
-                .next()
+                .find(|s| !plain_cd(&s.words))
                 .map_or_else(|| command.trim().to_string(), |s| s.text.trim().to_string());
             (("Bash".to_string(), seg), command.clone())
         }
@@ -746,6 +750,8 @@ impl CoordService {
         if ask.kind.trim() == "kickoff" {
             return error("kind kickoff is for request_go; give another kind");
         }
+        let from_draft = self.draft_as_command(ask);
+        let ask = from_draft.as_ref().unwrap_or(ask);
         match self.check_ask(slot, ask) {
             Ok((title, kind, draft, target, notify)) => {
                 let new = NewApproval {
@@ -768,6 +774,29 @@ impl CoordService {
             }
             Err(message) => error(message),
         }
+    }
+
+    /// An ask with no commands whose draft is one outward command, read as
+    /// that command with no draft (#245): a slot whose tool list predates
+    /// `commands` can only give the command as its draft, and an approval
+    /// with no command gives no pass, so the approved command could never
+    /// run. `None` for any other ask.
+    fn draft_as_command(&self, ask: &ApprovalAsk) -> Option<ApprovalAsk> {
+        let draft = ask.draft.trim();
+        if !ask.commands.is_empty() || draft.is_empty() || draft.contains('\n') {
+            return None;
+        }
+        check_commands(&[draft.to_string()], &self.outward).ok()?;
+        Some(ApprovalAsk {
+            target: if ask.target.trim().is_empty() {
+                ask.title.clone()
+            } else {
+                ask.target.clone()
+            },
+            draft: String::new(),
+            commands: vec![draft.to_string()],
+            ..ask.clone()
+        })
     }
 
     /// The ask's title, kind, draft, target and notify line, cleaned.
@@ -1206,11 +1235,19 @@ pub(crate) mod tests {
         assert_eq!(
             refusal(r.coord.request_approval(
                 3,
-                &ask("", &["bb pr merge 1", "cd x && bb pr create --title t"]),
+                &ask("", &["bb pr merge 1", "bb pr merge 2 && bb pr merge 3"]),
                 10
             )),
             "command 2 runs more than one command; give each one on its own"
         );
+        assert_eq!(
+            refusal(
+                r.coord
+                    .request_approval(3, &ask("", &["echo hi && bb pr merge 2"]), 10)
+            ),
+            "command 1 runs more than one command; give each one on its own"
+        );
+
         assert_eq!(
             refusal(
                 r.coord
@@ -1249,6 +1286,25 @@ pub(crate) mod tests {
                 .request_approval(3, &ask("", &["bb pr merge 4"]), 10),
             Response::Text { .. }
         ));
+    }
+
+    #[test]
+    fn a_cd_first_and_other_bb_spellings_are_accepted() {
+        let r = rig();
+        // #257: a plain cd before it, the long spelling, --repo and update.
+        for ok in [
+            "cd /w/demo-api && bb pr create --title t",
+            "bb pullrequest create --repo ws/demo-api --title t",
+            "bb pr update 7 --draft=false --reviewer alex",
+        ] {
+            assert!(
+                matches!(
+                    r.coord.request_approval(3, &ask("", &[ok]), 10),
+                    Response::Text { .. }
+                ),
+                "{ok}"
+            );
+        }
     }
 
     #[test]
