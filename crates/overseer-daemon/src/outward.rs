@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::locks::targets::{segments, write_segments, Segment};
 
 /// The outward actions a fresh config lists.
-pub const DEFAULT_OUTWARD: [&str; 13] = [
+pub const DEFAULT_OUTWARD: [&str; 14] = [
     "Bash(acli jira workitem comment create*)",
     "Bash(acli jira workitem comment update*)",
     "Bash(acli jira workitem comment delete*)",
@@ -25,6 +25,7 @@ pub const DEFAULT_OUTWARD: [&str; 13] = [
     "Bash(acli jira workitem edit*)",
     "Bash(acli jira workitem assign*)",
     "Bash(bb pr create*)",
+    "Bash(bb pr update*)",
     "Bash(bb pr merge*)",
     "Bash(bb pr approve*)",
     "Bash(bb pr decline*)",
@@ -61,10 +62,9 @@ impl Pattern {
             if prefix.is_empty() {
                 return None;
             }
-            return Some(Pattern::Bash {
-                prefix: prefix.to_string(),
-                exact,
-            });
+            let words: Vec<String> = prefix.split_whitespace().map(String::from).collect();
+            let prefix = bb_parse(&words).map_or_else(|| prefix.to_string(), |c| c.canonical());
+            return Some(Pattern::Bash { prefix, exact });
         }
         let name_chars = s
             .chars()
@@ -116,9 +116,135 @@ fn glob_matches(glob: &str, name: &str) -> bool {
     g[gi..].iter().all(|&c| c == '*')
 }
 
+/// bb's flags that take no value. Any other flag given without `=` takes
+/// the next word: an unknown flag before the subcommand makes bb fail, so
+/// reading it that way never hides a write.
+const BB_SWITCHES: [&str; 15] = [
+    "--close-source-branch",
+    "--debug",
+    "--draft",
+    "--dry-run",
+    "--help",
+    "--ignore-errors",
+    "--noop",
+    "--stop-on-error",
+    "--verbose",
+    "--version",
+    "--warn-on-error",
+    "--whatif",
+    "-h",
+    "-v",
+    "--",
+];
+
+/// bb's global flags, which say where a command goes but not what it does.
+const BB_GLOBALS: [&str; 9] = [
+    "--config",
+    "--log",
+    "-l",
+    "--output",
+    "-o",
+    "--profile",
+    "-p",
+    "--repository",
+    "--workspace",
+];
+
+/// A `bb` command read the way bb's own parser reads it.
+#[derive(Debug, PartialEq)]
+struct BbCall {
+    /// The words that are not flags, `pullrequest` given as `pr`.
+    positionals: Vec<String>,
+    /// Each flag as `name` or `name=value`, `--repo` given as
+    /// `--repository`, in the order given.
+    flags: Vec<String>,
+}
+
+impl BbCall {
+    /// `bb <subcommand words> <flags other than the global ones>`: the form
+    /// outward patterns are matched against.
+    fn canonical(&self) -> String {
+        let local = self.flags.iter().filter(|f| {
+            let name = f.split('=').next().unwrap_or(f);
+            !BB_GLOBALS.contains(&name)
+        });
+        std::iter::once("bb")
+            .chain(self.positionals.iter().map(String::as_str))
+            .chain(local.map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// True for help on a subcommand: only `-h` or `--help` beside at most
+    /// two subcommand words, so a `--help` that could be another flag's
+    /// value never counts.
+    fn is_help(&self) -> bool {
+        !self.flags.is_empty()
+            && self.flags.iter().all(|f| f == "--help" || f == "-h")
+            && self.positionals.len() <= 2
+    }
+}
+
+/// `words` read as a `bb` command, or `None` when it is another command.
+fn bb_parse(words: &[String]) -> Option<BbCall> {
+    let (first, rest) = words.split_first()?;
+    if first.rsplit('/').next() != Some("bb") {
+        return None;
+    }
+    let mut call = BbCall {
+        positionals: Vec::new(),
+        flags: Vec::new(),
+    };
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        if w.len() > 1 && w.starts_with('-') {
+            let (name, value) = match w.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None if BB_SWITCHES.contains(&w.as_str()) => (w.as_str(), None),
+                None => (w.as_str(), it.next().cloned()),
+            };
+            let name = if name == "--repo" {
+                "--repository"
+            } else {
+                name
+            };
+            call.flags.push(match value {
+                Some(v) => format!("{name}={v}"),
+                None => name.to_string(),
+            });
+        } else if call.positionals.is_empty() && w == "pullrequest" {
+            call.positionals.push("pr".into());
+        } else {
+            call.positionals.push(w.clone());
+        }
+    }
+    Some(call)
+}
+
+/// True when the `bb` commands `a` and `b` are the same action: the same
+/// subcommand and arguments, and the same flags with the same values in
+/// any order (#258). Any other command is the same only as itself.
+pub fn same_bb_action(a: &str, b: &str) -> bool {
+    let parse = |c: &str| {
+        let segs = segments(c, Path::new("/"));
+        match segs.as_slice() {
+            [one] => bb_parse(&one.words),
+            _ => None,
+        }
+    };
+    match (parse(a), parse(b)) {
+        (Some(mut x), Some(mut y)) => {
+            x.flags.sort();
+            y.flags.sort();
+            x == y
+        }
+        _ => false,
+    }
+}
+
 /// True for `cd <dir>` with a literal folder: no expansion that could run
 /// something.
-fn plain_cd(words: &[String]) -> bool {
+pub fn plain_cd(words: &[String]) -> bool {
     matches!(words, [cd, dir] if cd == "cd" && !dir.contains(['$', '`']))
 }
 
@@ -162,9 +288,21 @@ impl Outward {
             .collect()
     }
 
-    /// True when the segment `seg` of a Bash line is an outward action.
+    /// True when the segment `seg` of a Bash line is an outward action. A
+    /// `bb` command is read in its canonical form (#257, #258), and `bb`
+    /// help sends nothing.
     fn segment_hits(&self, seg: &Segment) -> bool {
         let text = seg.text.trim();
+        if let Some(bb) = bb_parse(&seg.words) {
+            if bb.is_help() {
+                return false;
+            }
+            let canonical = bb.canonical();
+            return self
+                .patterns
+                .iter()
+                .any(|p| p.bash_matches(&canonical, &canonical));
+        }
         let words = seg.words.join(" ");
         self.patterns.iter().any(|p| p.bash_matches(text, &words))
     }
@@ -358,6 +496,84 @@ mod tests {
         ] {
             assert!(o.bash_hits(read, &cwd()).is_empty(), "{read}");
         }
+    }
+
+    #[test]
+    fn bb_spellings_and_global_flags_still_hit() {
+        // #257, #258: the long subcommand, --repo or --repository, and
+        // global flags before the subcommand are the same action.
+        let o = defaults();
+        for write in [
+            "bb pullrequest create --title t",
+            "bb pr create --repo ws/demo-api --source b",
+            "bb pr create --repository ws/demo-api --source b",
+            "bb --workspace ws --repository demo-api pr create --source b",
+            "bb --workspace=ws pullrequest create --source b",
+            "bb pr update 7 --draft=false --add-reviewer alex",
+            "bb pullrequest update 7 --title t",
+            "bb -p work pr merge 7",
+        ] {
+            assert_eq!(o.bash_hits(write, &cwd()).len(), 1, "{write}");
+        }
+        for read in [
+            "bb pullrequest list",
+            "bb --workspace ws pr list",
+            "bb pr view 7",
+        ] {
+            assert!(o.bash_hits(read, &cwd()).is_empty(), "{read}");
+        }
+    }
+
+    #[test]
+    fn bb_help_is_a_read() {
+        // #257: help on a write subcommand sends nothing.
+        let o = defaults();
+        for read in [
+            "bb pr create --help",
+            "bb pullrequest update -h",
+            "bb --help pr merge",
+        ] {
+            assert!(o.bash_hits(read, &cwd()).is_empty(), "{read}");
+        }
+        // A --help that could be another flag's value still counts.
+        for write in [
+            "bb pr create --title --help",
+            "bb pr create --title t --help",
+        ] {
+            assert_eq!(o.bash_hits(write, &cwd()).len(), 1, "{write}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_in_the_long_spelling_matches_the_short_one() {
+        let o = Outward::new(&["Bash(bb pullrequest merge*)".to_string()]);
+        assert_eq!(o.bash_hits("bb pr merge 7", &cwd()).len(), 1);
+        assert_eq!(
+            o.bash_hits("bb --repo r pullrequest merge 7", &cwd()).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn same_bb_action_ignores_flag_order_only() {
+        let approved = "bb pr create --source b --workspace ws --repository demo-api --title t";
+        for same in [
+            "bb --workspace ws --repository demo-api pr create --source b --title t",
+            "bb pullrequest create --repository=demo-api --workspace ws --title t --source b",
+        ] {
+            assert!(same_bb_action(approved, same), "{same}");
+        }
+        for other in [
+            "bb pr create --source b --workspace ws --repository other --title t",
+            "bb pr create --source b --workspace ws --repository demo-api --title t --draft",
+            "bb pr create --source b --workspace ws --title t",
+            "bb pr merge --source b --workspace ws --repository demo-api --title t",
+            "acli pr create --source b --workspace ws --repository demo-api --title t",
+        ] {
+            assert!(!same_bb_action(approved, other), "{other}");
+        }
+        assert!(!same_bb_action("bb pr merge 7", "bb pr merge 8"));
+        assert!(!same_bb_action("bb pr merge 7 8", "bb pr merge 8 7"));
     }
 
     #[test]
